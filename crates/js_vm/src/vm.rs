@@ -114,6 +114,8 @@ impl Runtime {
         let number_proto = self.heap.alloc_object(Some(object_proto));
         let boolean_proto = self.heap.alloc_object(Some(object_proto));
         let symbol_proto = self.heap.alloc_object(Some(object_proto));
+        let function_proto = self.heap.alloc_object(Some(object_proto));
+        let date_proto = self.heap.alloc_object(Some(object_proto));
         let promise_proto = self.heap.alloc_object(Some(object_proto));
         let regexp_proto = self.heap.alloc_object(Some(object_proto));
         let map_proto = self.heap.alloc_object(Some(object_proto));
@@ -125,6 +127,8 @@ impl Runtime {
         let reference_error_proto = self.heap.alloc_object(Some(error_proto));
         let syntax_error_proto = self.heap.alloc_object(Some(error_proto));
         let range_error_proto = self.heap.alloc_object(Some(error_proto));
+        let uri_error_proto = self.heap.alloc_object(Some(error_proto));
+        let eval_error_proto = self.heap.alloc_object(Some(error_proto));
         let global_object = self.heap.alloc_object(Some(object_proto));
         self.realms.push(RealmData {
             id,
@@ -134,6 +138,8 @@ impl Runtime {
             number_proto,
             boolean_proto,
             symbol_proto,
+            function_proto,
+            date_proto,
             promise_proto,
             regexp_proto,
             map_proto,
@@ -145,6 +151,8 @@ impl Runtime {
             reference_error_proto,
             syntax_error_proto,
             range_error_proto,
+            uri_error_proto,
+            eval_error_proto,
             global_object,
             globals: HashMap::new(),
             module_cache: HashMap::new(),
@@ -805,6 +813,16 @@ impl Runtime {
                 }
                 Ok(JsValue::UNDEFINED)
             }
+            NativeKind::Bound {
+                target,
+                bound_this,
+                bound_args,
+            } => {
+                let mut combined = Vec::with_capacity(bound_args.len() + args.len());
+                combined.extend_from_slice(&bound_args);
+                combined.extend_from_slice(args);
+                self.call_value(realm, target, bound_this, &combined)
+            }
         }
     }
 
@@ -936,6 +954,8 @@ impl Runtime {
             tracer.mark_object(realm.number_proto);
             tracer.mark_object(realm.boolean_proto);
             tracer.mark_object(realm.symbol_proto);
+            tracer.mark_object(realm.function_proto);
+            tracer.mark_object(realm.date_proto);
             tracer.mark_object(realm.promise_proto);
             tracer.mark_object(realm.regexp_proto);
             tracer.mark_object(realm.map_proto);
@@ -947,6 +967,8 @@ impl Runtime {
             tracer.mark_object(realm.reference_error_proto);
             tracer.mark_object(realm.syntax_error_proto);
             tracer.mark_object(realm.range_error_proto);
+            tracer.mark_object(realm.uri_error_proto);
+            tracer.mark_object(realm.eval_error_proto);
             tracer.mark_object(realm.global_object);
             for &val in realm.globals.values() {
                 tracer.mark_value(val);
@@ -978,6 +1000,17 @@ impl Runtime {
                 } => {
                     tracer.mark_value(*callback);
                     tracer.mark_object(*target);
+                }
+                NativeKind::Bound {
+                    target,
+                    bound_this,
+                    bound_args,
+                } => {
+                    tracer.mark_value(*target);
+                    tracer.mark_value(*bound_this);
+                    for &arg in bound_args {
+                        tracer.mark_value(arg);
+                    }
                 }
             }
         }
@@ -1117,7 +1150,7 @@ impl Runtime {
                 }
                 self.heap.exotics.set_color(id.0, MarkColor::Black);
                 match self.heap.exotics.get(id.0) {
-                    ExoticData::Error { .. } | ExoticData::RegExp(_) => {}
+                    ExoticData::Error { .. } | ExoticData::Date(_) | ExoticData::RegExp(_) => {}
                     ExoticData::Promise(rec) => {
                         match rec.state {
                             PromiseState::Pending => {}
@@ -1299,6 +1332,8 @@ impl Runtime {
             VmError::ReferenceError(m) => Ok(make_error(self, realm, AtomId::REFERENCE_ERROR, &m)),
             VmError::SyntaxError(m) => Ok(make_error(self, realm, AtomId::SYNTAX_ERROR, &m)),
             VmError::RangeError(m) => Ok(make_error(self, realm, AtomId::RANGE_ERROR, &m)),
+            VmError::UriError(m) => Ok(make_error(self, realm, AtomId::URI_ERROR, &m)),
+            VmError::EvalError(m) => Ok(make_error(self, realm, AtomId::EVAL_ERROR, &m)),
             VmError::RuntimeError(m) => Ok(make_error(self, realm, AtomId::ERROR, &m)),
             uncatchable @ (VmError::Interrupted | VmError::OutOfMemory) => Err(uncatchable),
         }
@@ -1358,6 +1393,24 @@ impl Runtime {
         if let Some(nf_id) = callee.as_native_fn() {
             if is_construct && !self.heap.native_fns[nf_id.0 as usize].is_constructor {
                 return Err(VmError::TypeError("value is not a constructor".into()));
+            }
+            if is_construct {
+                if let NativeKind::Bound {
+                    target, bound_args, ..
+                } = self.heap.native_fns[nf_id.0 as usize].kind.clone()
+                {
+                    let mut combined = Vec::with_capacity(bound_args.len() + args.len());
+                    combined.extend_from_slice(&bound_args);
+                    combined.extend_from_slice(&args);
+                    return self.invoke_dispatch(
+                        realm,
+                        ret_abs_reg,
+                        target,
+                        JsValue::UNDEFINED,
+                        combined,
+                        true,
+                    );
+                }
             }
             let v = self.call_native(nf_id, realm, this_val, &args)?;
             return Ok(Some(v));
@@ -1794,6 +1847,10 @@ impl Runtime {
                                 Some(p) => p == proto_id || self.is_in_proto_chain(p, proto_id),
                                 None => false,
                             }
+                        }
+                        (_, _, Some(proto_id)) if lhs.is_function() => {
+                            let fn_proto = self.realms[realm.0 as usize].function_proto;
+                            fn_proto == proto_id || self.is_in_proto_chain(fn_proto, proto_id)
                         }
                         _ => false,
                     };
@@ -2431,16 +2488,43 @@ impl Runtime {
                 return Ok(JsValue::from_object(proto));
             }
             if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
-                self.get_object_prop_with_getter(realm, backing, pk)
-            } else {
-                Ok(JsValue::UNDEFINED)
+                if self.heap.has_property(backing, pk) {
+                    return self.get_object_prop_with_getter(realm, backing, pk);
+                }
             }
+            if key == AtomId::NAME {
+                let pid = self.heap.functions.get(fn_id.0).proto_id;
+                let name = self.heap.protos[pid as usize]
+                    .name
+                    .map(|a| self.atoms.get(a).to_string())
+                    .unwrap_or_default();
+                return Ok(self.alloc_string_value(&name));
+            }
+            if key == AtomId::LENGTH {
+                let pid = self.heap.functions.get(fn_id.0).proto_id;
+                let count = self.heap.protos[pid as usize].param_count as i32;
+                return Ok(JsValue::from_int32(count));
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            self.get_object_prop_with_getter(realm, fn_proto, pk)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
             if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
-                self.get_object_prop_with_getter(realm, backing, pk)
-            } else {
-                Ok(JsValue::UNDEFINED)
+                if self.heap.has_property(backing, pk) {
+                    return self.get_object_prop_with_getter(realm, backing, pk);
+                }
             }
+            if key == AtomId::NAME {
+                let name = self
+                    .atoms
+                    .get(self.heap.native_fns[nf_id.0 as usize].name)
+                    .to_string();
+                return Ok(self.alloc_string_value(&name));
+            }
+            if key == AtomId::LENGTH {
+                return Ok(JsValue::from_int32(0));
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            self.get_object_prop_with_getter(realm, fn_proto, pk)
         } else if let Some(host_id) = obj_val.as_host_object() {
             self.host_get_prop(realm, host_id, pk)
         } else if obj_val.is_nullish() {
@@ -2966,6 +3050,9 @@ impl Runtime {
                             return n.to_string();
                         }
                         return format!("{n}: {msg_s}");
+                    }
+                    ExoticData::Date(ms) => {
+                        return crate::builtins::date::format_date_string(*ms);
                     }
                     ExoticData::Promise(_) => return "[object Promise]".into(),
                     ExoticData::RegExp(re) => return format!("/{}/{}", re.pattern, re.flags),

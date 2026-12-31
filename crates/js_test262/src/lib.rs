@@ -329,6 +329,8 @@ fn extract_error_name(rt: &Runtime, err: &VmError) -> String {
         VmError::TypeError(_) => "TypeError".into(),
         VmError::ReferenceError(_) => "ReferenceError".into(),
         VmError::RangeError(_) => "RangeError".into(),
+        VmError::UriError(_) => "URIError".into(),
+        VmError::EvalError(_) => "EvalError".into(),
         VmError::RuntimeError(_) => "Error".into(),
         VmError::Interrupted => "Interrupted".into(),
         VmError::OutOfMemory => "OutOfMemory".into(),

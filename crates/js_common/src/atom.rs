@@ -81,6 +81,15 @@ impl AtomId {
     pub const WRITABLE: Self = Self(73);
     pub const ENUMERABLE: Self = Self(74);
     pub const CONFIGURABLE: Self = Self(75);
+    // Stage 4+ well-known atoms
+    pub const URI_ERROR: Self = Self(76);
+    pub const EVAL_ERROR: Self = Self(77);
+    pub const FUNCTION_CTOR: Self = Self(78);
+    pub const DATE: Self = Self(79);
+    pub const BIGINT: Self = Self(80);
+    pub const TO_PRIMITIVE: Self = Self(81);
+    pub const HAS_INSTANCE: Self = Self(82);
+    pub const IS_CONCAT_SPREADABLE: Self = Self(83);
 }
 
 pub struct WellKnownAtoms;
@@ -163,6 +172,14 @@ impl WellKnownAtoms {
         (AtomId::WRITABLE, "writable"),
         (AtomId::ENUMERABLE, "enumerable"),
         (AtomId::CONFIGURABLE, "configurable"),
+        (AtomId::URI_ERROR, "URIError"),
+        (AtomId::EVAL_ERROR, "EvalError"),
+        (AtomId::FUNCTION_CTOR, "Function"),
+        (AtomId::DATE, "Date"),
+        (AtomId::BIGINT, "bigint"),
+        (AtomId::TO_PRIMITIVE, "toPrimitive"),
+        (AtomId::HAS_INSTANCE, "hasInstance"),
+        (AtomId::IS_CONCAT_SPREADABLE, "isConcatSpreadable"),
     ];
 }
 

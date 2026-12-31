@@ -1,6 +1,8 @@
 pub mod array;
 pub mod collections;
+pub mod date;
 pub mod error;
+pub mod function;
 pub mod json;
 pub mod number_math;
 pub mod object;
@@ -9,6 +11,7 @@ pub mod regexp;
 pub mod string;
 pub mod symbol;
 pub mod typed_array;
+pub mod uri;
 
 use js_common::AtomId;
 
@@ -54,10 +57,13 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, AtomId::INFINITY, JsValue::from_f64(f64::INFINITY));
 
     error::install(rt, realm);
+    function::install(rt, realm);
     object::install(rt, realm);
     array::install(rt, realm);
     string::install(rt, realm);
     number_math::install(rt, realm);
+    date::install(rt, realm);
+    uri::install(rt, realm);
     symbol::install(rt, realm);
     json::install(rt, realm);
     promise::install(rt, realm);

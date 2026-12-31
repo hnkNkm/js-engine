@@ -47,6 +47,7 @@ pub struct AccessorPair {
 #[derive(Clone, Debug)]
 pub enum ExoticData {
     Error { name: AtomId },
+    Date(f64),
     Promise(PromiseRecord),
     RegExp(Box<CompiledRegExp>),
     Map(MapRecord),
@@ -85,6 +86,11 @@ pub enum NativeKind {
         callback: JsValue,
         target: ObjectId,
         is_reject: bool,
+    },
+    Bound {
+        target: JsValue,
+        bound_this: JsValue,
+        bound_args: Vec<JsValue>,
     },
 }
 

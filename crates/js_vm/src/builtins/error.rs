@@ -15,6 +15,8 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     let ref_proto = r.reference_error_proto;
     let syn_proto = r.syntax_error_proto;
     let range_proto = r.range_error_proto;
+    let uri_proto = r.uri_error_proto;
+    let eval_proto = r.eval_error_proto;
     let obj_proto = r.object_proto;
 
     define_method_atom(rt, error_proto, AtomId::TO_STRING, error_to_string);
@@ -69,6 +71,24 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         "RangeError",
         ctor_range_error,
     );
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::URI_ERROR,
+        uri_proto,
+        "URIError",
+        ctor_uri_error,
+    );
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::EVAL_ERROR,
+        eval_proto,
+        "EvalError",
+        ctor_eval_error,
+    );
 }
 
 fn install_error_ctor(
@@ -112,6 +132,8 @@ pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str)
         AtomId::REFERENCE_ERROR => r.reference_error_proto,
         AtomId::SYNTAX_ERROR => r.syntax_error_proto,
         AtomId::RANGE_ERROR => r.range_error_proto,
+        AtomId::URI_ERROR => r.uri_error_proto,
+        AtomId::EVAL_ERROR => r.eval_error_proto,
         _ => r.error_proto,
     };
     let obj = rt
@@ -164,6 +186,14 @@ fn ctor_syntax_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsVa
 
 fn ctor_range_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::RANGE_ERROR, args))
+}
+
+fn ctor_uri_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::URI_ERROR, args))
+}
+
+fn ctor_eval_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::EVAL_ERROR, args))
 }
 
 fn error_to_string(
