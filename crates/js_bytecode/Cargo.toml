@@ -1,0 +1,9 @@
+[package]
+name = "js_bytecode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+js_common = { path = "../js_common" }
+js_syntax = { path = "../js_syntax" }

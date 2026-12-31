@@ -1,0 +1,114 @@
+# js-engine
+
+軽量・軽快な自作ブラウザ向けの **完全スクラッチ・外部クレート依存ゼロ（Rust `std` のみ）** JavaScript エンジンです。
+
+- エンジン本体（`js_common`, `js_syntax`, `js_bytecode`, `js_vm`, `js_cli`, `js_test262`）は `#![forbid(unsafe_code)]` を徹底し、`unsafe` は C ABI 層（`js_ffi`）のみに隔離しています。
+- 64-bit NaN-boxing `JsValue`（`u32` Arena ID + 6B ASCII SSO）、12バイト `ObjectRecord` + `Shape` 遷移木 + **4-way Polymorphic Inline Cache (PIC)**、Thompson NFA / PikeVM `RegExp`（ReDoS 耐性）、Write Barrier 付き **Incremental Tri-Color Mark & Sweep GC** を備えています。
+- 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
+
+---
+
+## ワークスペース構成
+
+| クレート | 役割 |
+| :--- | :--- |
+| `js_common` | `Span`, `AtomTable`, Latin-1 / UTF-16 文字列ユーティリティ |
+| `js_syntax` | Lexer (ASI / Template / RegExp), `AstArena`, ES6+ / ESM Parser |
+| `js_bytecode` | 32bit固定長レジスタ命令セット, スコープ/TDZ/Upvalue/ESMコンパイラ, 逆アセンブラ |
+| `js_vm` | VM本体, Heap/GC, Built-ins, `Runtime`/`Realm`/`HostObject` Embedder API |
+| `js_ffi` | 他言語製ブラウザ向け C ABI (`staticlib` / `cdylib`) |
+| `js_cli` | スタンドアロン CLI / REPL (`--module`, `--dump-bc`, `--stress-gc`, `--gc-stats`, `--max-fuel`) |
+| `js_test262` | 外部依存ゼロの ECMAScript Test262 互換テストランナー |
+
+---
+
+## Rust 製ブラウザへの組み込み方
+
+`js_vm` クレートをブラウザ側の `Cargo.toml` に追加するだけで、`AtomId` や `HostObject` などの必要な型がすべて利用できます。
+
+```toml
+[dependencies]
+js_vm = { git = "https://github.com/hnkNkm/js-engine.git", branch = "main" }
+```
+
+手元でエンジンとブラウザを同時編集する場合は、ブラウザ側の `.cargo/config.toml` または `Cargo.toml` でローカルパスへパッチできます。
+
+```toml
+[patch."https://github.com/hnkNkm/js-engine.git"]
+js_vm = { path = "../js-engine/crates/js_vm" }
+```
+
+### 最小の組み込み例（完全な例は [browser_dom.rs](crates/js_vm/examples/browser_dom.rs)）
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+use js_vm::{AtomId, HostObject, JsValue, RealmId, Runtime, StdoutHostHooks, TraceSink, VmError};
+
+struct MyElement {
+    tag: String,
+    onclick: JsValue,
+}
+
+impl HostObject for MyElement {
+    fn type_name(&self) -> &str { "Element" }
+
+    fn get_prop(&self, rt: &mut Runtime, _realm: RealmId, key: AtomId) -> Result<Option<JsValue>, VmError> {
+        match rt.atoms.get(key) {
+            "tagName" => Ok(Some(rt.alloc_string_value(&self.tag))),
+            "onclick" => Ok(Some(self.onclick)),
+            _ => Ok(None),
+        }
+    }
+
+    fn set_prop(&mut self, rt: &mut Runtime, _realm: RealmId, key: AtomId, value: JsValue) -> Result<bool, VmError> {
+        if rt.atoms.get(key) == "onclick" {
+            self.onclick = value;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn trace(&self, tracer: &mut dyn TraceSink) {
+        tracer.mark_value(self.onclick);
+    }
+}
+
+fn run() -> Result<(), VmError> {
+    let mut rt = Runtime::new(Box::new(StdoutHostHooks));
+    let realm = rt.default_realm();
+    let el = Rc::new(RefCell::new(MyElement { tag: "DIV".into(), onclick: JsValue::UNDEFINED }));
+    let el_val = rt.alloc_shared_host_object(Rc::clone(&el));
+    rt.set_global_str(realm, "el", el_val);
+
+    rt.eval_script(realm, "el.onclick = () => console.log(el.tagName);", false)?;
+    rt.drain_microtasks(realm)?; // Promise / async-await ジョブ消化
+    rt.gc_step(16);              // フレーム間のインクリメンタル GC
+    Ok(())
+}
+```
+
+---
+
+## 開発・テスト・実行
+
+```sh
+# 開発シェル（Nix Flake）
+nix develop
+
+# 全テスト・Clippy・DOM組み込みサンプル
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p js_vm --example browser_dom
+
+# CLI 実行
+nix build
+./result/bin/js_cli --gc-stats -e 'console.log([1, 2, 3].map(x => x * 2).join(","))'
+./result/bin/js_cli --dump-bc -e 'const add = (a, b) => a + b; add(20, 22)'
+./result/bin/js_cli path/to/entry.mjs
+
+# Test262 ランナー実行（tc39/test262 のチェックアウト先を指定）
+cargo run -p js_test262 -- /path/to/test262/test/language/statements --limit 500
+cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json report.json
+```

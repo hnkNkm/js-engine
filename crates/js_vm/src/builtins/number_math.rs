@@ -1,0 +1,418 @@
+use js_common::AtomId;
+
+use crate::arena::RealmId;
+use crate::builtins::{define_method, define_method_atom};
+use crate::embedder::VmError;
+use crate::shape::PropertyFlags;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+pub fn install(rt: &mut Runtime, realm: RealmId) {
+    let (obj_proto, num_proto, bool_proto) = {
+        let r = &rt.realms[realm.0 as usize];
+        (r.object_proto, r.number_proto, r.boolean_proto)
+    };
+
+    // Number
+    define_method(rt, num_proto, "toString", num_to_string);
+    define_method(rt, num_proto, "toFixed", num_to_fixed);
+    let num_ctor = rt.heap.register_native_ctor(AtomId::NUMBER, ctor_number);
+    let num_val = JsValue::from_native_fn(num_ctor);
+    let num_backing = rt.heap.ensure_native_backing_object(num_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        num_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(num_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    define_method(rt, num_backing, "isNaN", num_is_nan);
+    define_method(rt, num_backing, "isFinite", num_is_finite);
+    define_method(rt, num_backing, "isInteger", num_is_integer);
+    define_method(rt, num_backing, "parseInt", global_parse_int);
+    define_method(rt, num_backing, "parseFloat", global_parse_float);
+    let max_safe = rt.atoms.intern("MAX_SAFE_INTEGER");
+    let min_safe = rt.atoms.intern("MIN_SAFE_INTEGER");
+    let eps = rt.atoms.intern("EPSILON");
+    rt.heap.set_own_property_with_flags(
+        num_backing,
+        max_safe.into(),
+        JsValue::from_f64(9_007_199_254_740_991.0),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        num_backing,
+        min_safe.into(),
+        JsValue::from_f64(-9_007_199_254_740_991.0),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        num_backing,
+        eps.into(),
+        JsValue::from_f64(f64::EPSILON),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    let number_name = rt.atoms.intern("Number");
+    rt.set_global(realm, number_name, num_val);
+
+    // Boolean
+    define_method(rt, bool_proto, "toString", bool_to_string);
+    let bool_ctor = rt.heap.register_native_ctor(AtomId::BOOLEAN, ctor_boolean);
+    let bool_val = JsValue::from_native_fn(bool_ctor);
+    let bool_backing = rt.heap.ensure_native_backing_object(bool_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        bool_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(bool_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    let boolean_name = rt.atoms.intern("Boolean");
+    rt.set_global(realm, boolean_name, bool_val);
+
+    // Globals: parseInt, parseFloat, isNaN, isFinite
+    let pi_atom = rt.atoms.intern("parseInt");
+    let pf_atom = rt.atoms.intern("parseFloat");
+    let isnan_atom = rt.atoms.intern("isNaN");
+    let isfin_atom = rt.atoms.intern("isFinite");
+    let pi_fn = rt.heap.register_native_fn(pi_atom, global_parse_int);
+    let pf_fn = rt.heap.register_native_fn(pf_atom, global_parse_float);
+    let isnan_fn = rt.heap.register_native_fn(isnan_atom, global_is_nan);
+    let isfin_fn = rt.heap.register_native_fn(isfin_atom, global_is_finite);
+    rt.set_global(realm, pi_atom, JsValue::from_native_fn(pi_fn));
+    rt.set_global(realm, pf_atom, JsValue::from_native_fn(pf_fn));
+    rt.set_global(realm, isnan_atom, JsValue::from_native_fn(isnan_fn));
+    rt.set_global(realm, isfin_atom, JsValue::from_native_fn(isfin_fn));
+
+    // Math
+    let math_obj = rt.heap.alloc_object(Some(obj_proto));
+    for (name, val) in [
+        ("PI", std::f64::consts::PI),
+        ("E", std::f64::consts::E),
+        ("SQRT2", std::f64::consts::SQRT_2),
+        ("LN2", std::f64::consts::LN_2),
+    ] {
+        let a = rt.atoms.intern(name);
+        rt.heap.set_own_property_with_flags(
+            math_obj,
+            a.into(),
+            JsValue::from_f64(val),
+            PropertyFlags::NON_ENUM_CONST,
+        );
+    }
+    define_method_atom(rt, math_obj, AtomId::ABS, math_abs);
+    define_method_atom(rt, math_obj, AtomId::FLOOR, math_floor);
+    define_method_atom(rt, math_obj, AtomId::MAX, math_max);
+    define_method_atom(rt, math_obj, AtomId::MIN, math_min);
+    define_method(rt, math_obj, "ceil", math_ceil);
+    define_method(rt, math_obj, "round", math_round);
+    define_method(rt, math_obj, "trunc", math_trunc);
+    define_method(rt, math_obj, "pow", math_pow);
+    define_method(rt, math_obj, "sqrt", math_sqrt);
+    define_method(rt, math_obj, "cbrt", math_cbrt);
+    define_method(rt, math_obj, "hypot", math_hypot);
+    define_method(rt, math_obj, "sin", math_sin);
+    define_method(rt, math_obj, "cos", math_cos);
+    define_method(rt, math_obj, "tan", math_tan);
+    define_method(rt, math_obj, "log", math_log);
+    define_method(rt, math_obj, "log10", math_log10);
+    define_method(rt, math_obj, "log2", math_log2);
+    define_method(rt, math_obj, "exp", math_exp);
+    define_method(rt, math_obj, "sign", math_sign);
+    define_method(rt, math_obj, "clz32", math_clz32);
+    define_method(rt, math_obj, "imul", math_imul);
+    define_method(rt, math_obj, "random", math_random);
+    rt.set_global(realm, AtomId::MATH, JsValue::from_object(math_obj));
+}
+
+pub fn to_number_strict(rt: &Runtime, v: JsValue) -> f64 {
+    if let Some(n) = v.as_number() {
+        n
+    } else if v.is_string() {
+        let s = rt.format_value(v);
+        let t = s.trim();
+        if t.is_empty() {
+            0.0
+        } else {
+            t.parse::<f64>().unwrap_or(f64::NAN)
+        }
+    } else {
+        v.to_number_lossy()
+    }
+}
+
+fn ctor_number(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = args
+        .first()
+        .map(|&v| to_number_strict(rt, v))
+        .unwrap_or(0.0);
+    Ok(JsValue::from_number(n))
+}
+
+fn ctor_boolean(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let b = args.first().map(|&v| rt.is_truthy(v)).unwrap_or(false);
+    Ok(JsValue::from_bool(b))
+}
+
+fn bool_to_string(_rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+    let s = if this.as_bool().unwrap_or(false) {
+        "true"
+    } else {
+        "false"
+    };
+    Ok(JsValue::try_from_inline_ascii(s).unwrap())
+}
+
+fn num_to_string(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = to_number_strict(rt, this);
+    let radix = args
+        .first()
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_number_lossy() as i32)
+        .unwrap_or(10);
+    if !(2..=36).contains(&radix) {
+        return Err(VmError::RangeError("toString() radix must be between 2 and 36".into()));
+    }
+    if radix == 10 || !n.is_finite() {
+        let s = rt.format_value(JsValue::from_number(n));
+        return Ok(rt.alloc_string_value(&s));
+    }
+    let neg = n < 0.0;
+    let mut val = n.abs().trunc() as u64;
+    if val == 0 {
+        return Ok(JsValue::try_from_inline_ascii("0").unwrap());
+    }
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut buf = Vec::new();
+    while val > 0 {
+        buf.push(DIGITS[(val % radix as u64) as usize] as char);
+        val /= radix as u64;
+    }
+    if neg {
+        buf.push('-');
+    }
+    buf.reverse();
+    let s: String = buf.into_iter().collect();
+    Ok(rt.alloc_string_value(&s))
+}
+
+fn num_to_fixed(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = to_number_strict(rt, this);
+    let digits = args.first().map(|v| v.to_number_lossy() as i32).unwrap_or(0);
+    if !(0..=100).contains(&digits) {
+        return Err(VmError::RangeError("toFixed() digits argument must be between 0 and 100".into()));
+    }
+    let s = format!("{:.*}", digits as usize, n);
+    Ok(rt.alloc_string_value(&s))
+}
+
+fn num_is_nan(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(
+        v.as_number().map(|n| n.is_nan()).unwrap_or(false),
+    ))
+}
+
+fn num_is_finite(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(
+        v.as_number().map(|n| n.is_finite()).unwrap_or(false),
+    ))
+}
+
+fn num_is_integer(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(
+        v.as_number()
+            .map(|n| n.is_finite() && n.fract() == 0.0)
+            .unwrap_or(false),
+    ))
+}
+
+fn global_is_nan(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(to_number_strict(rt, v).is_nan()))
+}
+
+fn global_is_finite(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(to_number_strict(rt, v).is_finite()))
+}
+
+fn global_parse_int(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let raw = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let s = raw.trim();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let mut radix = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_number_lossy() as i32)
+        .unwrap_or(0);
+    let rest = if radix == 0 || radix == 16 {
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            radix = 16;
+            r
+        } else {
+            if radix == 0 {
+                radix = 10;
+            }
+            rest
+        }
+    } else {
+        rest
+    };
+    if !(2..=36).contains(&radix) {
+        return Ok(JsValue::NAN);
+    }
+    let mut acc = 0.0f64;
+    let mut any = false;
+    for ch in rest.chars() {
+        let Some(d) = ch.to_digit(radix as u32) else {
+            break;
+        };
+        any = true;
+        acc = acc * (radix as f64) + (d as f64);
+    }
+    if !any {
+        return Ok(JsValue::NAN);
+    }
+    Ok(JsValue::from_number(if neg { -acc } else { acc }))
+}
+
+fn global_parse_float(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let raw = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let s = raw.trim();
+    // Accept leading valid prefix
+    let mut end = 0usize;
+    for (i, ch) in s.char_indices() {
+        if ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | 'e' | 'E') {
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    while end > 0 {
+        if let Ok(n) = s[..end].parse::<f64>() {
+            return Ok(JsValue::from_number(n));
+        }
+        end -= 1;
+    }
+    Ok(JsValue::NAN)
+}
+
+fn math_abs(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().abs()))
+}
+fn math_floor(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().floor()))
+}
+fn math_ceil(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().ceil()))
+}
+fn math_round(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy();
+    Ok(JsValue::from_number((n + 0.5).floor()))
+}
+fn math_trunc(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().trunc()))
+}
+fn math_pow(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    let x = a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy();
+    let y = a.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy();
+    Ok(JsValue::from_number(x.powf(y)))
+}
+fn math_sqrt(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().sqrt()))
+}
+fn math_cbrt(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().cbrt()))
+}
+fn math_hypot(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let sum: f64 = args.iter().map(|v| v.to_number_lossy()).map(|n| n * n).sum();
+    Ok(JsValue::from_number(sum.sqrt()))
+}
+fn math_sin(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().sin()))
+}
+fn math_cos(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().cos()))
+}
+fn math_tan(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().tan()))
+}
+fn math_log(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().ln()))
+}
+fn math_log10(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().log10()))
+}
+fn math_log2(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().log2()))
+}
+fn math_exp(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy().exp()))
+}
+fn math_sign(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy();
+    let s = if n.is_nan() {
+        f64::NAN
+    } else if n == 0.0 {
+        n
+    } else if n > 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok(JsValue::from_number(s))
+}
+fn math_clz32(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    let x = a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy() as i64 as i32 as u32;
+    Ok(JsValue::from_int32(x.leading_zeros() as i32))
+}
+fn math_imul(_rt: &mut Runtime, _r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    let x = a.first().copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy() as i64 as i32;
+    let y = a.get(1).copied().unwrap_or(JsValue::UNDEFINED).to_number_lossy() as i64 as i32;
+    Ok(JsValue::from_int32(x.wrapping_mul(y)))
+}
+fn math_max(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    if args.is_empty() {
+        return Ok(JsValue::from_f64(f64::NEG_INFINITY));
+    }
+    let mut best = f64::NEG_INFINITY;
+    for &a in args {
+        let n = a.to_number_lossy();
+        if n.is_nan() {
+            return Ok(JsValue::NAN);
+        }
+        if n > best {
+            best = n;
+        }
+    }
+    Ok(JsValue::from_number(best))
+}
+fn math_min(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    if args.is_empty() {
+        return Ok(JsValue::from_f64(f64::INFINITY));
+    }
+    let mut best = f64::INFINITY;
+    for &a in args {
+        let n = a.to_number_lossy();
+        if n.is_nan() {
+            return Ok(JsValue::NAN);
+        }
+        if n < best {
+            best = n;
+        }
+    }
+    Ok(JsValue::from_number(best))
+}
+fn math_random(rt: &mut Runtime, _r: RealmId, _t: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+    // Simple deterministic LCG seeded from host time/state for zero dependencies.
+    let seed = rt.next_random_u64();
+    let f = ((seed >> 11) as f64) / ((1u64 << 53) as f64);
+    Ok(JsValue::from_f64(f))
+}

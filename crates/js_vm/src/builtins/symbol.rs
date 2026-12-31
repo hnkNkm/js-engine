@@ -1,0 +1,118 @@
+use js_common::AtomId;
+
+use crate::arena::{RealmId, SymbolId};
+use crate::builtins::define_method;
+use crate::embedder::VmError;
+use crate::shape::PropertyFlags;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+pub fn install(rt: &mut Runtime, realm: RealmId) {
+    let (obj_proto, sym_proto) = {
+        let r = &rt.realms[realm.0 as usize];
+        (r.object_proto, r.symbol_proto)
+    };
+
+    define_method(rt, sym_proto, "toString", proto_to_string);
+
+    let ctor_id = rt.heap.register_native_fn(AtomId::SYMBOL, ctor_symbol);
+    let ctor_val = JsValue::from_native_fn(ctor_id);
+    let backing = rt.heap.ensure_native_backing_object(ctor_id, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(sym_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::ITERATOR.into(),
+        JsValue::from_symbol(SymbolId::ITERATOR),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::TO_STRING_TAG.into(),
+        JsValue::from_symbol(SymbolId::TO_STRING_TAG),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    define_method(rt, backing, "for", static_for);
+    define_method(rt, backing, "keyFor", static_key_for);
+
+    let sym_name = rt.atoms.intern("Symbol");
+    rt.set_global(realm, sym_name, ctor_val);
+}
+
+fn ctor_symbol(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let desc = match args.first().copied() {
+        None => None,
+        Some(v) if v.is_undefined() => None,
+        Some(v) => {
+            let s = rt.format_value(v);
+            Some(rt.atoms.intern(&s))
+        }
+    };
+    let id = rt.heap.alloc_symbol(desc, None);
+    Ok(JsValue::from_symbol(id))
+}
+
+fn static_for(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let key_s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
+    let key = rt.atoms.intern(&key_s);
+    for (idx, entry) in rt.heap.symbols.iter().enumerate() {
+        if entry.registry_key == Some(key) {
+            return Ok(JsValue::from_symbol(SymbolId(idx as u32)));
+        }
+    }
+    let id = rt.heap.alloc_symbol(Some(key), Some(key));
+    Ok(JsValue::from_symbol(id))
+}
+
+fn static_key_for(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(sym) = args.first().copied().and_then(|v| v.as_symbol()) else {
+        return Err(VmError::TypeError("Symbol.keyFor requires a symbol".into()));
+    };
+    let key = rt
+        .heap
+        .symbols
+        .get(sym.0 as usize)
+        .and_then(|e| e.registry_key);
+    match key {
+        Some(atom) => {
+            let s = rt.atoms.get(atom).to_string();
+            Ok(rt.alloc_string_value(&s))
+        }
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn proto_to_string(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if !this.is_symbol() {
+        return Err(VmError::TypeError("Symbol.prototype.toString requires a symbol".into()));
+    }
+    let s = rt.format_value(this);
+    Ok(rt.alloc_string_value(&s))
+}

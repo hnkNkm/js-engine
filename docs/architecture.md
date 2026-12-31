@@ -1,0 +1,174 @@
+# JSエンジン アーキテクチャ設計仕様書
+
+## 1. 設計原則
+
+本エンジンは、軽量・軽快な自作ブラウザへ組み込むことを目的とした **完全スクラッチ・外部クレート依存ゼロ（Rust `std` のみ）** の JavaScript エンジンです。
+
+1. **ライセンス完全自由（ゼロ依存）**
+   - `crates.io` の外部クレートを一切使用せず、全サブシステムをクリーンルーム実装する。
+   - `js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_cli` は `#![forbid(unsafe_code)]` を徹底し、`unsafe` は C ABI ラッパー層である `js_ffi` のみに閉じ込める。
+2. **コールドスタート最優先・省メモリ**
+   - 巨大JITを持たず、32bit固定長レジスタVM + `Shape` + **4-way Polymorphic Inline Cache（PIC）** で高速起動・低メモリ消費・高いセキュリティ（`W^X` 不要）・CPU非依存を実現する。
+3. **グローバル状態ゼロ（ブラウザ統合前提）**
+   - CLIは「最初のホスト（Embedder）」として位置づけ、エンジンコアは OS I/O・標準出力・タイマーを直接呼ばない。
+   - `Runtime`（スレッド単位）と `Realm`（タブ / `iframe` 単位）を分離し、DOM連携・Microtask駆動・ES Moduleローダ・無限ループ強制中断フックを内蔵する。
+
+---
+
+## 2. 後発いいとこ取りマトリクス
+
+先行エンジンの実績ある設計要素のみを抽出し、歴史的負債を避けて融合します。
+
+| 参考元 | 採用する強み | 回避する歴史的負債 |
+| :--- | :--- | :--- |
+| **Nova** | 型別連続配列Arena + 32bitインデックス参照（データ指向設計） | 初期段階からオブジェクト種別を過度に細分化する複雑さ |
+| **V8 (Ignition) / Lua 5.4** | 32bit固定長レジスタ命令、および `Shape` 側への `prototype` 集約 | 数十MBを消費する多段JIT、仮想メモリ4GB予約 |
+| **LibJS (Ladybird)** | ブラウザ前提の `Realm` / EventLoop 分離、命令直結の PIC | C++生ポインタGCによる Use-After-Free リスク |
+| **QuickJS** | 統合 `AtomTable`（文字列インターン）、Latin-1 / UTF-16 二重文字列 | IC無し探索、DOM循環参照に弱い参照カウントGC |
+| **Oxc / Biome** | Bump/Flat Arena上のAST（バイトコード生成直後に `O(1)` 一括解放） | ASTノードごとの個別ヒープ確保 |
+| **RE2 / Rust regex** | Thompson NFA / PikeVM による `O(pattern * input)` 線形時間正規表現 | バックトラック方式の ReDoS 脆弱性 |
+
+---
+
+## 3. ワークスペース構成
+
+```text
+js-engine/
+├── Cargo.toml                 # 外部依存ゼロ Workspace root
+├── flake.nix                  # 再現可能な Nix Flake 開発・ビルド環境
+├── docs/
+│   └── architecture.md        # 本設計仕様書
+└── crates/
+    ├── js_common/             # Span, SourceFile, AtomTable, Latin-1/UTF-16変換
+    ├── js_syntax/             # Lexer (ASI/RegExp対応), Flat Arena AST, Parser (ES6+/ESM)
+    ├── js_bytecode/           # 32bit固定長命令ISA, スコープ/TDZ/Upvalue/ESMコンパイラ, 逆アセンブラ
+    ├── js_vm/                 # JsValue(NaN-boxing), 型別Arena Heap, Shape/4-way PIC,
+    │                          # Incremental Tri-color GC, PikeVM RegExp, Register VM,
+    │                          # Built-ins (Object/Array/String/Number/Math/Error/Symbol/JSON/
+    │                          #            Promise/RegExp/Map/Set/ArrayBuffer/TypedArray), Embedder API
+    ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
+    └── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
+                               #              --stress-gc, --gc-stats, --max-fuel)
+```
+
+---
+
+## 4. `JsValue` 64-bit NaN-Boxing レイアウト
+
+すべてのJS値は `#[repr(transparent)] pub struct JsValue(u64);`（8バイト固定）で表現します。
+ヒープ参照に生ポインタ（48bit）ではなく **32bit Arenaインデックス (`u32`)** を採用するため、上位19bitがリッチなタグ・インライン領域として利用できます。
+
+```text
+通常 f64        : [ IEEE 754 Double (64 bits) ]
+Canonical NaN   : 0x7FF8_0000_0000_0000  (※全NaNをこれへ正規化し負のNaN衝突を防ぐ)
+Tagged プレフィックス: 0xFFF8_0000_0000_0000  (上位13bitがすべて1)
+
+1) インライン短文字列 (SSO: 1..=6バイト ASCII)
+   [1111111111111][ len: 3bit (1..=6) ][ bytes[0..6]: 48bit (未使用領域は0) ]
+
+2) タグ付き値 (bits 50..=48 == 0)
+   [1111111111111][ 000 ][ sub_tag: 16bit (bits 47..=32) ][ payload: 32bit (bits 31..=0) ]
+```
+
+### 主な `sub_tag` 一覧
+
+| `sub_tag` | 意味 | `payload (u32)` |
+| :--- | :--- | :--- |
+| `0x0001` | `Undefined` | `0` |
+| `0x0002` | `Null` | `0` |
+| `0x0003` | `Boolean` | `0` (`false`) / `1` (`true`) |
+| `0x0004` | `UninitializedTDZ` | `0`（`let`/`const` 初期化前検知用） |
+| `0x0005` | `EmptyString` | `0`（空文字 `""` をアロケーションゼロ化） |
+| `0x0010` | `Int32` | `i32`（`u32` ビット列として格納） |
+| `0x0020` | `AtomString` | `AtomId(u32)` |
+| `0x0021` | `HeapString` | `StringId(u32)` |
+| `0x0030` | `Object` | `ObjectId(u32)` |
+| `0x0031` | `Array` | `ArrayId(u32)` |
+| `0x0032` | `Function` | `FunctionId(u32)` |
+| `0x0033` | `NativeFn` | `NativeFnId(u32)` |
+| `0x0034` | `HostObject` | `HostObjectId(u32)` |
+| `0x0035` | `Symbol` | `SymbolId(u32)` |
+| `0x0036` | `Accessor` | `AccessorId(u32)` |
+
+---
+
+## 5. データ指向ヒープ & オブジェクトモデル
+
+### 5.1 型別ジェネレーショナル Arena (`TypedArena<T>`)
+`objects`, `prop_slots`, `accessors`, `exotics`, `async_frames`, `buffers`, `arrays`, `functions`, `upvalues`, `strings`, `host_objects` の各種別ごとに連続配列 `Vec<ArenaSlot<T>>` を持ち、空きスロットは free-list で再利用します。
+
+### 5.2 12バイト Hot `ObjectRecord` + `Shape` 遷移木
+アクセス頻度の低い `prototype` や `extensible` フラグ、`PropertyFlags`（`writable` / `enumerable` / `configurable` / `accessor`）は共有 `Shape` 側へ集約し、オブジェクト本体を **12バイト** に圧縮します（コンパイル時 `assert!` で保証）。
+
+```rust
+pub struct ObjectRecord {
+    pub shape: ShapeId,        // 4 bytes: 構造定義・__proto__・属性への参照
+    pub slots: PropStorageId,  // 4 bytes: プロパティ値配列スロットのID
+    pub exotic: u32,           // 4 bytes: ExoticData ID (未使用時 u32::MAX)
+}
+```
+
+- `ExoticData` により `Error`, `Promise`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `TypedArray` の拡張データをホットパスから分離。
+- `Shape` のキーは `PropKey::{Atom(AtomId), Symbol(SymbolId)}` をサポート。
+
+### 5.3 4-way Polymorphic Inline Cache (PIC)
+各関数の `FeedbackVector` は、`GetProp` / `SetProp` の各命令サイトごとに `ic_slot: u16` を持ち、最大4種類の `Shape` とオフセットをインラインキャッシュします。
+
+- **Read (`GetProp`) / Write (`SetProp`)**: キャッシュヒット時は `slots[offset]` を `O(1)` で直接参照・更新。インクリメンタルGC中は書き込み時に Write Barrier を発火。
+
+### 5.4 文字列の3階層表現
+1. **Empty / 6-byte Inline ASCII (SSO)**: ヒープ確保ゼロ。
+2. **`AtomString`**: `AtomTable` 内のインターン文字列（識別子・プロパティ名・短いリテラル）。
+3. **`HeapString`**: 動的生成文字列。全文字 `<= U+00FF` なら **`Latin1(Box<[u8]>)`**、絵文字や日本語を含む場合のみ **`Utf16(Box<[u16]>)`** に格納。
+
+---
+
+## 6. フロントエンド & 32bit固定長レジスタVM
+
+### 6.1 Flat Arena AST (`AstArena`)
+- `ExprId(u32)` / `StmtId(u32)` でフラットな `Vec<Expr>` / `Vec<Stmt>` をインデックス参照。
+- `Runtime::compile` / `Runtime::compile_module` 内でバイトコード生成直後に `AstArena::clear()` を呼び出し、`O(1)` で一括解放。
+
+### 6.2 32bit固定長命令フォーマット (`Instruction(u32)`)
+```text
+ABC  : [ op: 8bit ][ A: 8bit ][ B: 8bit ][ C: 8bit ]
+ABx  : [ op: 8bit ][ A: 8bit ][ Bx: 16bit (unsigned) ]
+AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
+```
+
+- ゼロコスト例外テーブル (`ExceptionHandler`) による `try / catch / finally` 実装。
+- Lua方式の **Open / Closed Upvalue** クロージャ、`SuspendedAsyncFrame` による `async / await`。
+- レキシカルに隔離された **ES Modules** (`compile_module` + `ImportModule` / `ExportBinding` + `module_cache` による循環参照対応)。
+- **PikeVM 正規表現エンジン** (`crates/js_vm/src/regexp.rs`): AST からの前方ワンパスコンパイル + ステップ単位定数世代重複排除により `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。
+
+### 6.3 Fuel ベースの中断制御（ブラウザフリーズ防止）
+後方ジャンプ（ループ先頭）および関数呼び出し時に `fuel: u64` をデクリメントし、`fuel` 枯渇または `InterruptHandle` (`AtomicBool`) 検知で `VmError::Interrupted` を安全に返却。
+
+---
+
+## 7. Incremental Tri-Color Mark & Sweep GC
+
+### 7.1 インクリメンタル動作と Write Barrier
+- `Runtime::gc_step(work_budget)` により `Idle` → `Marking(Tracer)` → `Sweeping` → `Idle` を分割実行可能。
+- `incremental_active` 中のヒープ書き込み（`Object` / `PIC` / `Array` / `Map` / `Set` / `Upvalue` / `PromiseAllStep`）で `Heap::write_barrier` が `barrier_buffer` へ記録し、次ステップおよびルート再走査時に回収漏れを防止。
+- 閾値自動起動 (`gc_threshold`)、`max_heap_objects` による `OutOfMemory` ガード、`--stress-gc` モードを完備。
+
+### 7.2 ブラウザ DOM 循環参照の回収 (`HostTrace`)
+`HostObject` トレイトの `fn trace(&self, tracer: &mut dyn TraceSink)` により、`DOM Element -> JS Closure -> Outer Scope -> DOM Element` の言語境界をまたぐ循環参照も確実に回収する。
+
+---
+
+## 8. Embedder API・C ABI とマイルストーン進捗
+
+### 8.1 Embedder 境界 (`js_vm::embedder` / `js_ffi`)
+- **`Runtime` / `Realm`**: スレッド単位のランタイムと独立したグローバル/プロトタイプ/モジュールキャッシュ空間。
+- **`HostHooks`**: `console_log`, `now_millis`, `load_module(referrer, specifier)` を注入可能。
+- **`HostObject` / `HostTrace`**: 外部オブジェクト連携とGCトレース。
+- **`MicrotaskQueue`**: `Promise` および `async`/`await` を HTML Event Loop から駆動 (`drain_microtasks`)。
+- **`js_ffi` C ABI**: `js_runtime_new`, `js_runtime_free`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_drain_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`。
+
+### 8.2 全4マイルストーン実装状況
+1. **Milestone 1（完了）**: 6クレート基盤、`JsValue`(NaN-boxing + 6B SSO)、`AstArena`、Lexer/Parser、32bitレジスタBytecode + Disassembler、クロージャ/Upvalue、`Shape` + IC、Tri-color GC + `HostTrace` + `--stress-gc`、`InterruptHandle`、`js_ffi`、`js_cli`。
+2. **Milestone 2（完了）**: `try/catch/finally`、コンストラクタ、Property Attributes / Accessors、`Object`/`Array`/`String`/`Number`/`Math`/`Error` 組み込み拡充、4-way PIC、閾値自動GCと `OutOfMemory` ガード。
+3. **Milestone 3（完了）**: テンプレートリテラル、`?.`、分割代入、デフォルト/Rest/Spread、`for...of`、`class`/`extends`/`super`/`static`、`Symbol`、スクラッチ `JSON`、`Promise` / `async-await` + `MicrotaskQueue` 実稼働。
+4. **Milestone 4（完了）**: 自前 PikeVM `RegExp` (ReDoS耐性)、レキシカル隔離 ES Modules (`import`/`export`・循環参照・キャッシュ対応)、`Map`/`Set` (SameValueZero)、`ArrayBuffer`/`Uint8Array`/`Int32Array`/`Float64Array`、Write Barrier 付きインクリメンタル GC (`gc_step`)、C ABI 拡張、CLI `--module` / `--gc-stats`。

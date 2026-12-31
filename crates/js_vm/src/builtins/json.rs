@@ -1,0 +1,511 @@
+use std::collections::HashSet;
+
+use js_common::AtomId;
+
+use crate::arena::RealmId;
+use crate::builtins::define_method_atom;
+use crate::embedder::VmError;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+pub fn install(rt: &mut Runtime, realm: RealmId) {
+    let obj_proto = rt.realms[realm.0 as usize].object_proto;
+    let json_obj = rt.heap.alloc_object(Some(obj_proto));
+    define_method_atom(rt, json_obj, AtomId::PARSE, json_parse);
+    define_method_atom(rt, json_obj, AtomId::STRINGIFY, json_stringify);
+    rt.set_global(realm, AtomId::JSON, JsValue::from_object(json_obj));
+}
+
+fn json_parse(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let src = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
+    let mut parser = JsonParser {
+        bytes: src.as_bytes(),
+        src: &src,
+        pos: 0,
+    };
+    let val = parser.parse_value(rt, realm)?;
+    parser.skip_ws();
+    if parser.pos < parser.bytes.len() {
+        return Err(VmError::SyntaxError(format!(
+            "unexpected trailing character in JSON at position {}",
+            parser.pos
+        )));
+    }
+    if let Some(reviver) = args.get(1).copied().filter(|v| v.is_function()) {
+        let root_mark = rt.push_root(val);
+        rt.push_root(reviver);
+        let res = apply_reviver(rt, realm, reviver, JsValue::EMPTY_STR, val);
+        rt.pop_roots(root_mark);
+        return res;
+    }
+    Ok(val)
+}
+
+fn apply_reviver(
+    rt: &mut Runtime,
+    realm: RealmId,
+    reviver: JsValue,
+    key: JsValue,
+    val: JsValue,
+) -> Result<JsValue, VmError> {
+    if let Some(arr_id) = val.as_array() {
+        let len = rt.heap.arrays.get(arr_id.0).elements.len();
+        for i in 0..len {
+            let elem = rt.heap.arrays.get(arr_id.0).elements[i];
+            let k = rt.alloc_string_value(&i.to_string());
+            let new_elem = apply_reviver(rt, realm, reviver, k, elem)?;
+            rt.heap.arrays.get_mut(arr_id.0).elements[i] = new_elem;
+        }
+    } else if let Some(obj_id) = val.as_object() {
+        let keys = rt.heap.own_enumerable_atoms(obj_id);
+        for a in keys {
+            let prop_val = rt.heap.get_property(obj_id, a);
+            let k_str = rt.atoms.get(a).to_string();
+            let k = rt.alloc_string_value(&k_str);
+            let new_val = apply_reviver(rt, realm, reviver, k, prop_val)?;
+            if new_val.is_undefined() {
+                rt.heap.delete_own_property(obj_id, a.into());
+            } else {
+                rt.heap.set_own_property(obj_id, a, new_val);
+            }
+        }
+    }
+    rt.call_value(realm, reviver, JsValue::UNDEFINED, &[key, val])
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_value(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
+        self.skip_ws();
+        let Some(b) = self.peek() else {
+            return Err(VmError::SyntaxError("unexpected end of JSON input".into()));
+        };
+        match b {
+            b'"' => {
+                let s = self.parse_string()?;
+                Ok(rt.alloc_string_value(&s))
+            }
+            b'{' => self.parse_object(rt, realm),
+            b'[' => self.parse_array(rt, realm),
+            b't' => {
+                self.expect_bytes(b"true")?;
+                Ok(JsValue::TRUE)
+            }
+            b'f' => {
+                self.expect_bytes(b"false")?;
+                Ok(JsValue::FALSE)
+            }
+            b'n' => {
+                self.expect_bytes(b"null")?;
+                Ok(JsValue::NULL)
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            other => Err(VmError::SyntaxError(format!(
+                "unexpected token '{}' in JSON at position {}",
+                other as char, self.pos
+            ))),
+        }
+    }
+
+    fn expect_bytes(&mut self, expected: &[u8]) -> Result<(), VmError> {
+        if self.bytes.get(self.pos..self.pos + expected.len()) == Some(expected) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            Err(VmError::SyntaxError(format!(
+                "invalid literal in JSON at position {}",
+                self.pos
+            )))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, VmError> {
+        self.pos += 1; // opening quote
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| VmError::SyntaxError("unterminated escape in JSON".into()))?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0C'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code)
+                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                        {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            let ch = String::from_utf16_lossy(&[code, low]);
+                            out.push_str(&ch);
+                        } else {
+                            let ch = char::from_u32(code as u32).unwrap_or('\u{FFFD}');
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err(VmError::SyntaxError("invalid escape in JSON string".into())),
+                }
+            } else if b < 0x20 {
+                return Err(VmError::SyntaxError("control char in JSON string".into()));
+            } else {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                self.pos += ch.len_utf8();
+                out.push(ch);
+            }
+        }
+        Err(VmError::SyntaxError("unterminated string in JSON".into()))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, VmError> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(VmError::SyntaxError("incomplete \\u escape in JSON".into()));
+        }
+        let hex = &self.src[self.pos..self.pos + 4];
+        self.pos += 4;
+        u16::from_str_radix(hex, 16)
+            .map_err(|_| VmError::SyntaxError("invalid \\u escape in JSON".into()))
+    }
+
+    fn parse_number(&mut self) -> Result<JsValue, VmError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digits_start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.pos == digits_start {
+            return Err(VmError::SyntaxError("invalid number in JSON".into()));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(VmError::SyntaxError("invalid fraction in JSON number".into()));
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(VmError::SyntaxError("invalid exponent in JSON number".into()));
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        let n = raw
+            .parse::<f64>()
+            .map_err(|_| VmError::SyntaxError("invalid number in JSON".into()))?;
+        Ok(JsValue::from_number(n))
+    }
+
+    fn parse_array(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
+        self.pos += 1; // '['
+        let arr = rt.heap.alloc_array(Vec::new());
+        let arr_val = JsValue::from_array(arr);
+        let root_mark = rt.push_root(arr_val);
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            rt.pop_roots(root_mark);
+            return Ok(arr_val);
+        }
+        loop {
+            let elem = match self.parse_value(rt, realm) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            rt.heap.arrays.get_mut(arr.0).elements.push(elem);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    rt.pop_roots(root_mark);
+                    return Ok(arr_val);
+                }
+                _ => {
+                    rt.pop_roots(root_mark);
+                    return Err(VmError::SyntaxError("expected ',' or ']' in JSON array".into()));
+                }
+            }
+        }
+    }
+
+    fn parse_object(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
+        self.pos += 1; // '{'
+        let proto = rt.realms[realm.0 as usize].object_proto;
+        let obj = rt.heap.alloc_object(Some(proto));
+        let obj_val = JsValue::from_object(obj);
+        let root_mark = rt.push_root(obj_val);
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            rt.pop_roots(root_mark);
+            return Ok(obj_val);
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                rt.pop_roots(root_mark);
+                return Err(VmError::SyntaxError("expected string key in JSON object".into()));
+            }
+            let key_s = match self.parse_string() {
+                Ok(s) => s,
+                Err(e) => {
+                    rt.pop_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                rt.pop_roots(root_mark);
+                return Err(VmError::SyntaxError("expected ':' in JSON object".into()));
+            }
+            self.pos += 1;
+            let val = match self.parse_value(rt, realm) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root_mark);
+                    return Err(e);
+                }
+            };
+            let key_atom = rt.atoms.intern(&key_s);
+            rt.heap.set_own_property(obj, key_atom, val);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    rt.pop_roots(root_mark);
+                    return Ok(obj_val);
+                }
+                _ => {
+                    rt.pop_roots(root_mark);
+                    return Err(VmError::SyntaxError("expected ',' or '}' in JSON object".into()));
+                }
+            }
+        }
+    }
+}
+
+fn json_stringify(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let indent = match args.get(2).copied() {
+        Some(v) if v.is_number() => {
+            let n = (v.to_number_lossy() as i32).clamp(0, 10) as usize;
+            " ".repeat(n)
+        }
+        Some(v) if v.is_string() => {
+            let s = rt.format_value(v);
+            s.chars().take(10).collect()
+        }
+        _ => String::new(),
+    };
+    let mut visited = HashSet::new();
+    let Some(out) = stringify_value(rt, realm, value, &indent, 0, &mut visited)? else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    Ok(rt.alloc_string_value(&out))
+}
+
+fn stringify_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    mut val: JsValue,
+    indent: &str,
+    depth: usize,
+    visited: &mut HashSet<u64>,
+) -> Result<Option<String>, VmError> {
+    if let Some(obj_id) = val.as_object() {
+        let to_json = rt.heap.get_property(obj_id, AtomId::TO_JSON);
+        if to_json.is_function() {
+            val = rt.call_value(realm, to_json, val, &[])?;
+        }
+    }
+
+    if val.is_undefined() || val.is_function() || val.is_symbol() {
+        return Ok(None);
+    }
+    if val.is_null() {
+        return Ok(Some("null".into()));
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(Some(if b { "true".into() } else { "false".into() }));
+    }
+    if let Some(n) = val.as_number() {
+        return Ok(Some(if n.is_finite() {
+            rt.format_value(val)
+        } else {
+            "null".into()
+        }));
+    }
+    if val.is_string() {
+        let s = rt.format_value(val);
+        return Ok(Some(escape_json_string(&s)));
+    }
+    if let Some(arr_id) = val.as_array() {
+        let bits = val.raw_bits();
+        if !visited.insert(bits) {
+            return Err(VmError::TypeError("Converting circular structure to JSON".into()));
+        }
+        let els = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if els.is_empty() {
+            visited.remove(&bits);
+            return Ok(Some("[]".into()));
+        }
+        let mut out = String::from("[");
+        let next_depth = depth + 1;
+        for (i, el) in els.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if !indent.is_empty() {
+                out.push('\n');
+                for _ in 0..next_depth {
+                    out.push_str(indent);
+                }
+            }
+            match stringify_value(rt, realm, el, indent, next_depth, visited)? {
+                Some(s) => out.push_str(&s),
+                None => out.push_str("null"),
+            }
+        }
+        if !indent.is_empty() {
+            out.push('\n');
+            for _ in 0..depth {
+                out.push_str(indent);
+            }
+        }
+        out.push(']');
+        visited.remove(&bits);
+        return Ok(Some(out));
+    }
+    if let Some(obj_id) = val.as_object() {
+        let bits = val.raw_bits();
+        if !visited.insert(bits) {
+            return Err(VmError::TypeError("Converting circular structure to JSON".into()));
+        }
+        let keys = rt.heap.own_enumerable_atoms(obj_id);
+        let mut pairs = Vec::new();
+        let next_depth = depth + 1;
+        for a in keys {
+            let prop_val = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
+            if let Some(s) = stringify_value(rt, realm, prop_val, indent, next_depth, visited)? {
+                let k = rt.atoms.get(a);
+                let mut entry = escape_json_string(k);
+                if indent.is_empty() {
+                    entry.push(':');
+                } else {
+                    entry.push_str(": ");
+                }
+                entry.push_str(&s);
+                pairs.push(entry);
+            }
+        }
+        visited.remove(&bits);
+        if pairs.is_empty() {
+            return Ok(Some("{}".into()));
+        }
+        let mut out = String::from("{");
+        for (i, p) in pairs.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            if !indent.is_empty() {
+                out.push('\n');
+                for _ in 0..next_depth {
+                    out.push_str(indent);
+                }
+            }
+            out.push_str(&p);
+        }
+        if !indent.is_empty() {
+            out.push('\n');
+            for _ in 0..depth {
+                out.push_str(indent);
+            }
+        }
+        out.push('}');
+        return Ok(Some(out));
+    }
+    Ok(None)
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

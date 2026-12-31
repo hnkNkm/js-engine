@@ -1,0 +1,2873 @@
+use js_common::{AtomId, Span};
+use js_syntax::{
+    ArrayElem, AssignOp, AstArena, BinaryOp, BindingPattern, CallArg, ClassData, ExprId, ExprKind,
+    FunctionData, ImportSpecifier, LogicalOp, Program, PropKeyKind, PropKind, StmtId, StmtKind,
+    UnaryOp, UpdateOp, VarKind,
+};
+
+use crate::chunk::{BytecodeChunk, Constant, ExceptionHandler, FunctionProto, UpvalueDesc};
+use crate::isa::{Instruction, OpCode};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileError {
+    pub message: String,
+    pub span: Span,
+}
+
+pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
+    let mut builder = ChunkBuilder { protos: Vec::new() };
+    let mut ctx = FnCompiler::new(None, 0, false, None);
+
+    let script_result_reg = ctx.alloc_reg(Span::DUMMY)?;
+    ctx.emit(Instruction::abx(OpCode::LoadUndefined, script_result_reg, 0));
+    ctx.last_script_value_reg = Some(script_result_reg);
+
+    ctx.hoist_statements(&program.body, arena, &mut builder, true)?;
+    for &stmt_id in &program.body {
+        ctx.compile_stmt(stmt_id, arena, &mut builder, true)?;
+    }
+
+    ctx.emit(Instruction::abx(OpCode::Return, script_result_reg, 0));
+
+    let proto = ctx.finish();
+    let entry_proto = builder.push_proto(proto);
+    Ok(BytecodeChunk {
+        protos: builder.protos,
+        entry_proto,
+    })
+}
+
+pub fn compile_module(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
+    let mut builder = ChunkBuilder { protos: Vec::new() };
+    let mut ctx = FnCompiler::new(None, 0, false, None);
+
+    let result_reg = ctx.alloc_reg(Span::DUMMY)?;
+    ctx.emit(Instruction::abx(OpCode::LoadUndefined, result_reg, 0));
+
+    ctx.hoist_statements(&program.body, arena, &mut builder, false)?;
+    for &stmt_id in &program.body {
+        ctx.compile_stmt(stmt_id, arena, &mut builder, false)?;
+    }
+
+    ctx.emit(Instruction::abx(OpCode::Return, result_reg, 0));
+
+    let proto = ctx.finish();
+    let entry_proto = builder.push_proto(proto);
+    Ok(BytecodeChunk {
+        protos: builder.protos,
+        entry_proto,
+    })
+}
+
+struct ChunkBuilder {
+    protos: Vec<FunctionProto>,
+}
+
+impl ChunkBuilder {
+    fn push_proto(&mut self, proto: FunctionProto) -> u32 {
+        let idx = u32::try_from(self.protos.len()).expect("too many functions");
+        self.protos.push(proto);
+        idx
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Local {
+    name: AtomId,
+    reg: u8,
+    scope_depth: u32,
+    is_const: bool,
+    is_captured: bool,
+}
+
+struct LoopCtx {
+    scope_depth: u32,
+    is_switch: bool,
+    break_jumps: Vec<usize>,
+    continue_jumps: Vec<usize>,
+}
+
+struct FnCompiler {
+    name: Option<AtomId>,
+    param_count: u8,
+    is_async: bool,
+    code: Vec<Instruction>,
+    constants: Vec<Constant>,
+    locals: Vec<Local>,
+    upvalues: Vec<UpvalueDesc>,
+    nested_protos: Vec<u32>,
+    exception_handlers: Vec<ExceptionHandler>,
+    scope_depth: u32,
+    next_reg: u8,
+    max_regs: u8,
+    ic_count: u16,
+    loops: Vec<LoopCtx>,
+    finally_stack: Vec<StmtId>,
+    enclosing: Option<Box<FnCompiler>>,
+    last_script_value_reg: Option<u8>,
+}
+
+enum ResolvedVar {
+    Local { reg: u8, is_const: bool },
+    Upvalue { index: u8, is_const: bool },
+    Global,
+}
+
+fn collect_pattern_idents(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
+    match pattern {
+        BindingPattern::Ident(a) => out.push(*a),
+        BindingPattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                collect_pattern_idents(&e.target, out);
+            }
+            if let Some(r) = rest {
+                collect_pattern_idents(r, out);
+            }
+        }
+        BindingPattern::Object { props, rest } => {
+            for p in props {
+                collect_pattern_idents(&p.target, out);
+            }
+            if let Some(r) = rest {
+                out.push(*r);
+            }
+        }
+    }
+}
+
+impl FnCompiler {
+    fn new(
+        name: Option<AtomId>,
+        param_count: u8,
+        is_async: bool,
+        enclosing: Option<FnCompiler>,
+    ) -> Self {
+        Self {
+            name,
+            param_count,
+            is_async,
+            code: Vec::new(),
+            constants: Vec::new(),
+            locals: Vec::new(),
+            upvalues: Vec::new(),
+            nested_protos: Vec::new(),
+            exception_handlers: Vec::new(),
+            scope_depth: 0,
+            next_reg: 0,
+            max_regs: 0,
+            ic_count: 0,
+            loops: Vec::new(),
+            finally_stack: Vec::new(),
+            enclosing: enclosing.map(Box::new),
+            last_script_value_reg: None,
+        }
+    }
+
+    fn alloc_reg(&mut self, span: Span) -> Result<u8, CompileError> {
+        let r = self.next_reg;
+        if r == u8::MAX {
+            return Err(CompileError {
+                message: "function exceeded 255 register limit".into(),
+                span,
+            });
+        }
+        self.next_reg += 1;
+        if self.next_reg > self.max_regs {
+            self.max_regs = self.next_reg;
+        }
+        Ok(r)
+    }
+
+    fn alloc_temp(&mut self, span: Span) -> Result<u8, CompileError> {
+        self.alloc_reg(span)
+    }
+
+    fn alloc_temp_block(&mut self, count: u8, span: Span) -> Result<u8, CompileError> {
+        let start = self.next_reg;
+        if (start as u16) + (count as u16) > 255 {
+            return Err(CompileError {
+                message: "expression exceeded 255 register limit".into(),
+                span,
+            });
+        }
+        self.next_reg += count;
+        if self.next_reg > self.max_regs {
+            self.max_regs = self.next_reg;
+        }
+        Ok(start)
+    }
+
+    fn emit(&mut self, inst: Instruction) -> usize {
+        let idx = self.code.len();
+        self.code.push(inst);
+        idx
+    }
+
+    fn emit_jump(&mut self, op: OpCode, cond_reg: u8) -> usize {
+        self.emit(Instruction::asbx(op, cond_reg, 0))
+    }
+
+    fn patch_jump(
+        &mut self,
+        jump_idx: usize,
+        target_idx: usize,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let rel = (target_idx as isize) - ((jump_idx + 1) as isize);
+        let sbx = i16::try_from(rel).map_err(|_| CompileError {
+            message: "jump offset out of 16-bit signed range".into(),
+            span,
+        })?;
+        let orig = self.code[jump_idx];
+        self.code[jump_idx] = Instruction::asbx(orig.op(), orig.a(), sbx);
+        Ok(())
+    }
+
+    fn add_const(&mut self, c: Constant, span: Span) -> Result<u16, CompileError> {
+        for (i, existing) in self.constants.iter().enumerate() {
+            let matched = match (existing, c) {
+                (Constant::Int(a), Constant::Int(b)) => *a == b,
+                (Constant::Float(a), Constant::Float(b)) => a.to_bits() == b.to_bits(),
+                (Constant::Atom(a), Constant::Atom(b)) => *a == b,
+                _ => false,
+            };
+            if matched {
+                return Ok(i as u16);
+            }
+        }
+        let idx = u16::try_from(self.constants.len()).map_err(|_| CompileError {
+            message: "constant pool exceeded u16::MAX".into(),
+            span,
+        })?;
+        self.constants.push(c);
+        Ok(idx)
+    }
+
+    fn alloc_ic_slot(&mut self, span: Span) -> Result<u16, CompileError> {
+        let slot = self.ic_count;
+        if slot == u16::MAX {
+            return Err(CompileError {
+                message: "inline cache slot overflow".into(),
+                span,
+            });
+        }
+        self.ic_count += 1;
+        Ok(slot)
+    }
+
+    fn add_nested_proto(&mut self, proto_id: u32, span: Span) -> Result<u16, CompileError> {
+        let idx = u16::try_from(self.nested_protos.len()).map_err(|_| CompileError {
+            message: "nested function count exceeded u16::MAX".into(),
+            span,
+        })?;
+        self.nested_protos.push(proto_id);
+        Ok(idx)
+    }
+
+    fn begin_scope(&mut self) {
+        self.scope_depth += 1;
+    }
+
+    fn end_scope(&mut self) {
+        let depth = self.scope_depth;
+        let mut first_captured: Option<u8> = None;
+        let mut pop_count = 0usize;
+        for local in self.locals.iter().rev() {
+            if local.scope_depth < depth {
+                break;
+            }
+            if local.is_captured {
+                first_captured = Some(local.reg);
+            }
+            pop_count += 1;
+        }
+        if let Some(first_reg) = first_captured {
+            self.emit(Instruction::abx(OpCode::CloseUpvalues, first_reg, 0));
+        }
+        for _ in 0..pop_count {
+            let local = self.locals.pop().unwrap();
+            if local.reg + 1 == self.next_reg {
+                self.next_reg = local.reg;
+            }
+        }
+        self.scope_depth -= 1;
+    }
+
+    fn emit_close_to_depth(&mut self, target_depth: u32) {
+        let mut first_captured: Option<u8> = None;
+        for local in self.locals.iter().rev() {
+            if local.scope_depth <= target_depth {
+                break;
+            }
+            if local.is_captured {
+                first_captured = Some(local.reg);
+            }
+        }
+        if let Some(reg) = first_captured {
+            self.emit(Instruction::abx(OpCode::CloseUpvalues, reg, 0));
+        }
+    }
+
+    fn declare_local(
+        &mut self,
+        name: AtomId,
+        is_const: bool,
+        span: Span,
+    ) -> Result<u8, CompileError> {
+        let depth = self.scope_depth;
+        for local in self.locals.iter().rev() {
+            if local.scope_depth < depth {
+                break;
+            }
+            if local.name == name {
+                return Ok(local.reg);
+            }
+        }
+        let reg = self.alloc_reg(span)?;
+        self.locals.push(Local {
+            name,
+            reg,
+            scope_depth: depth,
+            is_const,
+            is_captured: false,
+        });
+        Ok(reg)
+    }
+
+    fn declare_lexical_in_current_scope(
+        &mut self,
+        name: AtomId,
+        is_const: bool,
+        span: Span,
+    ) -> Result<u8, CompileError> {
+        let depth = self.scope_depth;
+        for local in self.locals.iter().rev() {
+            if local.scope_depth < depth {
+                break;
+            }
+            if local.name == name {
+                return Err(CompileError {
+                    message: "duplicate lexical declaration in same scope".into(),
+                    span,
+                });
+            }
+        }
+        let reg = self.alloc_reg(span)?;
+        self.locals.push(Local {
+            name,
+            reg,
+            scope_depth: depth,
+            is_const,
+            is_captured: false,
+        });
+        self.emit(Instruction::abx(OpCode::LoadTdz, reg, 0));
+        Ok(reg)
+    }
+
+    fn lookup_local_in_self(&self, name: AtomId) -> Option<(usize, u8, bool)> {
+        for (i, local) in self.locals.iter().enumerate().rev() {
+            if local.name == name {
+                return Some((i, local.reg, local.is_const));
+            }
+        }
+        None
+    }
+
+    fn add_upvalue(&mut self, is_local: bool, index: u8, span: Span) -> Result<u8, CompileError> {
+        for (i, uv) in self.upvalues.iter().enumerate() {
+            if uv.is_local == is_local && uv.index == index {
+                return Ok(i as u8);
+            }
+        }
+        if self.upvalues.len() >= 255 {
+            return Err(CompileError {
+                message: "closure exceeded 255 upvalue limit".into(),
+                span,
+            });
+        }
+        let idx = self.upvalues.len() as u8;
+        self.upvalues.push(UpvalueDesc { is_local, index });
+        Ok(idx)
+    }
+
+    fn resolve_upvalue(
+        &mut self,
+        name: AtomId,
+        span: Span,
+    ) -> Result<Option<(u8, bool)>, CompileError> {
+        let Some(enclosing) = self.enclosing.as_deref_mut() else {
+            return Ok(None);
+        };
+        if let Some((local_idx, reg, is_const)) = enclosing.lookup_local_in_self(name) {
+            enclosing.locals[local_idx].is_captured = true;
+            let uv_idx = self.add_upvalue(true, reg, span)?;
+            return Ok(Some((uv_idx, is_const)));
+        }
+        if let Some((parent_uv_idx, is_const)) = enclosing.resolve_upvalue(name, span)? {
+            let uv_idx = self.add_upvalue(false, parent_uv_idx, span)?;
+            return Ok(Some((uv_idx, is_const)));
+        }
+        Ok(None)
+    }
+
+    fn resolve_var(&mut self, name: AtomId, span: Span) -> Result<ResolvedVar, CompileError> {
+        if let Some((_, reg, is_const)) = self.lookup_local_in_self(name) {
+            return Ok(ResolvedVar::Local { reg, is_const });
+        }
+        if let Some((index, is_const)) = self.resolve_upvalue(name, span)? {
+            return Ok(ResolvedVar::Upvalue { index, is_const });
+        }
+        Ok(ResolvedVar::Global)
+    }
+
+    fn hoist_statements(
+        &mut self,
+        stmts: &[StmtId],
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
+        for &stmt_id in stmts {
+            self.hoist_vars_in_stmt(stmt_id, arena, is_script)?;
+        }
+        if !is_script {
+            for &stmt_id in stmts {
+                let stmt = arena.stmt(stmt_id);
+                match &stmt.kind {
+                    StmtKind::Import { specifiers, .. } => {
+                        for spec in specifiers {
+                            let local = match spec {
+                                ImportSpecifier::Namespace(l)
+                                | ImportSpecifier::Default(l)
+                                | ImportSpecifier::Named { local: l, .. } => *l,
+                            };
+                            self.declare_local(local, true, stmt.span)?;
+                        }
+                    }
+                    StmtKind::ExportNamed { decl: Some(d_id), .. } => {
+                        let inner = arena.stmt(*d_id);
+                        match &inner.kind {
+                            StmtKind::VarDecl { kind, decls }
+                                if matches!(kind, VarKind::Let | VarKind::Const) =>
+                            {
+                                let mut names = Vec::new();
+                                for d in decls {
+                                    collect_pattern_idents(&d.pattern, &mut names);
+                                    for name in names.drain(..) {
+                                        self.declare_lexical_in_current_scope(
+                                            name,
+                                            *kind == VarKind::Const,
+                                            d.span,
+                                        )?;
+                                    }
+                                }
+                            }
+                            StmtKind::ClassDecl(data) => {
+                                if let Some(name) = data.name {
+                                    self.declare_lexical_in_current_scope(name, false, data.span)?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    StmtKind::VarDecl { kind, decls }
+                        if matches!(kind, VarKind::Let | VarKind::Const) =>
+                    {
+                        let mut names = Vec::new();
+                        for d in decls {
+                            collect_pattern_idents(&d.pattern, &mut names);
+                            for name in names.drain(..) {
+                                self.declare_lexical_in_current_scope(
+                                    name,
+                                    *kind == VarKind::Const,
+                                    d.span,
+                                )?;
+                            }
+                        }
+                    }
+                    StmtKind::ClassDecl(data) => {
+                        if let Some(name) = data.name {
+                            self.declare_lexical_in_current_scope(name, false, data.span)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            match &stmt.kind {
+                StmtKind::FunctionDecl(data) => {
+                    let name = data.name.expect("function decl must have name");
+                    if is_script {
+                        let proto_id = self.compile_function_proto(data, arena, builder)?;
+                        let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                        let tmp = self.alloc_temp(data.span)?;
+                        self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                        let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
+                        self.emit(Instruction::abx(OpCode::SetGlobal, tmp, atom_idx));
+                        self.next_reg = tmp;
+                    } else {
+                        self.declare_local(name, false, data.span)?;
+                    }
+                }
+                StmtKind::ExportNamed { decl: Some(d_id), .. } if !is_script => {
+                    if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
+                        let name = data.name.expect("function decl must have name");
+                        self.declare_local(name, false, data.span)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !is_script {
+            for &stmt_id in stmts {
+                let stmt = arena.stmt(stmt_id);
+                match &stmt.kind {
+                    StmtKind::FunctionDecl(data) => {
+                        let name = data.name.expect("function decl must have name");
+                        let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
+                        let proto_id = self.compile_function_proto(data, arena, builder)?;
+                        let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                        self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+                    }
+                    StmtKind::ExportNamed { decl: Some(d_id), .. } => {
+                        if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
+                            let name = data.name.expect("function decl must have name");
+                            let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
+                            let proto_id = self.compile_function_proto(data, arena, builder)?;
+                            let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                            self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+                            let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
+                            self.emit(Instruction::abx(OpCode::ExportBinding, reg, atom_idx));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hoist_vars_in_stmt(
+        &mut self,
+        stmt_id: StmtId,
+        arena: &AstArena,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
+        let stmt = arena.stmt(stmt_id);
+        match &stmt.kind {
+            StmtKind::VarDecl {
+                kind: VarKind::Var,
+                decls,
+            } if !is_script => {
+                let mut names = Vec::new();
+                for d in decls {
+                    collect_pattern_idents(&d.pattern, &mut names);
+                    for name in names.drain(..) {
+                        let reg = self.declare_local(name, false, d.span)?;
+                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                    }
+                }
+            }
+            StmtKind::Block(list) => {
+                for &s in list {
+                    self.hoist_vars_in_stmt(s, arena, is_script)?;
+                }
+            }
+            StmtKind::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                self.hoist_vars_in_stmt(*consequent, arena, is_script)?;
+                if let Some(alt) = alternate {
+                    self.hoist_vars_in_stmt(*alt, arena, is_script)?;
+                }
+            }
+            StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+            }
+            StmtKind::For { init, body, .. } => {
+                if let Some(init_stmt) = init {
+                    self.hoist_vars_in_stmt(*init_stmt, arena, is_script)?;
+                }
+                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+            }
+            StmtKind::ForIn {
+                var_kind: Some(VarKind::Var),
+                target_name,
+                body,
+                ..
+            } => {
+                if !is_script {
+                    let reg = self.declare_local(*target_name, false, stmt.span)?;
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                }
+                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+            }
+            StmtKind::ForOf {
+                var_kind: Some(VarKind::Var),
+                target,
+                body,
+                ..
+            } => {
+                if !is_script {
+                    let mut names = Vec::new();
+                    collect_pattern_idents(target, &mut names);
+                    for name in names {
+                        let reg = self.declare_local(name, false, stmt.span)?;
+                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                    }
+                }
+                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+            }
+            StmtKind::Switch { cases, .. } => {
+                for c in cases {
+                    for &s in &c.body {
+                        self.hoist_vars_in_stmt(s, arena, is_script)?;
+                    }
+                }
+            }
+            StmtKind::Try {
+                block,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                self.hoist_vars_in_stmt(*block, arena, is_script)?;
+                if let Some(cb) = catch_body {
+                    self.hoist_vars_in_stmt(*cb, arena, is_script)?;
+                }
+                if let Some(fb) = finally_body {
+                    self.hoist_vars_in_stmt(*fb, arena, is_script)?;
+                }
+            }
+            StmtKind::ExportNamed {
+                decl: Some(inner), ..
+            } => {
+                self.hoist_vars_in_stmt(*inner, arena, is_script)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn hoist_lexical_only(
+        &mut self,
+        stmts: &[StmtId],
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            match &stmt.kind {
+                StmtKind::VarDecl { kind, decls }
+                    if matches!(kind, VarKind::Let | VarKind::Const) =>
+                {
+                    let mut names = Vec::new();
+                    for d in decls {
+                        collect_pattern_idents(&d.pattern, &mut names);
+                        for name in names.drain(..) {
+                            self.declare_lexical_in_current_scope(
+                                name,
+                                *kind == VarKind::Const,
+                                d.span,
+                            )?;
+                        }
+                    }
+                }
+                StmtKind::ClassDecl(data) => {
+                    if let Some(name) = data.name {
+                        self.declare_lexical_in_current_scope(name, false, data.span)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            if let StmtKind::FunctionDecl(data) = &stmt.kind {
+                let name = data.name.expect("function decl must have name");
+                self.declare_local(name, false, data.span)?;
+            }
+        }
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            if let StmtKind::FunctionDecl(data) = &stmt.kind {
+                let name = data.name.expect("function decl must have name");
+                let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
+                let proto_id = self.compile_function_proto(data, arena, builder)?;
+                let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_pattern(
+        &mut self,
+        pattern: &BindingPattern,
+        src_reg: u8,
+        var_kind: Option<VarKind>,
+        is_script_top: bool,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        match pattern {
+            BindingPattern::Ident(name) => {
+                if is_script_top && self.scope_depth == 0 {
+                    let atom_idx = self.add_const(Constant::Atom(*name), span)?;
+                    self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
+                } else if let Some(vk) = var_kind {
+                    let reg = if vk == VarKind::Var {
+                        if let Some((_, r, _)) = self.lookup_local_in_self(*name) {
+                            r
+                        } else {
+                            self.declare_local(*name, false, span)?
+                        }
+                    } else {
+                        self.lookup_local_in_self(*name)
+                            .expect("lexical binding must be hoisted")
+                            .1
+                    };
+                    if reg != src_reg {
+                        self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
+                    }
+                } else {
+                    match self.resolve_var(*name, span)? {
+                        ResolvedVar::Local { reg, .. } => {
+                            if reg != src_reg {
+                                self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
+                            }
+                        }
+                        ResolvedVar::Upvalue { index, .. } => {
+                            self.emit(Instruction::abc(OpCode::SetUpval, src_reg, index, 0));
+                        }
+                        ResolvedVar::Global => {
+                            let atom_idx = self.add_const(Constant::Atom(*name), span)?;
+                            self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
+                        }
+                    }
+                }
+            }
+            BindingPattern::Array { elems, rest } => {
+                let saved = self.next_reg;
+                let idx_reg = self.alloc_temp(span)?;
+                let val_reg = self.alloc_temp(span)?;
+                for (i, elem_opt) in elems.iter().enumerate() {
+                    if let Some(elem) = elem_opt {
+                        self.emit(Instruction::asbx(OpCode::LoadSmi, idx_reg, i as i16));
+                        self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, idx_reg));
+                        if let Some(def_expr) = elem.default {
+                            let skip = self.emit_jump(OpCode::JumpIfNotUndef, val_reg);
+                            self.compile_expr(def_expr, val_reg, arena, builder)?;
+                            let end = self.code.len();
+                            self.patch_jump(skip, end, span)?;
+                        }
+                        self.bind_pattern(
+                            &elem.target,
+                            val_reg,
+                            var_kind,
+                            is_script_top,
+                            span,
+                            arena,
+                            builder,
+                        )?;
+                    }
+                }
+                if let Some(rest_pat) = rest {
+                    let rest_arr = self.alloc_temp(span)?;
+                    let len_reg = self.alloc_temp(span)?;
+                    let cond_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    let item_reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::NewArray, rest_arr, 0, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, idx_reg, elems.len() as i16));
+                    let len_atom = self.add_const(Constant::Atom(AtomId::LENGTH), span)?;
+                    let ic = self.alloc_ic_slot(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, len_reg, src_reg, 0));
+                    self.emit(Instruction::prop_extra(len_atom, ic));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    let loop_start = self.code.len();
+                    self.emit(Instruction::abc(OpCode::Lt, cond_reg, idx_reg, len_reg));
+                    let exit = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                    self.emit(Instruction::abc(OpCode::GetElem, item_reg, src_reg, idx_reg));
+                    self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, item_reg, 1));
+                    self.emit(Instruction::abc(OpCode::Add, idx_reg, idx_reg, one_reg));
+                    let back = self.emit_jump(OpCode::Jump, 0);
+                    self.patch_jump(back, loop_start, span)?;
+                    let end = self.code.len();
+                    self.patch_jump(exit, end, span)?;
+                    self.bind_pattern(
+                        rest_pat,
+                        rest_arr,
+                        var_kind,
+                        is_script_top,
+                        span,
+                        arena,
+                        builder,
+                    )?;
+                }
+                self.next_reg = saved;
+            }
+            BindingPattern::Object { props, rest } => {
+                let saved = self.next_reg;
+                let val_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                for prop in props {
+                    match &prop.key {
+                        PropKeyKind::Atom(atom) => {
+                            let c = self.add_const(Constant::Atom(*atom), span)?;
+                            let ic = self.alloc_ic_slot(span)?;
+                            self.emit(Instruction::abc(OpCode::GetProp, val_reg, src_reg, 0));
+                            self.emit(Instruction::prop_extra(c, ic));
+                        }
+                        PropKeyKind::Computed(k_expr) => {
+                            self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                            self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, key_reg));
+                        }
+                    }
+                    if let Some(def_expr) = prop.default {
+                        let skip = self.emit_jump(OpCode::JumpIfNotUndef, val_reg);
+                        self.compile_expr(def_expr, val_reg, arena, builder)?;
+                        let end = self.code.len();
+                        self.patch_jump(skip, end, span)?;
+                    }
+                    self.bind_pattern(
+                        &prop.target,
+                        val_reg,
+                        var_kind,
+                        is_script_top,
+                        span,
+                        arena,
+                        builder,
+                    )?;
+                }
+                if let Some(rest_name) = rest {
+                    let rest_obj = self.alloc_temp(span)?;
+                    self.emit(Instruction::abx(OpCode::NewObject, rest_obj, 0));
+                    self.emit(Instruction::abc(OpCode::CopyProps, rest_obj, src_reg, 0));
+                    for prop in props {
+                        if let PropKeyKind::Atom(atom) = prop.key {
+                            let c = self.add_const(Constant::Atom(atom), span)?;
+                            let tmp = self.alloc_temp(span)?;
+                            self.emit(Instruction::abc(OpCode::Move, tmp, rest_obj, 0));
+                            self.emit(Instruction::abx(OpCode::DeleteProp, tmp, c));
+                            self.next_reg = tmp;
+                        }
+                    }
+                    self.bind_pattern(
+                        &BindingPattern::Ident(*rest_name),
+                        rest_obj,
+                        var_kind,
+                        is_script_top,
+                        span,
+                        arena,
+                        builder,
+                    )?;
+                }
+                self.next_reg = saved;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_function_proto(
+        &mut self,
+        data: &FunctionData,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<u32, CompileError> {
+        let fixed_params = data.params.iter().filter(|p| !p.is_rest).count();
+        if fixed_params > 250 {
+            return Err(CompileError {
+                message: "function exceeded parameter limit".into(),
+                span: data.span,
+            });
+        }
+        let parent = std::mem::replace(self, FnCompiler::new(None, 0, false, None));
+        let mut child = FnCompiler::new(data.name, fixed_params as u8, data.is_async, Some(parent));
+
+        // Allocate incoming parameter registers first.
+        let mut param_regs = Vec::with_capacity(fixed_params);
+        for p in data.params.iter().filter(|p| !p.is_rest) {
+            let r = match &p.pattern {
+                BindingPattern::Ident(atom) => child.declare_local(*atom, false, data.span)?,
+                _ => child.alloc_reg(data.span)?,
+            };
+            param_regs.push((p, r));
+        }
+        let rest_param = data.params.iter().find(|p| p.is_rest);
+
+        let result = (|| -> Result<(), CompileError> {
+            // Apply defaults and destructure non-ident parameters.
+            for &(p, reg) in &param_regs {
+                if let Some(def_expr) = p.default {
+                    let skip = child.emit_jump(OpCode::JumpIfNotUndef, reg);
+                    child.compile_expr(def_expr, reg, arena, builder)?;
+                    let end = child.code.len();
+                    child.patch_jump(skip, end, data.span)?;
+                }
+                if !matches!(p.pattern, BindingPattern::Ident(_)) {
+                    let mut names = Vec::new();
+                    collect_pattern_idents(&p.pattern, &mut names);
+                    for name in names {
+                        child.declare_lexical_in_current_scope(name, false, data.span)?;
+                    }
+                    child.bind_pattern(
+                        &p.pattern,
+                        reg,
+                        Some(VarKind::Let),
+                        false,
+                        data.span,
+                        arena,
+                        builder,
+                    )?;
+                }
+            }
+            if let Some(rp) = rest_param {
+                let rest_reg = match &rp.pattern {
+                    BindingPattern::Ident(atom) => child.declare_local(*atom, false, data.span)?,
+                    _ => child.alloc_temp(data.span)?,
+                };
+                child.emit(Instruction::abc(
+                    OpCode::RestArgs,
+                    rest_reg,
+                    fixed_params as u8,
+                    0,
+                ));
+                if !matches!(rp.pattern, BindingPattern::Ident(_)) {
+                    let mut names = Vec::new();
+                    collect_pattern_idents(&rp.pattern, &mut names);
+                    for name in names {
+                        child.declare_lexical_in_current_scope(name, false, data.span)?;
+                    }
+                    child.bind_pattern(
+                        &rp.pattern,
+                        rest_reg,
+                        Some(VarKind::Let),
+                        false,
+                        data.span,
+                        arena,
+                        builder,
+                    )?;
+                }
+            }
+
+            if data.is_arrow_expr {
+                let expr_id = data.expr_body.expect("arrow expr missing body");
+                let ret_reg = child.alloc_temp(data.span)?;
+                child.compile_expr(expr_id, ret_reg, arena, builder)?;
+                child.emit(Instruction::abx(OpCode::Return, ret_reg, 0));
+            } else {
+                let body_stmt = arena.stmt(data.body);
+                if let StmtKind::Block(stmts) = &body_stmt.kind {
+                    child.hoist_statements(stmts, arena, builder, false)?;
+                    for &s in stmts {
+                        child.compile_stmt(s, arena, builder, false)?;
+                    }
+                } else {
+                    child.compile_stmt(data.body, arena, builder, false)?;
+                }
+                let ret_reg = child.alloc_temp(data.span)?;
+                child.emit(Instruction::abx(OpCode::LoadUndefined, ret_reg, 0));
+                child.emit(Instruction::abx(OpCode::Return, ret_reg, 0));
+            }
+            Ok(())
+        })();
+
+        let parent = *child.enclosing.take().unwrap();
+        *self = parent;
+        result?;
+
+        let proto = child.finish();
+        Ok(builder.push_proto(proto))
+    }
+
+    fn compile_class(
+        &mut self,
+        data: &ClassData,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let saved = self.next_reg;
+        let ctor_reg = if dst < saved {
+            self.alloc_temp(data.span)?
+        } else {
+            if dst >= self.next_reg {
+                self.next_reg = dst + 1;
+                if self.next_reg > self.max_regs {
+                    self.max_regs = self.next_reg;
+                }
+            }
+            dst
+        };
+
+        // Compile constructor (or default empty constructor calling super(...args) if subclass).
+        if let Some(ctor) = &data.constructor {
+            let pid = self.compile_function_proto(ctor, arena, builder)?;
+            let idx = self.add_nested_proto(pid, data.span)?;
+            self.emit(Instruction::abx(OpCode::Closure, ctor_reg, idx));
+        } else {
+            let mut default_ctor = FnCompiler::new(data.name, 0, false, None);
+            if data.super_class.is_some() {
+                let args_reg = default_ctor.alloc_temp(data.span)?;
+                let ret_reg = default_ctor.alloc_temp(data.span)?;
+                default_ctor.emit(Instruction::abc(OpCode::RestArgs, args_reg, 0, 0));
+                default_ctor.emit(Instruction::abc(OpCode::SuperConstruct, ret_reg, args_reg, 0));
+            }
+            let r = default_ctor.alloc_temp(data.span)?;
+            default_ctor.emit(Instruction::abx(OpCode::LoadUndefined, r, 0));
+            default_ctor.emit(Instruction::abx(OpCode::Return, r, 0));
+            let pid = builder.push_proto(default_ctor.finish());
+            let idx = self.add_nested_proto(pid, data.span)?;
+            self.emit(Instruction::abx(OpCode::Closure, ctor_reg, idx));
+        }
+
+        // Link inheritance chain if `extends` present.
+        if let Some(super_expr) = data.super_class {
+            let super_reg = self.alloc_temp(data.span)?;
+            self.compile_expr(super_expr, super_reg, arena, builder)?;
+            self.emit(Instruction::abc(OpCode::SetClassProto, ctor_reg, super_reg, 0));
+            self.next_reg = super_reg;
+        }
+
+        let proto_reg = self.alloc_temp(data.span)?;
+        let proto_atom = self.add_const(Constant::Atom(AtomId::PROTOTYPE), data.span)?;
+        let ic = self.alloc_ic_slot(data.span)?;
+        self.emit(Instruction::abc(OpCode::GetProp, proto_reg, ctor_reg, 0));
+        self.emit(Instruction::prop_extra(proto_atom, ic));
+
+        let key_reg = self.alloc_temp(data.span)?;
+        let fn_reg = self.alloc_temp(data.span)?;
+        for m in &data.members {
+            let target_obj = if m.is_static { ctor_reg } else { proto_reg };
+            match &m.key {
+                PropKeyKind::Atom(atom) => {
+                    let c = self.add_const(Constant::Atom(*atom), m.span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                }
+                PropKeyKind::Computed(expr_id) => {
+                    self.compile_expr(*expr_id, key_reg, arena, builder)?;
+                }
+            }
+            let pid = self.compile_function_proto(&m.func, arena, builder)?;
+            let idx = self.add_nested_proto(pid, m.span)?;
+            self.emit(Instruction::abx(OpCode::Closure, fn_reg, idx));
+            match m.kind {
+                PropKind::Get => {
+                    self.emit(Instruction::abc(
+                        OpCode::DefineAccessor,
+                        target_obj,
+                        key_reg,
+                        fn_reg,
+                    ));
+                    self.emit(Instruction(0));
+                }
+                PropKind::Set => {
+                    self.emit(Instruction::abc(
+                        OpCode::DefineAccessor,
+                        target_obj,
+                        key_reg,
+                        fn_reg,
+                    ));
+                    self.emit(Instruction(1));
+                }
+                _ => {
+                    self.emit(Instruction::abc(
+                        OpCode::DefineMethod,
+                        target_obj,
+                        key_reg,
+                        fn_reg,
+                    ));
+                }
+            }
+        }
+
+        if ctor_reg != dst {
+            self.emit(Instruction::abc(OpCode::Move, dst, ctor_reg, 0));
+        }
+        self.next_reg = saved;
+        Ok(())
+    }
+
+    fn finish(self) -> FunctionProto {
+        FunctionProto {
+            name: self.name,
+            param_count: self.param_count,
+            max_regs: self.max_regs.max(self.param_count).max(1),
+            ic_count: self.ic_count,
+            is_async: self.is_async,
+            code: self.code,
+            constants: self.constants,
+            upvalues: self.upvalues,
+            nested_protos: self.nested_protos,
+            exception_handlers: self.exception_handlers,
+        }
+    }
+
+    fn emit_active_finallies(
+        &mut self,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
+        let finallies: Vec<StmtId> = self.finally_stack.iter().rev().copied().collect();
+        let saved_stack = std::mem::take(&mut self.finally_stack);
+        for fb in finallies {
+            self.compile_stmt(fb, arena, builder, is_script)?;
+        }
+        self.finally_stack = saved_stack;
+        Ok(())
+    }
+
+    fn compile_call_args_array(
+        &mut self,
+        args: &[CallArg],
+        dst_arr: u8,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        self.emit(Instruction::abc(OpCode::NewArray, dst_arr, 0, 0));
+        let saved = self.next_reg;
+        let tmp = self.alloc_temp(span)?;
+        for arg in args {
+            match arg {
+                CallArg::Expr(e) => {
+                    self.compile_expr(*e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SpreadPush, dst_arr, tmp, 1));
+                }
+                CallArg::Spread(e) => {
+                    self.compile_expr(*e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SpreadPush, dst_arr, tmp, 0));
+                }
+            }
+        }
+        self.next_reg = saved;
+        Ok(())
+    }
+
+    fn compile_stmt(
+        &mut self,
+        stmt_id: StmtId,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
+        let stmt = arena.stmt(stmt_id);
+        match &stmt.kind {
+            StmtKind::Empty | StmtKind::FunctionDecl(_) => Ok(()),
+            StmtKind::Import { specifiers, source } => {
+                let saved = self.next_reg;
+                let ns_reg = self.alloc_temp(stmt.span)?;
+                let val_reg = self.alloc_temp(stmt.span)?;
+                let src_c = self.add_const(Constant::Atom(*source), stmt.span)?;
+                self.emit(Instruction::abx(OpCode::ImportModule, ns_reg, src_c));
+                for spec in specifiers {
+                    match spec {
+                        ImportSpecifier::Namespace(local) => {
+                            if !is_script {
+                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit(Instruction::abc(OpCode::Move, reg, ns_reg, 0));
+                                } else {
+                                    let c = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                    self.emit(Instruction::abx(OpCode::SetGlobal, ns_reg, c));
+                                }
+                            } else {
+                                let c = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                self.emit(Instruction::abx(OpCode::SetGlobal, ns_reg, c));
+                            }
+                        }
+                        ImportSpecifier::Default(local) => {
+                            let dc = self.add_const(Constant::Atom(AtomId::DEFAULT), stmt.span)?;
+                            let ic = self.alloc_ic_slot(stmt.span)?;
+                            self.emit(Instruction::abc(OpCode::GetProp, val_reg, ns_reg, 0));
+                            self.emit(Instruction::prop_extra(dc, ic));
+                            if !is_script {
+                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit(Instruction::abc(OpCode::Move, reg, val_reg, 0));
+                                } else {
+                                    let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                    self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
+                                }
+                            } else {
+                                let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
+                            }
+                        }
+                        ImportSpecifier::Named { imported, local } => {
+                            let ic_atom = self.add_const(Constant::Atom(*imported), stmt.span)?;
+                            let ic = self.alloc_ic_slot(stmt.span)?;
+                            self.emit(Instruction::abc(OpCode::GetProp, val_reg, ns_reg, 0));
+                            self.emit(Instruction::prop_extra(ic_atom, ic));
+                            if !is_script {
+                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit(Instruction::abc(OpCode::Move, reg, val_reg, 0));
+                                } else {
+                                    let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                    self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
+                                }
+                            } else {
+                                let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
+                                self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
+                            }
+                        }
+                    }
+                }
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::ExportDefault(expr_id) => {
+                let saved = self.next_reg;
+                let val_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*expr_id, val_reg, arena, builder)?;
+                let c = self.add_const(Constant::Atom(AtomId::DEFAULT), stmt.span)?;
+                self.emit(Instruction::abx(OpCode::ExportBinding, val_reg, c));
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::ExportNamed { decl, specifiers } => {
+                if let Some(d_id) = decl {
+                    let decl_stmt = arena.stmt(*d_id);
+                    if let StmtKind::FunctionDecl(data) = &decl_stmt.kind {
+                        if !is_script {
+                            // Already hoisted, compiled, and exported in hoist_statements.
+                            return Ok(());
+                        }
+                        let name = data.name.expect("function decl must have name");
+                        let proto_id = self.compile_function_proto(data, arena, builder)?;
+                        let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                        let tmp = self.alloc_temp(data.span)?;
+                        self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                        let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
+                        self.emit(Instruction::abx(OpCode::SetGlobal, tmp, atom_idx));
+                        self.emit(Instruction::abx(OpCode::ExportBinding, tmp, atom_idx));
+                        self.next_reg = tmp;
+                        return Ok(());
+                    }
+                    self.compile_stmt(*d_id, arena, builder, is_script)?;
+                    let mut names = Vec::new();
+                    match &decl_stmt.kind {
+                        StmtKind::VarDecl { decls, .. } => {
+                            for d in decls {
+                                collect_pattern_idents(&d.pattern, &mut names);
+                            }
+                        }
+                        StmtKind::ClassDecl(c) => {
+                            if let Some(n) = c.name {
+                                names.push(n);
+                            }
+                        }
+                        _ => {}
+                    }
+                    let saved = self.next_reg;
+                    let tmp = self.alloc_temp(stmt.span)?;
+                    for n in names {
+                        let c = self.add_const(Constant::Atom(n), stmt.span)?;
+                        match self.resolve_var(n, stmt.span)? {
+                            ResolvedVar::Local { reg, .. } => {
+                                self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                                self.emit(Instruction::abc(OpCode::Move, tmp, reg, 0));
+                            }
+                            ResolvedVar::Upvalue { index, .. } => {
+                                self.emit(Instruction::abc(OpCode::GetUpval, tmp, index, 0));
+                            }
+                            ResolvedVar::Global => {
+                                self.emit(Instruction::abx(OpCode::GetGlobal, tmp, c));
+                            }
+                        }
+                        self.emit(Instruction::abx(OpCode::ExportBinding, tmp, c));
+                    }
+                    self.next_reg = saved;
+                }
+                let saved = self.next_reg;
+                let tmp = self.alloc_temp(stmt.span)?;
+                for spec in specifiers {
+                    let ec = self.add_const(Constant::Atom(spec.exported), stmt.span)?;
+                    match self.resolve_var(spec.local, stmt.span)? {
+                        ResolvedVar::Local { reg, .. } => {
+                            self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                            self.emit(Instruction::abc(OpCode::Move, tmp, reg, 0));
+                        }
+                        ResolvedVar::Upvalue { index, .. } => {
+                            self.emit(Instruction::abc(OpCode::GetUpval, tmp, index, 0));
+                        }
+                        ResolvedVar::Global => {
+                            let lc = self.add_const(Constant::Atom(spec.local), stmt.span)?;
+                            self.emit(Instruction::abx(OpCode::GetGlobal, tmp, lc));
+                        }
+                    }
+                    self.emit(Instruction::abx(OpCode::ExportBinding, tmp, ec));
+                }
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::ClassDecl(data) => {
+                let name = data.name.expect("class decl must have name");
+                if is_script && self.scope_depth == 0 {
+                    let tmp = self.alloc_temp(data.span)?;
+                    self.compile_class(data, tmp, arena, builder)?;
+                    let c = self.add_const(Constant::Atom(name), data.span)?;
+                    self.emit(Instruction::abx(OpCode::SetGlobal, tmp, c));
+                    self.next_reg = tmp;
+                } else {
+                    let reg = self
+                        .lookup_local_in_self(name)
+                        .expect("class decl must be hoisted")
+                        .1;
+                    self.compile_class(data, reg, arena, builder)?;
+                }
+                Ok(())
+            }
+            StmtKind::Block(stmts) => {
+                self.begin_scope();
+                self.hoist_lexical_only(stmts, arena, builder)?;
+                for &s in stmts {
+                    self.compile_stmt(s, arena, builder, false)?;
+                }
+                self.end_scope();
+                Ok(())
+            }
+            StmtKind::VarDecl { kind, decls } => {
+                let saved = self.next_reg;
+                let tmp = self.alloc_temp(stmt.span)?;
+                for d in decls {
+                    if let Some(init) = d.init {
+                        self.compile_expr(init, tmp, arena, builder)?;
+                    } else {
+                        self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+                    }
+                    self.bind_pattern(
+                        &d.pattern,
+                        tmp,
+                        Some(*kind),
+                        is_script,
+                        d.span,
+                        arena,
+                        builder,
+                    )?;
+                }
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::ExprStmt(expr_id) => {
+                let saved = self.next_reg;
+                let dst = if is_script && self.scope_depth == 0 {
+                    match self.last_script_value_reg {
+                        Some(r) => r,
+                        None => self.alloc_temp(stmt.span)?,
+                    }
+                } else {
+                    self.alloc_temp(stmt.span)?
+                };
+                self.compile_expr(*expr_id, dst, arena, builder)?;
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let saved = self.next_reg;
+                let cond_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*test, cond_reg, arena, builder)?;
+                let jmp_else = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                self.next_reg = saved;
+
+                self.compile_stmt(*consequent, arena, builder, is_script)?;
+                if let Some(alt) = alternate {
+                    let jmp_end = self.emit_jump(OpCode::Jump, 0);
+                    let else_pc = self.code.len();
+                    self.patch_jump(jmp_else, else_pc, stmt.span)?;
+                    self.compile_stmt(*alt, arena, builder, is_script)?;
+                    let end_pc = self.code.len();
+                    self.patch_jump(jmp_end, end_pc, stmt.span)?;
+                } else {
+                    let end_pc = self.code.len();
+                    self.patch_jump(jmp_else, end_pc, stmt.span)?;
+                }
+                Ok(())
+            }
+            StmtKind::While { test, body } => {
+                let loop_start = self.code.len();
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: false,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                let saved = self.next_reg;
+                let cond_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*test, cond_reg, arena, builder)?;
+                let exit_jmp = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                self.next_reg = saved;
+
+                self.compile_stmt(*body, arena, builder, is_script)?;
+                let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                self.patch_jump(back_jmp, loop_start, stmt.span)?;
+
+                let loop_end = self.code.len();
+                self.patch_jump(exit_jmp, loop_end, stmt.span)?;
+                let loop_ctx = self.loops.pop().unwrap();
+                for j in loop_ctx.break_jumps {
+                    self.patch_jump(j, loop_end, stmt.span)?;
+                }
+                for j in loop_ctx.continue_jumps {
+                    self.patch_jump(j, loop_start, stmt.span)?;
+                }
+                Ok(())
+            }
+            StmtKind::DoWhile { body, test } => {
+                let loop_start = self.code.len();
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: false,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                self.compile_stmt(*body, arena, builder, is_script)?;
+                let cond_pc = self.code.len();
+                let saved = self.next_reg;
+                let cond_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*test, cond_reg, arena, builder)?;
+                let back_jmp = self.emit_jump(OpCode::JumpIfTrue, cond_reg);
+                self.patch_jump(back_jmp, loop_start, stmt.span)?;
+                self.next_reg = saved;
+
+                let loop_end = self.code.len();
+                let loop_ctx = self.loops.pop().unwrap();
+                for j in loop_ctx.break_jumps {
+                    self.patch_jump(j, loop_end, stmt.span)?;
+                }
+                for j in loop_ctx.continue_jumps {
+                    self.patch_jump(j, cond_pc, stmt.span)?;
+                }
+                Ok(())
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                self.begin_scope();
+                let mut let_loop_vars: Vec<(AtomId, u8, bool)> = Vec::new();
+                if let Some(init_stmt_id) = init {
+                    let init_stmt = arena.stmt(*init_stmt_id);
+                    if let StmtKind::VarDecl {
+                        kind: VarKind::Let | VarKind::Const,
+                        decls,
+                    } = &init_stmt.kind
+                    {
+                        for d in decls {
+                            if let BindingPattern::Ident(name) = d.pattern {
+                                let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
+                                let reg =
+                                    self.declare_lexical_in_current_scope(name, is_const, d.span)?;
+                                if let Some(init_expr) = d.init {
+                                    self.compile_expr(init_expr, reg, arena, builder)?;
+                                } else {
+                                    self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                                }
+                                let_loop_vars.push((name, reg, is_const));
+                            } else {
+                                let mut names = Vec::new();
+                                collect_pattern_idents(&d.pattern, &mut names);
+                                let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
+                                for name in names {
+                                    self.declare_lexical_in_current_scope(name, is_const, d.span)?;
+                                }
+                                let tmp = self.alloc_temp(d.span)?;
+                                if let Some(init_expr) = d.init {
+                                    self.compile_expr(init_expr, tmp, arena, builder)?;
+                                } else {
+                                    self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+                                }
+                                self.bind_pattern(
+                                    &d.pattern,
+                                    tmp,
+                                    Some(if is_const { VarKind::Const } else { VarKind::Let }),
+                                    false,
+                                    d.span,
+                                    arena,
+                                    builder,
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.compile_stmt(*init_stmt_id, arena, builder, false)?;
+                    }
+                }
+
+                let cond_pc = self.code.len();
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: false,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                let exit_jmp = if let Some(test_expr) = test {
+                    let saved = self.next_reg;
+                    let cond_reg = self.alloc_temp(stmt.span)?;
+                    self.compile_expr(*test_expr, cond_reg, arena, builder)?;
+                    let jmp = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                    self.next_reg = saved;
+                    Some(jmp)
+                } else {
+                    None
+                };
+
+                let mut iter_regs = Vec::new();
+                if !let_loop_vars.is_empty() {
+                    self.begin_scope();
+                    for &(name, outer_reg, is_const) in &let_loop_vars {
+                        let inner_reg =
+                            self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
+                        self.emit(Instruction::abc(OpCode::Move, inner_reg, outer_reg, 0));
+                        iter_regs.push((outer_reg, inner_reg));
+                    }
+                }
+
+                self.compile_stmt(*body, arena, builder, false)?;
+
+                let continue_pc = self.code.len();
+                if !iter_regs.is_empty() {
+                    for &(outer_reg, inner_reg) in &iter_regs {
+                        self.emit(Instruction::abc(OpCode::Move, outer_reg, inner_reg, 0));
+                    }
+                    self.end_scope();
+                }
+
+                if let Some(update_expr) = update {
+                    let saved = self.next_reg;
+                    let tmp = self.alloc_temp(stmt.span)?;
+                    self.compile_expr(*update_expr, tmp, arena, builder)?;
+                    self.next_reg = saved;
+                }
+
+                let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                self.patch_jump(back_jmp, cond_pc, stmt.span)?;
+
+                let loop_end = self.code.len();
+                if let Some(jmp) = exit_jmp {
+                    self.patch_jump(jmp, loop_end, stmt.span)?;
+                }
+                let loop_ctx = self.loops.pop().unwrap();
+                for j in loop_ctx.break_jumps {
+                    self.patch_jump(j, loop_end, stmt.span)?;
+                }
+                for j in loop_ctx.continue_jumps {
+                    self.patch_jump(j, continue_pc, stmt.span)?;
+                }
+                self.end_scope();
+                Ok(())
+            }
+            StmtKind::ForIn {
+                var_kind,
+                target_name,
+                object,
+                body,
+            } => {
+                self.begin_scope();
+                let keys_reg = self.alloc_temp(stmt.span)?;
+                let idx_reg = self.alloc_temp(stmt.span)?;
+                let len_reg = self.alloc_temp(stmt.span)?;
+                let cond_reg = self.alloc_temp(stmt.span)?;
+                let obj_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*object, obj_reg, arena, builder)?;
+                self.emit(Instruction::abc(OpCode::ForInKeys, keys_reg, obj_reg, 0));
+                self.emit(Instruction::asbx(OpCode::LoadSmi, idx_reg, 0));
+                let len_atom = self.add_const(Constant::Atom(AtomId::LENGTH), stmt.span)?;
+                let len_ic = self.alloc_ic_slot(stmt.span)?;
+                self.emit(Instruction::abc(OpCode::GetProp, len_reg, keys_reg, 0));
+                self.emit(Instruction::prop_extra(len_atom, len_ic));
+                self.next_reg = obj_reg;
+
+                let loop_start = self.code.len();
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: false,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                self.emit(Instruction::abc(OpCode::Lt, cond_reg, idx_reg, len_reg));
+                let exit_jmp = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+
+                let key_val_reg = self.alloc_temp(stmt.span)?;
+                self.emit(Instruction::abc(OpCode::GetElem, key_val_reg, keys_reg, idx_reg));
+                if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
+                    let reg = self.declare_lexical_in_current_scope(
+                        *target_name,
+                        *var_kind == Some(VarKind::Const),
+                        stmt.span,
+                    )?;
+                    self.emit(Instruction::abc(OpCode::Move, reg, key_val_reg, 0));
+                } else {
+                    self.bind_pattern(
+                        &BindingPattern::Ident(*target_name),
+                        key_val_reg,
+                        *var_kind,
+                        is_script,
+                        stmt.span,
+                        arena,
+                        builder,
+                    )?;
+                }
+
+                self.compile_stmt(*body, arena, builder, false)?;
+
+                let continue_pc = self.code.len();
+                let one_reg = self.alloc_temp(stmt.span)?;
+                self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                self.emit(Instruction::abc(OpCode::Add, idx_reg, idx_reg, one_reg));
+                self.next_reg = one_reg;
+                let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                self.patch_jump(back_jmp, loop_start, stmt.span)?;
+
+                let loop_end = self.code.len();
+                self.patch_jump(exit_jmp, loop_end, stmt.span)?;
+                let loop_ctx = self.loops.pop().unwrap();
+                for j in loop_ctx.break_jumps {
+                    self.patch_jump(j, loop_end, stmt.span)?;
+                }
+                for j in loop_ctx.continue_jumps {
+                    self.patch_jump(j, continue_pc, stmt.span)?;
+                }
+                self.end_scope();
+                Ok(())
+            }
+            StmtKind::ForOf {
+                var_kind,
+                target,
+                iterable,
+                body,
+            } => {
+                self.begin_scope();
+                let iter_reg = self.alloc_temp(stmt.span)?;
+                let val_reg = self.alloc_temp(stmt.span)?;
+                let done_reg = self.alloc_temp(stmt.span)?;
+                let obj_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*iterable, obj_reg, arena, builder)?;
+                self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
+                self.next_reg = obj_reg;
+
+                let loop_start = self.code.len();
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: false,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                self.emit(Instruction::abc(OpCode::IteratorNext, val_reg, done_reg, iter_reg));
+                let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+
+                self.begin_scope();
+                if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
+                    let mut names = Vec::new();
+                    collect_pattern_idents(target, &mut names);
+                    let is_const = *var_kind == Some(VarKind::Const);
+                    for name in names {
+                        self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
+                    }
+                }
+                self.bind_pattern(
+                    target,
+                    val_reg,
+                    *var_kind,
+                    false,
+                    stmt.span,
+                    arena,
+                    builder,
+                )?;
+                self.compile_stmt(*body, arena, builder, false)?;
+                self.end_scope();
+
+                let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                self.patch_jump(back_jmp, loop_start, stmt.span)?;
+
+                let loop_end = self.code.len();
+                self.patch_jump(exit_jmp, loop_end, stmt.span)?;
+                let loop_ctx = self.loops.pop().unwrap();
+                for j in loop_ctx.break_jumps {
+                    self.patch_jump(j, loop_end, stmt.span)?;
+                }
+                for j in loop_ctx.continue_jumps {
+                    self.patch_jump(j, loop_start, stmt.span)?;
+                }
+                self.end_scope();
+                Ok(())
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.begin_scope();
+                let disc_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*discriminant, disc_reg, arena, builder)?;
+                let cmp_reg = self.alloc_temp(stmt.span)?;
+                let test_reg = self.alloc_temp(stmt.span)?;
+
+                let mut case_jumps: Vec<(usize, usize)> = Vec::new();
+                let mut default_idx: Option<usize> = None;
+                for (i, case) in cases.iter().enumerate() {
+                    if let Some(test_expr) = case.test {
+                        self.compile_expr(test_expr, test_reg, arena, builder)?;
+                        self.emit(Instruction::abc(OpCode::StrictEq, cmp_reg, disc_reg, test_reg));
+                        let j = self.emit_jump(OpCode::JumpIfTrue, cmp_reg);
+                        case_jumps.push((i, j));
+                    } else {
+                        default_idx = Some(i);
+                    }
+                }
+                let default_jump = self.emit_jump(OpCode::Jump, 0);
+
+                self.loops.push(LoopCtx {
+                    scope_depth: self.scope_depth,
+                    is_switch: true,
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
+
+                let mut case_pcs = Vec::with_capacity(cases.len());
+                for case in cases {
+                    case_pcs.push(self.code.len());
+                    for &s in &case.body {
+                        self.compile_stmt(s, arena, builder, false)?;
+                    }
+                }
+                let end_pc = self.code.len();
+                for (idx, jmp) in case_jumps {
+                    self.patch_jump(jmp, case_pcs[idx], stmt.span)?;
+                }
+                if let Some(di) = default_idx {
+                    self.patch_jump(default_jump, case_pcs[di], stmt.span)?;
+                } else {
+                    self.patch_jump(default_jump, end_pc, stmt.span)?;
+                }
+                let sw_ctx = self.loops.pop().unwrap();
+                for j in sw_ctx.break_jumps {
+                    self.patch_jump(j, end_pc, stmt.span)?;
+                }
+                self.end_scope();
+                Ok(())
+            }
+            StmtKind::Throw(expr_id) => {
+                let saved = self.next_reg;
+                let reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*expr_id, reg, arena, builder)?;
+                self.emit(Instruction::abx(OpCode::Throw, reg, 0));
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::Try {
+                block,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                let scope_close_reg = self.next_reg;
+                if let Some(fb) = finally_body {
+                    self.finally_stack.push(*fb);
+                }
+
+                let try_start = self.code.len() as u32;
+                self.compile_stmt(*block, arena, builder, false)?;
+                let try_end = self.code.len() as u32;
+
+                if finally_body.is_some() {
+                    self.finally_stack.pop();
+                }
+
+                let jmp_after_try = self.emit_jump(OpCode::Jump, 0);
+
+                let mut catch_end_jump = None;
+                let mut catch_eh_range = None;
+                if let Some(cb) = catch_body {
+                    let catch_pc = self.code.len();
+                    let exc_reg = self.alloc_temp(stmt.span)?;
+                    self.exception_handlers.push(ExceptionHandler {
+                        try_start,
+                        try_end,
+                        handler_pc: catch_pc as u32,
+                        exception_reg: exc_reg,
+                        scope_close_reg,
+                    });
+
+                    let catch_try_start = self.code.len() as u32;
+                    if let Some(fb) = finally_body {
+                        self.finally_stack.push(*fb);
+                    }
+                    self.begin_scope();
+                    if let Some(param) = catch_param {
+                        let p_reg =
+                            self.declare_lexical_in_current_scope(*param, false, stmt.span)?;
+                        self.emit(Instruction::abc(OpCode::Move, p_reg, exc_reg, 0));
+                    }
+                    self.compile_stmt(*cb, arena, builder, false)?;
+                    self.end_scope();
+                    if finally_body.is_some() {
+                        self.finally_stack.pop();
+                    }
+                    let catch_try_end = self.code.len() as u32;
+                    catch_eh_range = Some((catch_try_start, catch_try_end));
+                    catch_end_jump = Some(self.emit_jump(OpCode::Jump, 0));
+                }
+
+                if let Some(fb) = finally_body {
+                    let rethrow_pc = self.code.len();
+                    let rethrow_reg = self.alloc_temp(stmt.span)?;
+                    if let Some((cs, ce)) = catch_eh_range {
+                        self.exception_handlers.push(ExceptionHandler {
+                            try_start: cs,
+                            try_end: ce,
+                            handler_pc: rethrow_pc as u32,
+                            exception_reg: rethrow_reg,
+                            scope_close_reg,
+                        });
+                    } else {
+                        self.exception_handlers.push(ExceptionHandler {
+                            try_start,
+                            try_end,
+                            handler_pc: rethrow_pc as u32,
+                            exception_reg: rethrow_reg,
+                            scope_close_reg,
+                        });
+                    }
+                    self.compile_stmt(*fb, arena, builder, false)?;
+                    self.emit(Instruction::abx(OpCode::Throw, rethrow_reg, 0));
+                }
+
+                let normal_finally_pc = self.code.len();
+                self.patch_jump(jmp_after_try, normal_finally_pc, stmt.span)?;
+                if let Some(j) = catch_end_jump {
+                    self.patch_jump(j, normal_finally_pc, stmt.span)?;
+                }
+                if let Some(fb) = finally_body {
+                    self.compile_stmt(*fb, arena, builder, false)?;
+                }
+                Ok(())
+            }
+            StmtKind::Return(expr_opt) => {
+                let saved = self.next_reg;
+                let dst = self.alloc_temp(stmt.span)?;
+                if let Some(expr_id) = expr_opt {
+                    self.compile_expr(*expr_id, dst, arena, builder)?;
+                } else {
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                }
+                self.emit_active_finallies(arena, builder, is_script)?;
+                self.emit(Instruction::abx(OpCode::Return, dst, 0));
+                self.next_reg = saved;
+                Ok(())
+            }
+            StmtKind::Break => {
+                let Some(depth) = self.loops.last().map(|l| l.scope_depth) else {
+                    return Err(CompileError {
+                        message: "'break' outside of loop or switch".into(),
+                        span: stmt.span,
+                    });
+                };
+                self.emit_close_to_depth(depth);
+                let jmp = self.emit_jump(OpCode::Jump, 0);
+                self.loops.last_mut().unwrap().break_jumps.push(jmp);
+                Ok(())
+            }
+            StmtKind::Continue => {
+                let Some(idx) = self.loops.iter().rposition(|l| !l.is_switch) else {
+                    return Err(CompileError {
+                        message: "'continue' outside of loop".into(),
+                        span: stmt.span,
+                    });
+                };
+                let depth = self.loops[idx].scope_depth;
+                self.emit_close_to_depth(depth);
+                let jmp = self.emit_jump(OpCode::Jump, 0);
+                self.loops[idx].continue_jumps.push(jmp);
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_expr(
+        &mut self,
+        expr_id: ExprId,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let expr = arena.expr(expr_id);
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Undefined => {
+                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+            }
+            ExprKind::Null => {
+                self.emit(Instruction::abx(OpCode::LoadNull, dst, 0));
+            }
+            ExprKind::Bool(b) => {
+                self.emit(Instruction::abx(OpCode::LoadBool, dst, u16::from(*b)));
+            }
+            ExprKind::Int(i) => {
+                if let Ok(smi) = i16::try_from(*i) {
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, dst, smi));
+                } else {
+                    let c = self.add_const(Constant::Int(*i), span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, dst, c));
+                }
+            }
+            ExprKind::Number(n) => {
+                let c = self.add_const(Constant::Float(*n), span)?;
+                self.emit(Instruction::abx(OpCode::LoadConst, dst, c));
+            }
+            ExprKind::String(atom) => {
+                let c = self.add_const(Constant::Atom(*atom), span)?;
+                self.emit(Instruction::abx(OpCode::LoadConst, dst, c));
+            }
+            ExprKind::RegExp { pattern, flags } => {
+                let pc = self.add_const(Constant::Atom(*pattern), span)?;
+                let fc = self.add_const(Constant::Atom(*flags), span)?;
+                self.emit(Instruction::abx(OpCode::NewRegExp, dst, pc));
+                self.emit(Instruction(fc as u32));
+            }
+            ExprKind::TemplateLiteral { quasis, exprs } => {
+                let saved = self.next_reg;
+                let tmp = self.alloc_temp(span)?;
+                let c0 = self.add_const(Constant::Atom(quasis[0]), span)?;
+                self.emit(Instruction::abx(OpCode::LoadConst, dst, c0));
+                for (i, &e) in exprs.iter().enumerate() {
+                    self.compile_expr(e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::ToString, tmp, tmp, 0));
+                    self.emit(Instruction::abc(OpCode::Add, dst, dst, tmp));
+                    let ci = self.add_const(Constant::Atom(quasis[i + 1]), span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, tmp, ci));
+                    self.emit(Instruction::abc(OpCode::Add, dst, dst, tmp));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::This | ExprKind::Super => {
+                self.emit(Instruction::abx(OpCode::LoadThis, dst, 0));
+            }
+            ExprKind::Await(inner) => {
+                let saved = self.next_reg;
+                let val_reg = self.alloc_temp(span)?;
+                self.compile_expr(*inner, val_reg, arena, builder)?;
+                self.emit(Instruction::abc(OpCode::Await, dst, val_reg, 0));
+                self.next_reg = saved;
+            }
+            ExprKind::Ident(atom) => match self.resolve_var(*atom, span)? {
+                ResolvedVar::Local { reg, .. } => {
+                    self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                    if dst != reg {
+                        self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                    }
+                }
+                ResolvedVar::Upvalue { index, .. } => {
+                    self.emit(Instruction::abc(OpCode::GetUpval, dst, index, 0));
+                }
+                ResolvedVar::Global => {
+                    let c = self.add_const(Constant::Atom(*atom), span)?;
+                    self.emit(Instruction::abx(OpCode::GetGlobal, dst, c));
+                }
+            },
+            ExprKind::Sequence(exprs) => {
+                for &e in exprs {
+                    self.compile_expr(e, dst, arena, builder)?;
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => match op {
+                UnaryOp::Void => {
+                    self.compile_expr(*inner, dst, arena, builder)?;
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                }
+                UnaryOp::Delete => match arena.expr(*inner).kind.clone() {
+                    ExprKind::MemberProp { object, property, .. } => {
+                        let saved = self.next_reg;
+                        let obj_reg = self.alloc_temp(span)?;
+                        self.compile_expr(object, obj_reg, arena, builder)?;
+                        let c = self.add_const(Constant::Atom(property), span)?;
+                        self.emit(Instruction::abx(OpCode::DeleteProp, obj_reg, c));
+                        if dst != obj_reg {
+                            self.emit(Instruction::abc(OpCode::Move, dst, obj_reg, 0));
+                        }
+                        self.next_reg = saved;
+                    }
+                    ExprKind::MemberElem { object, index, .. } => {
+                        let saved = self.next_reg;
+                        let obj_reg = self.alloc_temp(span)?;
+                        let key_reg = self.alloc_temp(span)?;
+                        self.compile_expr(object, obj_reg, arena, builder)?;
+                        self.compile_expr(index, key_reg, arena, builder)?;
+                        self.emit(Instruction::abc(OpCode::DeleteElem, dst, obj_reg, key_reg));
+                        self.next_reg = saved;
+                    }
+                    _ => {
+                        self.compile_expr(*inner, dst, arena, builder)?;
+                        self.emit(Instruction::abx(OpCode::LoadBool, dst, 1));
+                    }
+                },
+                _ => {
+                    self.compile_expr(*inner, dst, arena, builder)?;
+                    let op_code = match op {
+                        UnaryOp::Neg => OpCode::Neg,
+                        UnaryOp::Pos => OpCode::ToNumber,
+                        UnaryOp::Not => OpCode::Not,
+                        UnaryOp::BitNot => OpCode::BitNot,
+                        UnaryOp::TypeOf => OpCode::TypeOf,
+                        UnaryOp::Void | UnaryOp::Delete => unreachable!(),
+                    };
+                    self.emit(Instruction::abc(op_code, dst, dst, 0));
+                }
+            },
+            ExprKind::Binary { op, left, right } => {
+                let saved = self.next_reg;
+                let lhs = self.alloc_temp(span)?;
+                let rhs = self.alloc_temp(span)?;
+                self.compile_expr(*left, lhs, arena, builder)?;
+                self.compile_expr(*right, rhs, arena, builder)?;
+                let opcode = match op {
+                    BinaryOp::Add => OpCode::Add,
+                    BinaryOp::Sub => OpCode::Sub,
+                    BinaryOp::Mul => OpCode::Mul,
+                    BinaryOp::Div => OpCode::Div,
+                    BinaryOp::Mod => OpCode::Mod,
+                    BinaryOp::Pow => OpCode::Pow,
+                    BinaryOp::BitAnd => OpCode::BitAnd,
+                    BinaryOp::BitOr => OpCode::BitOr,
+                    BinaryOp::BitXor => OpCode::BitXor,
+                    BinaryOp::Shl => OpCode::Shl,
+                    BinaryOp::Shr => OpCode::Shr,
+                    BinaryOp::UShr => OpCode::UShr,
+                    BinaryOp::Eq => OpCode::Eq,
+                    BinaryOp::NotEq => OpCode::NotEq,
+                    BinaryOp::StrictEq => OpCode::StrictEq,
+                    BinaryOp::StrictNotEq => OpCode::StrictNotEq,
+                    BinaryOp::Lt => OpCode::Lt,
+                    BinaryOp::Le => OpCode::Le,
+                    BinaryOp::Gt => OpCode::Gt,
+                    BinaryOp::Ge => OpCode::Ge,
+                    BinaryOp::In => OpCode::In,
+                    BinaryOp::InstanceOf => OpCode::InstanceOf,
+                };
+                self.emit(Instruction::abc(opcode, dst, lhs, rhs));
+                self.next_reg = saved;
+            }
+            ExprKind::Logical { op, left, right } => {
+                self.compile_expr(*left, dst, arena, builder)?;
+                let jmp_op = match op {
+                    LogicalOp::And => OpCode::JumpIfFalse,
+                    LogicalOp::Or => OpCode::JumpIfTrue,
+                    LogicalOp::Nullish => OpCode::JumpIfNotNullish,
+                };
+                let short_jmp = self.emit_jump(jmp_op, dst);
+                self.compile_expr(*right, dst, arena, builder)?;
+                let end_pc = self.code.len();
+                self.patch_jump(short_jmp, end_pc, span)?;
+            }
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                let saved = self.next_reg;
+                let cond_reg = self.alloc_temp(span)?;
+                self.compile_expr(*test, cond_reg, arena, builder)?;
+                let jmp_alt = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                self.next_reg = saved;
+
+                self.compile_expr(*consequent, dst, arena, builder)?;
+                let jmp_end = self.emit_jump(OpCode::Jump, 0);
+                let alt_pc = self.code.len();
+                self.patch_jump(jmp_alt, alt_pc, span)?;
+                self.compile_expr(*alternate, dst, arena, builder)?;
+                let end_pc = self.code.len();
+                self.patch_jump(jmp_end, end_pc, span)?;
+            }
+            ExprKind::Assign { op, target, value } => {
+                self.compile_assign(*op, *target, *value, dst, arena, builder)?;
+            }
+            ExprKind::Update { op, prefix, target } => {
+                self.compile_update(*op, *prefix, *target, dst, arena, builder)?;
+            }
+            ExprKind::Call {
+                callee,
+                args,
+                optional,
+            } => {
+                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                let saved = self.next_reg;
+
+                // super(...) constructor call
+                if matches!(arena.expr(*callee).kind, ExprKind::Super) {
+                    let args_arr = self.alloc_temp(span)?;
+                    self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SuperConstruct, dst, args_arr, 0));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
+
+                // super.method(...) call
+                if let ExprKind::MemberProp {
+                    object, property, ..
+                } = arena.expr(*callee).kind
+                {
+                    if matches!(arena.expr(object).kind, ExprKind::Super) {
+                        let base = self.alloc_temp_block(2, span)?;
+                        let this_reg = base;
+                        let callee_reg = base + 1;
+                        let key_reg = self.alloc_temp(span)?;
+                        let args_arr = self.alloc_temp(span)?;
+                        self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
+                        let c = self.add_const(Constant::Atom(property), span)?;
+                        self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                        self.emit(Instruction::abc(OpCode::GetSuperProp, callee_reg, key_reg, 0));
+                        self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                        self.emit(Instruction::abc(
+                            OpCode::CallMethodSpread,
+                            dst,
+                            callee_reg,
+                            args_arr,
+                        ));
+                        self.next_reg = saved;
+                        return Ok(());
+                    }
+                }
+
+                if has_spread || args.len() > 240 {
+                    let base = self.alloc_temp_block(2, span)?;
+                    let obj_reg = base;
+                    let callee_reg = base + 1;
+                    let args_arr = self.alloc_temp(span)?;
+                    match arena.expr(*callee).kind {
+                        ExprKind::MemberProp {
+                            object,
+                            property,
+                            optional: mem_opt,
+                        } => {
+                            self.compile_expr(object, obj_reg, arena, builder)?;
+                            let opt_jmp = if mem_opt {
+                                Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
+                            } else {
+                                None
+                            };
+                            let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                            let ic_slot = self.alloc_ic_slot(span)?;
+                            self.emit(Instruction::abc(OpCode::GetProp, callee_reg, obj_reg, 0));
+                            self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                            let call_opt = if *optional {
+                                Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                            } else {
+                                None
+                            };
+                            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                            self.emit(Instruction::abc(
+                                OpCode::CallMethodSpread,
+                                dst,
+                                callee_reg,
+                                args_arr,
+                            ));
+                            if opt_jmp.is_some() || call_opt.is_some() {
+                                let skip_end = self.emit_jump(OpCode::Jump, 0);
+                                let null_pc = self.code.len();
+                                if let Some(j) = opt_jmp {
+                                    self.patch_jump(j, null_pc, span)?;
+                                }
+                                if let Some(j) = call_opt {
+                                    self.patch_jump(j, null_pc, span)?;
+                                }
+                                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                                let end = self.code.len();
+                                self.patch_jump(skip_end, end, span)?;
+                            }
+                        }
+                        _ => {
+                            self.compile_expr(*callee, callee_reg, arena, builder)?;
+                            let call_opt = if *optional {
+                                Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                            } else {
+                                None
+                            };
+                            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                            self.emit(Instruction::abc(
+                                OpCode::CallSpread,
+                                dst,
+                                callee_reg,
+                                args_arr,
+                            ));
+                            if let Some(j) = call_opt {
+                                let skip_end = self.emit_jump(OpCode::Jump, 0);
+                                let null_pc = self.code.len();
+                                self.patch_jump(j, null_pc, span)?;
+                                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                                let end = self.code.len();
+                                self.patch_jump(skip_end, end, span)?;
+                            }
+                        }
+                    }
+                    self.next_reg = saved;
+                    return Ok(());
+                }
+
+                match arena.expr(*callee).kind {
+                    ExprKind::MemberProp {
+                        object,
+                        property,
+                        optional: mem_opt,
+                    } => {
+                        let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
+                        let obj_reg = base;
+                        let callee_reg = base + 1;
+                        self.compile_expr(object, obj_reg, arena, builder)?;
+                        let opt_jmp = if mem_opt {
+                            Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
+                        } else {
+                            None
+                        };
+                        let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                        let ic_slot = self.alloc_ic_slot(span)?;
+                        self.emit(Instruction::abc(OpCode::GetProp, callee_reg, obj_reg, 0));
+                        self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                        let call_opt = if *optional {
+                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                        } else {
+                            None
+                        };
+                        for (i, arg) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = arg {
+                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
+                            }
+                        }
+                        self.emit(Instruction::abc(
+                            OpCode::CallMethod,
+                            dst,
+                            callee_reg,
+                            args.len() as u8,
+                        ));
+                        if opt_jmp.is_some() || call_opt.is_some() {
+                            let skip_end = self.emit_jump(OpCode::Jump, 0);
+                            let null_pc = self.code.len();
+                            if let Some(j) = opt_jmp {
+                                self.patch_jump(j, null_pc, span)?;
+                            }
+                            if let Some(j) = call_opt {
+                                self.patch_jump(j, null_pc, span)?;
+                            }
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                            let end = self.code.len();
+                            self.patch_jump(skip_end, end, span)?;
+                        }
+                    }
+                    ExprKind::MemberElem {
+                        object,
+                        index,
+                        optional: mem_opt,
+                    } => {
+                        let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
+                        let obj_reg = base;
+                        let callee_reg = base + 1;
+                        self.compile_expr(object, obj_reg, arena, builder)?;
+                        let opt_jmp = if mem_opt {
+                            Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
+                        } else {
+                            None
+                        };
+                        let key_reg = self.alloc_temp(span)?;
+                        self.compile_expr(index, key_reg, arena, builder)?;
+                        self.emit(Instruction::abc(OpCode::GetElem, callee_reg, obj_reg, key_reg));
+                        self.next_reg = callee_reg + 1 + args.len() as u8;
+                        let call_opt = if *optional {
+                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                        } else {
+                            None
+                        };
+                        for (i, arg) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = arg {
+                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
+                            }
+                        }
+                        self.emit(Instruction::abc(
+                            OpCode::CallMethod,
+                            dst,
+                            callee_reg,
+                            args.len() as u8,
+                        ));
+                        if opt_jmp.is_some() || call_opt.is_some() {
+                            let skip_end = self.emit_jump(OpCode::Jump, 0);
+                            let null_pc = self.code.len();
+                            if let Some(j) = opt_jmp {
+                                self.patch_jump(j, null_pc, span)?;
+                            }
+                            if let Some(j) = call_opt {
+                                self.patch_jump(j, null_pc, span)?;
+                            }
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                            let end = self.code.len();
+                            self.patch_jump(skip_end, end, span)?;
+                        }
+                    }
+                    _ => {
+                        let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
+                        self.compile_expr(*callee, callee_reg, arena, builder)?;
+                        let call_opt = if *optional {
+                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                        } else {
+                            None
+                        };
+                        for (i, arg) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = arg {
+                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
+                            }
+                        }
+                        self.emit(Instruction::abc(
+                            OpCode::Call,
+                            dst,
+                            callee_reg,
+                            args.len() as u8,
+                        ));
+                        if let Some(j) = call_opt {
+                            let skip_end = self.emit_jump(OpCode::Jump, 0);
+                            let null_pc = self.code.len();
+                            self.patch_jump(j, null_pc, span)?;
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                            let end = self.code.len();
+                            self.patch_jump(skip_end, end, span)?;
+                        }
+                    }
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::New { callee, args } => {
+                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                let saved = self.next_reg;
+                if has_spread || args.len() > 240 {
+                    let callee_reg = self.alloc_temp(span)?;
+                    let args_arr = self.alloc_temp(span)?;
+                    self.compile_expr(*callee, callee_reg, arena, builder)?;
+                    self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                    self.emit(Instruction::abc(
+                        OpCode::ConstructSpread,
+                        dst,
+                        callee_reg,
+                        args_arr,
+                    ));
+                } else {
+                    let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
+                    self.compile_expr(*callee, callee_reg, arena, builder)?;
+                    for (i, arg) in args.iter().enumerate() {
+                        if let CallArg::Expr(e) = arg {
+                            self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
+                        }
+                    }
+                    self.emit(Instruction::abc(
+                        OpCode::Construct,
+                        dst,
+                        callee_reg,
+                        args.len() as u8,
+                    ));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::MemberProp {
+                object,
+                property,
+                optional,
+            } => {
+                let saved = self.next_reg;
+                if matches!(arena.expr(*object).kind, ExprKind::Super) {
+                    let key_reg = self.alloc_temp(span)?;
+                    let c = self.add_const(Constant::Atom(*property), span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                    self.emit(Instruction::abc(OpCode::GetSuperProp, dst, key_reg, 0));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
+                let obj_reg = self.alloc_temp(span)?;
+                self.compile_expr(*object, obj_reg, arena, builder)?;
+                if *optional {
+                    let null_jmp = self.emit_jump(OpCode::JumpIfNullish, obj_reg);
+                    let atom_idx = self.add_const(Constant::Atom(*property), span)?;
+                    let ic_slot = self.alloc_ic_slot(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, dst, obj_reg, 0));
+                    self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                    let end_jmp = self.emit_jump(OpCode::Jump, 0);
+                    let null_pc = self.code.len();
+                    self.patch_jump(null_jmp, null_pc, span)?;
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                    let end = self.code.len();
+                    self.patch_jump(end_jmp, end, span)?;
+                } else {
+                    let atom_idx = self.add_const(Constant::Atom(*property), span)?;
+                    let ic_slot = self.alloc_ic_slot(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, dst, obj_reg, 0));
+                    self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::MemberElem {
+                object,
+                index,
+                optional,
+            } => {
+                let saved = self.next_reg;
+                if matches!(arena.expr(*object).kind, ExprKind::Super) {
+                    let key_reg = self.alloc_temp(span)?;
+                    self.compile_expr(*index, key_reg, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::GetSuperProp, dst, key_reg, 0));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
+                let obj_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                self.compile_expr(*object, obj_reg, arena, builder)?;
+                if *optional {
+                    let null_jmp = self.emit_jump(OpCode::JumpIfNullish, obj_reg);
+                    self.compile_expr(*index, key_reg, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::GetElem, dst, obj_reg, key_reg));
+                    let end_jmp = self.emit_jump(OpCode::Jump, 0);
+                    let null_pc = self.code.len();
+                    self.patch_jump(null_jmp, null_pc, span)?;
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                    let end = self.code.len();
+                    self.patch_jump(end_jmp, end, span)?;
+                } else {
+                    self.compile_expr(*index, key_reg, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::GetElem, dst, obj_reg, key_reg));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::ObjectLiteral(props) => {
+                let saved = self.next_reg;
+                let obj_reg = if dst < saved {
+                    self.alloc_temp(span)?
+                } else {
+                    if dst >= self.next_reg {
+                        self.next_reg = dst + 1;
+                        if self.next_reg > self.max_regs {
+                            self.max_regs = self.next_reg;
+                        }
+                    }
+                    dst
+                };
+                self.emit(Instruction::abx(OpCode::NewObject, obj_reg, 0));
+                let val_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                for prop in props {
+                    self.compile_expr(prop.value, val_reg, arena, builder)?;
+                    match prop.kind {
+                        PropKind::Spread => {
+                            self.emit(Instruction::abc(OpCode::CopyProps, obj_reg, val_reg, 0));
+                        }
+                        PropKind::Init => match &prop.key {
+                            PropKeyKind::Atom(atom) => {
+                                let atom_idx = self.add_const(Constant::Atom(*atom), prop.span)?;
+                                let ic_slot = self.alloc_ic_slot(prop.span)?;
+                                self.emit(Instruction::abc(OpCode::SetProp, obj_reg, val_reg, 0));
+                                self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                            }
+                            PropKeyKind::Computed(k_expr) => {
+                                self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                                self.emit(Instruction::abc(OpCode::SetElem, obj_reg, key_reg, val_reg));
+                            }
+                        },
+                        PropKind::Method => {
+                            match &prop.key {
+                                PropKeyKind::Atom(atom) => {
+                                    let c = self.add_const(Constant::Atom(*atom), prop.span)?;
+                                    self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                                }
+                                PropKeyKind::Computed(k_expr) => {
+                                    self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                                }
+                            }
+                            self.emit(Instruction::abc(
+                                OpCode::DefineMethod,
+                                obj_reg,
+                                key_reg,
+                                val_reg,
+                            ));
+                        }
+                        PropKind::Get | PropKind::Set => {
+                            match &prop.key {
+                                PropKeyKind::Atom(atom) => {
+                                    let c = self.add_const(Constant::Atom(*atom), prop.span)?;
+                                    self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                                }
+                                PropKeyKind::Computed(k_expr) => {
+                                    self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                                }
+                            }
+                            let kind_word = if prop.kind == PropKind::Get { 0 } else { 1 };
+                            self.emit(Instruction::abc(
+                                OpCode::DefineAccessor,
+                                obj_reg,
+                                key_reg,
+                                val_reg,
+                            ));
+                            self.emit(Instruction(kind_word));
+                        }
+                    }
+                }
+                if obj_reg != dst {
+                    self.emit(Instruction::abc(OpCode::Move, dst, obj_reg, 0));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::ArrayLiteral(elems) => {
+                let has_spread = elems.iter().any(|e| matches!(e, ArrayElem::Spread(_)));
+                let saved = self.next_reg;
+                if !has_spread && elems.len() <= 240 {
+                    let start_reg = self.alloc_temp_block(elems.len() as u8, span)?;
+                    for (i, el) in elems.iter().enumerate() {
+                        if let ArrayElem::Expr(e) = el {
+                            self.compile_expr(*e, start_reg + i as u8, arena, builder)?;
+                        }
+                    }
+                    self.emit(Instruction::abc(
+                        OpCode::NewArray,
+                        dst,
+                        start_reg,
+                        elems.len() as u8,
+                    ));
+                } else {
+                    let arr_reg = if dst < saved {
+                        self.alloc_temp(span)?
+                    } else {
+                        if dst >= self.next_reg {
+                            self.next_reg = dst + 1;
+                            if self.next_reg > self.max_regs {
+                                self.max_regs = self.next_reg;
+                            }
+                        }
+                        dst
+                    };
+                    let tmp = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+                    for el in elems {
+                        match el {
+                            ArrayElem::Expr(e) => {
+                                self.compile_expr(*e, tmp, arena, builder)?;
+                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
+                            }
+                            ArrayElem::Spread(e) => {
+                                self.compile_expr(*e, tmp, arena, builder)?;
+                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 0));
+                            }
+                        }
+                    }
+                    if arr_reg != dst {
+                        self.emit(Instruction::abc(OpCode::Move, dst, arr_reg, 0));
+                    }
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::Function(data) => {
+                let proto_id = self.compile_function_proto(data, arena, builder)?;
+                let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                self.emit(Instruction::abx(OpCode::Closure, dst, nested_idx));
+            }
+            ExprKind::Class(data) => {
+                self.compile_class(data, dst, arena, builder)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assign(
+        &mut self,
+        op: AssignOp,
+        target: ExprId,
+        value: ExprId,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(target).span.merge(arena.expr(value).span);
+        let compound_op = match op {
+            AssignOp::Assign => None,
+            AssignOp::AddAssign => Some(OpCode::Add),
+            AssignOp::SubAssign => Some(OpCode::Sub),
+            AssignOp::MulAssign => Some(OpCode::Mul),
+            AssignOp::DivAssign => Some(OpCode::Div),
+            AssignOp::ModAssign => Some(OpCode::Mod),
+            AssignOp::PowAssign => Some(OpCode::Pow),
+            AssignOp::BitAndAssign => Some(OpCode::BitAnd),
+            AssignOp::BitOrAssign => Some(OpCode::BitOr),
+            AssignOp::BitXorAssign => Some(OpCode::BitXor),
+            AssignOp::ShlAssign => Some(OpCode::Shl),
+            AssignOp::ShrAssign => Some(OpCode::Shr),
+            AssignOp::UShrAssign => Some(OpCode::UShr),
+        };
+
+        let target_kind = arena.expr(target).kind.clone();
+        match target_kind {
+            ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
+                ResolvedVar::Local { reg, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "assignment to constant variable".into(),
+                            span,
+                        });
+                    }
+                    if let Some(bin_op) = compound_op {
+                        self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                        let saved = self.next_reg;
+                        let rhs = self.alloc_temp(span)?;
+                        self.compile_expr(value, rhs, arena, builder)?;
+                        self.emit(Instruction::abc(bin_op, reg, reg, rhs));
+                        self.next_reg = saved;
+                    } else {
+                        self.compile_expr(value, reg, arena, builder)?;
+                    }
+                    if dst != reg {
+                        self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                    }
+                }
+                ResolvedVar::Upvalue { index, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "assignment to constant variable".into(),
+                            span,
+                        });
+                    }
+                    let saved = self.next_reg;
+                    if let Some(bin_op) = compound_op {
+                        let lhs = self.alloc_temp(span)?;
+                        let rhs = self.alloc_temp(span)?;
+                        self.emit(Instruction::abc(OpCode::GetUpval, lhs, index, 0));
+                        self.compile_expr(value, rhs, arena, builder)?;
+                        self.emit(Instruction::abc(bin_op, dst, lhs, rhs));
+                    } else {
+                        self.compile_expr(value, dst, arena, builder)?;
+                    }
+                    self.emit(Instruction::abc(OpCode::SetUpval, dst, index, 0));
+                    self.next_reg = saved;
+                }
+                ResolvedVar::Global => {
+                    let atom_idx = self.add_const(Constant::Atom(atom), span)?;
+                    if let Some(bin_op) = compound_op {
+                        let saved = self.next_reg;
+                        let lhs = self.alloc_temp(span)?;
+                        let rhs = self.alloc_temp(span)?;
+                        self.emit(Instruction::abx(OpCode::GetGlobal, lhs, atom_idx));
+                        self.compile_expr(value, rhs, arena, builder)?;
+                        self.emit(Instruction::abc(bin_op, dst, lhs, rhs));
+                        self.next_reg = saved;
+                    } else {
+                        self.compile_expr(value, dst, arena, builder)?;
+                    }
+                    self.emit(Instruction::abx(OpCode::SetGlobal, dst, atom_idx));
+                }
+            },
+            ExprKind::MemberProp { object, property, .. } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                let val_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                if let Some(bin_op) = compound_op {
+                    let ic_get = self.alloc_ic_slot(span)?;
+                    let rhs = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, val_reg, obj_reg, 0));
+                    self.emit(Instruction::prop_extra(atom_idx, ic_get));
+                    self.compile_expr(value, rhs, arena, builder)?;
+                    self.emit(Instruction::abc(bin_op, val_reg, val_reg, rhs));
+                } else {
+                    self.compile_expr(value, val_reg, arena, builder)?;
+                }
+                let ic_set = self.alloc_ic_slot(span)?;
+                self.emit(Instruction::abc(OpCode::SetProp, obj_reg, val_reg, 0));
+                self.emit(Instruction::prop_extra(atom_idx, ic_set));
+                if dst != val_reg {
+                    self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::MemberElem { object, index, .. } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                let val_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                self.compile_expr(index, key_reg, arena, builder)?;
+                if let Some(bin_op) = compound_op {
+                    let rhs = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::GetElem, val_reg, obj_reg, key_reg));
+                    self.compile_expr(value, rhs, arena, builder)?;
+                    self.emit(Instruction::abc(bin_op, val_reg, val_reg, rhs));
+                } else {
+                    self.compile_expr(value, val_reg, arena, builder)?;
+                }
+                self.emit(Instruction::abc(OpCode::SetElem, obj_reg, key_reg, val_reg));
+                if dst != val_reg {
+                    self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+                }
+                self.next_reg = saved;
+            }
+            _ => {
+                return Err(CompileError {
+                    message: "invalid assignment target".into(),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_update(
+        &mut self,
+        op: UpdateOp,
+        prefix: bool,
+        target: ExprId,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(target).span;
+        let bin_op = match op {
+            UpdateOp::Inc => OpCode::Add,
+            UpdateOp::Dec => OpCode::Sub,
+        };
+        let target_kind = arena.expr(target).kind.clone();
+        match target_kind {
+            ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
+                ResolvedVar::Local { reg, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "update of constant variable".into(),
+                            span,
+                        });
+                    }
+                    self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                    let saved = self.next_reg;
+                    let old_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, reg, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    self.emit(Instruction::abc(bin_op, reg, old_reg, one_reg));
+                    if prefix {
+                        if dst != reg {
+                            self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                        }
+                    } else {
+                        self.emit(Instruction::abc(OpCode::Move, dst, old_reg, 0));
+                    }
+                    self.next_reg = saved;
+                }
+                ResolvedVar::Upvalue { index, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "update of constant variable".into(),
+                            span,
+                        });
+                    }
+                    let saved = self.next_reg;
+                    let old_reg = self.alloc_temp(span)?;
+                    let new_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::GetUpval, old_reg, index, 0));
+                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                    self.emit(Instruction::abc(OpCode::SetUpval, new_reg, index, 0));
+                    self.emit(Instruction::abc(
+                        OpCode::Move,
+                        dst,
+                        if prefix { new_reg } else { old_reg },
+                        0,
+                    ));
+                    self.next_reg = saved;
+                }
+                ResolvedVar::Global => {
+                    let saved = self.next_reg;
+                    let atom_idx = self.add_const(Constant::Atom(atom), span)?;
+                    let old_reg = self.alloc_temp(span)?;
+                    let new_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abx(OpCode::GetGlobal, old_reg, atom_idx));
+                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                    self.emit(Instruction::abx(OpCode::SetGlobal, new_reg, atom_idx));
+                    self.emit(Instruction::abc(
+                        OpCode::Move,
+                        dst,
+                        if prefix { new_reg } else { old_reg },
+                        0,
+                    ));
+                    self.next_reg = saved;
+                }
+            },
+            ExprKind::MemberProp { object, property, .. } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                let old_reg = self.alloc_temp(span)?;
+                let new_reg = self.alloc_temp(span)?;
+                let one_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                let ic_get = self.alloc_ic_slot(span)?;
+                self.emit(Instruction::abc(OpCode::GetProp, old_reg, obj_reg, 0));
+                self.emit(Instruction::prop_extra(atom_idx, ic_get));
+                self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                let ic_set = self.alloc_ic_slot(span)?;
+                self.emit(Instruction::abc(OpCode::SetProp, obj_reg, new_reg, 0));
+                self.emit(Instruction::prop_extra(atom_idx, ic_set));
+                self.emit(Instruction::abc(
+                    OpCode::Move,
+                    dst,
+                    if prefix { new_reg } else { old_reg },
+                    0,
+                ));
+                self.next_reg = saved;
+            }
+            ExprKind::MemberElem { object, index, .. } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                let old_reg = self.alloc_temp(span)?;
+                let new_reg = self.alloc_temp(span)?;
+                let one_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                self.compile_expr(index, key_reg, arena, builder)?;
+                self.emit(Instruction::abc(OpCode::GetElem, old_reg, obj_reg, key_reg));
+                self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                self.emit(Instruction::abc(OpCode::SetElem, obj_reg, key_reg, new_reg));
+                self.emit(Instruction::abc(
+                    OpCode::Move,
+                    dst,
+                    if prefix { new_reg } else { old_reg },
+                    0,
+                ));
+                self.next_reg = saved;
+            }
+            _ => {
+                return Err(CompileError {
+                    message: "invalid update target".into(),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn kind_of_var(stmt_id: StmtId, arena: &AstArena) -> &VarKind {
+    match &arena.stmt(stmt_id).kind {
+        StmtKind::VarDecl { kind, .. } => kind,
+        _ => unreachable!(),
+    }
+}

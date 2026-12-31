@@ -1,0 +1,196 @@
+use js_common::AtomId;
+
+use crate::arena::{ObjectId, RealmId};
+use crate::builtins::define_method_atom;
+use crate::embedder::VmError;
+use crate::heap::{ExoticData, NativeFn};
+use crate::shape::PropertyFlags;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+pub fn install(rt: &mut Runtime, realm: RealmId) {
+    let r = &rt.realms[realm.0 as usize];
+    let error_proto = r.error_proto;
+    let type_proto = r.type_error_proto;
+    let ref_proto = r.reference_error_proto;
+    let syn_proto = r.syntax_error_proto;
+    let range_proto = r.range_error_proto;
+    let obj_proto = r.object_proto;
+
+    define_method_atom(rt, error_proto, AtomId::TO_STRING, error_to_string);
+    let err_name = rt.alloc_string_value("Error");
+    rt.heap.set_own_property_with_flags(
+        error_proto,
+        AtomId::NAME.into(),
+        err_name,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        error_proto,
+        AtomId::MESSAGE.into(),
+        JsValue::EMPTY_STR,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+
+    install_error_ctor(rt, realm, obj_proto, AtomId::ERROR, error_proto, "Error", ctor_error);
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::TYPE_ERROR,
+        type_proto,
+        "TypeError",
+        ctor_type_error,
+    );
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::REFERENCE_ERROR,
+        ref_proto,
+        "ReferenceError",
+        ctor_reference_error,
+    );
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::SYNTAX_ERROR,
+        syn_proto,
+        "SyntaxError",
+        ctor_syntax_error,
+    );
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::RANGE_ERROR,
+        range_proto,
+        "RangeError",
+        ctor_range_error,
+    );
+}
+
+fn install_error_ctor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    obj_proto: ObjectId,
+    name_atom: AtomId,
+    proto: ObjectId,
+    label: &str,
+    ctor: NativeFn,
+) {
+    let name_val = rt.alloc_string_value(label);
+    rt.heap.set_own_property_with_flags(
+        proto,
+        AtomId::NAME.into(),
+        name_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    let nf_id = rt.heap.register_native_ctor(name_atom, ctor);
+    let ctor_val = JsValue::from_native_fn(nf_id);
+    let backing = rt.heap.ensure_native_backing_object(nf_id, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        proto,
+        AtomId::CONSTRUCTOR.into(),
+        ctor_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.set_global(realm, name_atom, ctor_val);
+}
+
+pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str) -> JsValue {
+    let r = &rt.realms[realm.0 as usize];
+    let proto = match kind {
+        AtomId::TYPE_ERROR => r.type_error_proto,
+        AtomId::REFERENCE_ERROR => r.reference_error_proto,
+        AtomId::SYNTAX_ERROR => r.syntax_error_proto,
+        AtomId::RANGE_ERROR => r.range_error_proto,
+        _ => r.error_proto,
+    };
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::Error { name: kind });
+    let saved = rt.push_root(JsValue::from_object(obj));
+    let kind_name = rt.atoms.get(kind).to_string();
+    let name_val = rt.alloc_string_value(&kind_name);
+    let msg_val = rt.alloc_string_value(message);
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::NAME.into(),
+        name_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::MESSAGE.into(),
+        msg_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.pop_roots(saved);
+    JsValue::from_object(obj)
+}
+
+fn ctor_error_impl(rt: &mut Runtime, realm: RealmId, kind: AtomId, args: &[JsValue]) -> JsValue {
+    let msg = match args.first().copied() {
+        None => String::new(),
+        Some(v) if v.is_undefined() => String::new(),
+        Some(v) => rt.format_value(v),
+    };
+    make_error(rt, realm, kind, &msg)
+}
+
+fn ctor_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::ERROR, args))
+}
+
+fn ctor_type_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::TYPE_ERROR, args))
+}
+
+fn ctor_reference_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::REFERENCE_ERROR, args))
+}
+
+fn ctor_syntax_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::SYNTAX_ERROR, args))
+}
+
+fn ctor_range_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    Ok(ctor_error_impl(rt, realm, AtomId::RANGE_ERROR, args))
+}
+
+fn error_to_string(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj) = this.as_object() else {
+        return Err(VmError::TypeError("Error.prototype.toString requires object".into()));
+    };
+    let name = rt.heap.get_property(obj, AtomId::NAME);
+    let msg = rt.heap.get_property(obj, AtomId::MESSAGE);
+    let name_s = if name.is_undefined() {
+        "Error".to_string()
+    } else {
+        rt.format_value(name)
+    };
+    let msg_s = if msg.is_undefined() {
+        String::new()
+    } else {
+        rt.format_value(msg)
+    };
+    let out = if msg_s.is_empty() {
+        name_s
+    } else {
+        format!("{name_s}: {msg_s}")
+    };
+    Ok(rt.alloc_string_value(&out))
+}

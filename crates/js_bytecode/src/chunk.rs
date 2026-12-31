@@ -1,0 +1,45 @@
+use js_common::AtomId;
+
+use crate::isa::Instruction;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Constant {
+    Int(i32),
+    Float(f64),
+    Atom(AtomId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UpvalueDesc {
+    pub is_local: bool,
+    pub index: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExceptionHandler {
+    pub try_start: u32,
+    pub try_end: u32,
+    pub handler_pc: u32,
+    pub exception_reg: u8,
+    pub scope_close_reg: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct FunctionProto {
+    pub name: Option<AtomId>,
+    pub param_count: u8,
+    pub max_regs: u8,
+    pub ic_count: u16,
+    pub is_async: bool,
+    pub code: Vec<Instruction>,
+    pub constants: Vec<Constant>,
+    pub upvalues: Vec<UpvalueDesc>,
+    pub nested_protos: Vec<u32>,
+    pub exception_handlers: Vec<ExceptionHandler>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BytecodeChunk {
+    pub protos: Vec<FunctionProto>,
+    pub entry_proto: u32,
+}

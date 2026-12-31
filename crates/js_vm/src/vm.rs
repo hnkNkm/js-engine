@@ -1,0 +1,3092 @@
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use js_bytecode::{
+    compile_module, compile_program, disassemble_chunk, BytecodeChunk, Constant, OpCode,
+};
+use js_common::{AtomId, AtomTable};
+use js_syntax::{parse_program, AstArena};
+
+use crate::arena::{
+    AccessorId, ArrayId, AsyncFrameId, BufferId, ExoticId, FunctionId, HostObjectId, MarkColor,
+    NativeFnId, ObjectId, RealmId, StringId, SymbolId, UpvalueId,
+};
+use crate::builtins::error::make_error;
+use crate::builtins::install_default_builtins;
+use crate::builtins::number_math::to_number_strict;
+use crate::builtins::promise::{
+    alloc_promise, attach_reaction, is_promise, reject_promise, resolve_promise, PromiseReaction,
+    PromiseState,
+};
+use crate::embedder::{
+    HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue, RealmData,
+    StdoutHostHooks, VmError,
+};
+use crate::gc::{GcNode, TraceSink, Tracer};
+use crate::heap::{ExoticData, Heap, NativeKind, ObjectRecord, SuspendedAsyncFrame, UpvalueState};
+use crate::shape::{PropKey, PropertyFlags};
+use crate::string::JsHeapString;
+use crate::value::JsValue;
+
+const DEFAULT_MAX_FUEL: u64 = 10_000_000;
+
+#[derive(Clone, Debug)]
+struct CallFrame {
+    proto_id: u32,
+    func_val: JsValue,
+    realm: RealmId,
+    pc: usize,
+    reg_base: usize,
+    max_regs: usize,
+    ret_reg: usize,
+    this_val: JsValue,
+    upvalues: Vec<UpvalueId>,
+    raw_args: Vec<JsValue>,
+    async_promise: Option<ObjectId>,
+    is_top: bool,
+    is_construct: bool,
+}
+
+#[derive(Debug, Default)]
+enum GcPhase {
+    #[default]
+    Idle,
+    Marking(Tracer),
+    Sweeping,
+}
+
+pub struct Runtime {
+    pub atoms: AtomTable,
+    pub heap: Heap,
+    pub realms: Vec<RealmData>,
+    pub hooks: Box<dyn HostHooks>,
+    pub microtasks: MicrotaskQueue,
+    pub interrupt: InterruptHandle,
+    pub max_fuel: u64,
+    pub last_disasm: Option<String>,
+    regs: Vec<JsValue>,
+    frames: Vec<CallFrame>,
+    open_upvalues: Vec<(usize, UpvalueId)>,
+    roots: Vec<JsValue>,
+    module_stack: Vec<(String, ObjectId)>,
+    gc_phase: GcPhase,
+    fuel: u64,
+    rng_state: u64,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self::new(Box::new(StdoutHostHooks))
+    }
+}
+
+impl Runtime {
+    pub fn new(hooks: Box<dyn HostHooks>) -> Self {
+        let mut rt = Self {
+            atoms: AtomTable::new(),
+            heap: Heap::new(),
+            realms: Vec::new(),
+            hooks,
+            microtasks: MicrotaskQueue::new(),
+            interrupt: InterruptHandle::new(),
+            max_fuel: DEFAULT_MAX_FUEL,
+            last_disasm: None,
+            regs: Vec::with_capacity(256),
+            frames: Vec::with_capacity(32),
+            open_upvalues: Vec::new(),
+            roots: Vec::new(),
+            module_stack: Vec::new(),
+            gc_phase: GcPhase::Idle,
+            fuel: DEFAULT_MAX_FUEL,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+        };
+        let _default_realm = rt.create_realm();
+        rt
+    }
+
+    pub fn create_realm(&mut self) -> RealmId {
+        let id = RealmId(u32::try_from(self.realms.len()).expect("too many realms"));
+        let object_proto = self.heap.alloc_object(None);
+        let array_proto = self.heap.alloc_object(Some(object_proto));
+        let string_proto = self.heap.alloc_object(Some(object_proto));
+        let number_proto = self.heap.alloc_object(Some(object_proto));
+        let boolean_proto = self.heap.alloc_object(Some(object_proto));
+        let symbol_proto = self.heap.alloc_object(Some(object_proto));
+        let promise_proto = self.heap.alloc_object(Some(object_proto));
+        let regexp_proto = self.heap.alloc_object(Some(object_proto));
+        let map_proto = self.heap.alloc_object(Some(object_proto));
+        let set_proto = self.heap.alloc_object(Some(object_proto));
+        let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
+        let typed_array_proto = self.heap.alloc_object(Some(object_proto));
+        let error_proto = self.heap.alloc_object(Some(object_proto));
+        let type_error_proto = self.heap.alloc_object(Some(error_proto));
+        let reference_error_proto = self.heap.alloc_object(Some(error_proto));
+        let syntax_error_proto = self.heap.alloc_object(Some(error_proto));
+        let range_error_proto = self.heap.alloc_object(Some(error_proto));
+        let global_object = self.heap.alloc_object(Some(object_proto));
+        self.realms.push(RealmData {
+            id,
+            object_proto,
+            array_proto,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            symbol_proto,
+            promise_proto,
+            regexp_proto,
+            map_proto,
+            set_proto,
+            array_buffer_proto,
+            typed_array_proto,
+            error_proto,
+            type_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            range_error_proto,
+            global_object,
+            globals: HashMap::new(),
+            module_cache: HashMap::new(),
+        });
+        install_default_builtins(self, id);
+        id
+    }
+
+    pub fn next_random_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    #[inline]
+    pub fn default_realm(&self) -> RealmId {
+        RealmId(0)
+    }
+
+    pub fn set_stress_gc(&mut self, enabled: bool) {
+        self.heap.stress_gc = enabled;
+    }
+
+    pub fn set_max_heap_objects(&mut self, limit: Option<usize>) {
+        self.heap.max_heap_objects = limit;
+    }
+
+    pub fn set_max_fuel(&mut self, max_fuel: u64) {
+        self.max_fuel = max_fuel;
+        self.fuel = max_fuel;
+    }
+
+    pub fn set_global(&mut self, realm: RealmId, name: AtomId, value: JsValue) {
+        self.realms[realm.0 as usize].globals.insert(name, value);
+    }
+
+    pub fn get_global(&self, realm: RealmId, name: AtomId) -> JsValue {
+        self.realms[realm.0 as usize]
+            .globals
+            .get(&name)
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+    }
+
+    pub fn push_root(&mut self, value: JsValue) -> usize {
+        let idx = self.roots.len();
+        self.roots.push(value);
+        idx
+    }
+
+    pub fn pop_roots(&mut self, saved_len: usize) {
+        self.roots.truncate(saved_len);
+    }
+
+    pub fn alloc_host_object<T: HostObject>(&mut self, obj: T) -> JsValue {
+        self.alloc_shared_host_object(Rc::new(RefCell::new(obj)))
+    }
+
+    pub fn alloc_shared_host_object<T: HostObject>(&mut self, obj: Rc<RefCell<T>>) -> JsValue {
+        let _ = self.gc_safepoint();
+        let dyn_obj: Rc<RefCell<dyn HostObject>> = obj;
+        let id = self.heap.alloc_host_object(dyn_obj);
+        JsValue::from_host_object(id)
+    }
+
+    pub fn with_host_object<T: HostObject, R>(
+        &self,
+        val: JsValue,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        let host_id = val.as_host_object()?;
+        let rc = self.heap.host_objects.get(host_id.0);
+        let guard = rc.borrow();
+        let any_ref: &dyn Any = &*guard;
+        any_ref.downcast_ref::<T>().map(f)
+    }
+
+    pub fn with_host_object_mut<T: HostObject, R>(
+        &mut self,
+        val: JsValue,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> Option<R> {
+        let host_id = val.as_host_object()?;
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        let mut guard = rc.borrow_mut();
+        let any_mut: &mut dyn Any = &mut *guard;
+        any_mut.downcast_mut::<T>().map(f)
+    }
+
+    #[inline]
+    pub fn intern(&mut self, s: &str) -> AtomId {
+        self.atoms.intern(s)
+    }
+
+    pub fn set_global_str(&mut self, realm: RealmId, name: &str, value: JsValue) {
+        let atom = self.atoms.intern(name);
+        self.set_global(realm, atom, value);
+    }
+
+    pub fn get_global_str(&mut self, realm: RealmId, name: &str) -> JsValue {
+        let atom = self.atoms.intern(name);
+        self.get_global(realm, atom)
+    }
+
+    pub fn define_global_fn(
+        &mut self,
+        realm: RealmId,
+        name: &str,
+        func: crate::heap::NativeFn,
+    ) -> JsValue {
+        let atom = self.atoms.intern(name);
+        let nf = self.heap.register_native_fn(atom, func);
+        let val = JsValue::from_native_fn(nf);
+        self.set_global(realm, atom, val);
+        val
+    }
+
+    pub fn define_method(&mut self, obj: ObjectId, name: &str, func: crate::heap::NativeFn) {
+        crate::builtins::define_method(self, obj, name, func);
+    }
+
+    pub fn define_accessor_fns(
+        &mut self,
+        obj: ObjectId,
+        name: &str,
+        getter: Option<crate::heap::NativeFn>,
+        setter: Option<crate::heap::NativeFn>,
+    ) {
+        let atom = self.atoms.intern(name);
+        let g = getter.map(|f| JsValue::from_native_fn(self.heap.register_native_fn(atom, f)));
+        let s = setter.map(|f| JsValue::from_native_fn(self.heap.register_native_fn(atom, f)));
+        self.heap.define_accessor(obj, atom.into(), g, s);
+    }
+
+    #[inline]
+    pub fn write_barrier(&mut self, val: JsValue) {
+        self.heap.write_barrier(val);
+    }
+
+    pub fn alloc_string_value(&mut self, s: &str) -> JsValue {
+        if let Some(inline) = JsValue::try_from_inline_ascii(s) {
+            return inline;
+        }
+        let _ = self.gc_safepoint();
+        let id = self.heap.alloc_string(JsHeapString::from_utf8(s));
+        JsValue::from_heap_str(id)
+    }
+
+    pub fn alloc_promise_settler(&mut self, promise: ObjectId, is_reject: bool) -> JsValue {
+        let name = if is_reject {
+            AtomId::REJECT
+        } else {
+            AtomId::RESOLVE
+        };
+        let id = self
+            .heap
+            .register_native_kind(name, NativeKind::PromiseSettler { promise, is_reject });
+        JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_all_step(
+        &mut self,
+        results: ArrayId,
+        remaining: ObjectId,
+        target: ObjectId,
+        index: usize,
+    ) -> JsValue {
+        let id = self.heap.register_native_kind(
+            AtomId::THEN,
+            NativeKind::PromiseAllStep {
+                results,
+                remaining,
+                target,
+                index,
+            },
+        );
+        JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_finally_wrappers(
+        &mut self,
+        callback: JsValue,
+        target: ObjectId,
+    ) -> (JsValue, JsValue) {
+        let f_id = self.heap.register_native_kind(
+            AtomId::FINALLY,
+            NativeKind::PromiseFinally {
+                callback,
+                target,
+                is_reject: false,
+            },
+        );
+        let r_id = self.heap.register_native_kind(
+            AtomId::FINALLY,
+            NativeKind::PromiseFinally {
+                callback,
+                target,
+                is_reject: true,
+            },
+        );
+        (JsValue::from_native_fn(f_id), JsValue::from_native_fn(r_id))
+    }
+
+    pub fn enqueue_microtask(&mut self, job: JsValue) {
+        self.microtasks.enqueue(job);
+    }
+
+    pub fn enqueue_microtask_reaction(
+        &mut self,
+        on_fulfill: JsValue,
+        on_reject: JsValue,
+        target: Option<ObjectId>,
+        settled_val: JsValue,
+        is_reject: bool,
+    ) {
+        self.microtasks.enqueue_job(MicrotaskJob::PromiseReaction {
+            on_fulfill,
+            on_reject,
+            target,
+            settled_val,
+            is_reject,
+        });
+    }
+
+    pub fn enqueue_async_resume(
+        &mut self,
+        frame_id: AsyncFrameId,
+        settled_val: JsValue,
+        is_reject: bool,
+    ) {
+        self.microtasks.enqueue_job(MicrotaskJob::ResumeAsync {
+            frame_id,
+            settled_val,
+            is_reject,
+        });
+    }
+
+    pub fn drain_microtasks(&mut self, realm: RealmId) -> Result<usize, VmError> {
+        let mut count = 0usize;
+        while let Some(job) = self.microtasks.pop() {
+            match job {
+                MicrotaskJob::Call(cb) => {
+                    let root_mark = self.push_root(cb);
+                    let res = self.call_value(realm, cb, JsValue::UNDEFINED, &[]);
+                    self.pop_roots(root_mark);
+                    res?;
+                }
+                MicrotaskJob::PromiseReaction {
+                    on_fulfill,
+                    on_reject,
+                    target,
+                    settled_val,
+                    is_reject,
+                } => {
+                    let handler = if is_reject { on_reject } else { on_fulfill };
+                    let root_mark = self.push_root(settled_val);
+                    if let Some(t) = target {
+                        self.push_root(JsValue::from_object(t));
+                    }
+                    if handler.is_function() {
+                        let res = self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
+                        match res {
+                            Ok(ret) => {
+                                if let Some(t) = target {
+                                    if let Some(inner_p) = is_promise(self, ret) {
+                                        let res_fn = self.alloc_promise_settler(t, false);
+                                        let rej_fn = self.alloc_promise_settler(t, true);
+                                        attach_reaction(
+                                            self,
+                                            inner_p,
+                                            PromiseReaction::Callback {
+                                                on_fulfill: res_fn,
+                                                on_reject: rej_fn,
+                                                target: None,
+                                            },
+                                        );
+                                    } else {
+                                        resolve_promise(self, t, ret);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let reason = self.vm_error_to_thrown(realm, err)?;
+                                if let Some(t) = target {
+                                    reject_promise(self, t, reason);
+                                }
+                            }
+                        }
+                    } else if let Some(t) = target {
+                        if is_reject {
+                            reject_promise(self, t, settled_val);
+                        } else {
+                            resolve_promise(self, t, settled_val);
+                        }
+                    }
+                    self.pop_roots(root_mark);
+                }
+                MicrotaskJob::ResumeAsync {
+                    frame_id,
+                    settled_val,
+                    is_reject,
+                } => {
+                    self.resume_async_frame(frame_id, settled_val, is_reject)?;
+                }
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn resume_async_frame(
+        &mut self,
+        frame_id: AsyncFrameId,
+        settled_val: JsValue,
+        is_reject: bool,
+    ) -> Result<(), VmError> {
+        let snap = self.heap.async_frames.get(frame_id.0).clone();
+        let max_regs = snap.regs.len();
+        let reg_base = self.regs.len();
+        self.regs.extend_from_slice(&snap.regs);
+        let base_depth = self.frames.len();
+        self.frames.push(CallFrame {
+            proto_id: snap.proto_id,
+            func_val: snap.func_val,
+            realm: snap.realm,
+            pc: snap.pc,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val: snap.this_val,
+            upvalues: snap.upvalues,
+            raw_args: Vec::new(),
+            async_promise: Some(snap.promise),
+            is_top: true,
+            is_construct: false,
+        });
+        if is_reject {
+            if let Err(err) =
+                self.handle_exception(base_depth, snap.realm, VmError::Throw(settled_val))
+            {
+                let reason = self.vm_error_to_thrown(snap.realm, err)?;
+                reject_promise(self, snap.promise, reason);
+                return Ok(());
+            }
+        } else {
+            self.regs[reg_base + snap.resume_reg] = settled_val;
+        }
+        let res = self.run_loop(base_depth);
+        if let Err(err) = res {
+            match err {
+                VmError::Interrupted | VmError::OutOfMemory => return Err(err),
+                other => {
+                    let reason = self.vm_error_to_thrown(snap.realm, other)?;
+                    reject_promise(self, snap.promise, reason);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn value_to_prop_key(&mut self, val: JsValue) -> PropKey {
+        if let Some(sym) = val.as_symbol() {
+            PropKey::Symbol(sym)
+        } else {
+            let s = self.format_value(val);
+            PropKey::Atom(self.atoms.intern(&s))
+        }
+    }
+
+    pub fn compile(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
+        let mut ast_arena = AstArena::new();
+        let program = parse_program(source, &mut self.atoms, &mut ast_arena)
+            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        let chunk = compile_program(&program, &ast_arena)
+            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        ast_arena.clear();
+        if dump_bc {
+            self.last_disasm = Some(disassemble_chunk(&chunk, &self.atoms));
+        }
+        Ok(chunk)
+    }
+
+    pub fn compile_module(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
+        let mut ast_arena = AstArena::new();
+        let program = parse_program(source, &mut self.atoms, &mut ast_arena)
+            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        let chunk = compile_module(&program, &ast_arena)
+            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        ast_arena.clear();
+        if dump_bc {
+            self.last_disasm = Some(disassemble_chunk(&chunk, &self.atoms));
+        }
+        Ok(chunk)
+    }
+
+    pub fn eval_module(
+        &mut self,
+        realm: RealmId,
+        referrer: &str,
+        specifier: &str,
+        source_override: Option<&str>,
+        dump_bc: bool,
+    ) -> Result<ObjectId, VmError> {
+        let (canonical_id, source) = if let Some(s) = source_override {
+            (specifier.to_string(), s.to_string())
+        } else {
+            self.hooks
+                .load_module(referrer, specifier)
+                .map_err(VmError::RuntimeError)?
+        };
+        if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&canonical_id) {
+            return Ok(cached);
+        }
+        let object_proto = self.realms[realm.0 as usize].object_proto;
+        let exports_obj = self.heap.alloc_object(Some(object_proto));
+        // Insert before execution so cyclic imports resolve to the shared namespace object.
+        self.realms[realm.0 as usize]
+            .module_cache
+            .insert(canonical_id.clone(), exports_obj);
+
+        let chunk = match self.compile_module(&source, dump_bc) {
+            Ok(c) => c,
+            Err(e) => {
+                self.realms[realm.0 as usize]
+                    .module_cache
+                    .remove(&canonical_id);
+                return Err(VmError::SyntaxError(e));
+            }
+        };
+
+        self.module_stack.push((canonical_id.clone(), exports_obj));
+        let res = self.execute_chunk(realm, chunk);
+        self.module_stack.pop();
+
+        match res {
+            Ok(_) => Ok(exports_obj),
+            Err(e) => {
+                self.realms[realm.0 as usize]
+                    .module_cache
+                    .remove(&canonical_id);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn eval_script(
+        &mut self,
+        realm: RealmId,
+        source: &str,
+        dump_bc: bool,
+    ) -> Result<JsValue, VmError> {
+        let chunk = self
+            .compile(source, dump_bc)
+            .map_err(VmError::SyntaxError)?;
+        self.execute_chunk(realm, chunk)
+    }
+
+    pub fn execute_chunk(
+        &mut self,
+        realm: RealmId,
+        chunk: BytecodeChunk,
+    ) -> Result<JsValue, VmError> {
+        if self.frames.is_empty() {
+            self.fuel = self.max_fuel;
+            self.interrupt.clear();
+        }
+
+        let base_proto_id = self.heap.protos.len() as u32;
+        let entry_local = chunk.entry_proto;
+        for mut proto in chunk.protos {
+            for nested in &mut proto.nested_protos {
+                *nested += base_proto_id;
+            }
+            self.heap.register_proto(proto);
+        }
+        let entry_proto_id = base_proto_id + entry_local;
+        let max_regs = self.heap.protos[entry_proto_id as usize].max_regs as usize;
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+
+        let global_this = JsValue::from_object(self.realms[realm.0 as usize].global_object);
+        self.frames.push(CallFrame {
+            proto_id: entry_proto_id,
+            func_val: JsValue::UNDEFINED,
+            realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val: global_this,
+            upvalues: Vec::new(),
+            raw_args: Vec::new(),
+            async_promise: None,
+            is_top: true,
+            is_construct: false,
+        });
+
+        let result = self.run_loop(self.frames.len() - 1);
+        if result.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while !self.frames.is_empty() && self.frames.last().unwrap().reg_base >= reg_base {
+                self.frames.pop();
+            }
+        }
+        result
+    }
+
+    pub fn call_value(
+        &mut self,
+        realm: RealmId,
+        callee: JsValue,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        if let Some(nf_id) = callee.as_native_fn() {
+            return self.call_native(nf_id, realm, this_val, args);
+        }
+        let Some(fn_id) = callee.as_function() else {
+            return Err(VmError::TypeError("value is not callable".into()));
+        };
+        let (proto_id, upvalues, fn_realm) = {
+            let js_fn = self.heap.functions.get(fn_id.0);
+            (js_fn.proto_id, js_fn.upvalues.clone(), js_fn.realm)
+        };
+        let (max_regs, param_count, is_async) = {
+            let proto = &self.heap.protos[proto_id as usize];
+            (proto.max_regs as usize, proto.param_count as usize, proto.is_async)
+        };
+
+        let async_promise = if is_async {
+            Some(alloc_promise(self, fn_realm))
+        } else {
+            None
+        };
+
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+        let copy_count = param_count.min(args.len()).min(max_regs);
+        self.regs[reg_base..reg_base + copy_count].copy_from_slice(&args[..copy_count]);
+
+        let target_depth = self.frames.len();
+        self.frames.push(CallFrame {
+            proto_id,
+            func_val: callee,
+            realm: fn_realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val,
+            upvalues,
+            raw_args: args.to_vec(),
+            async_promise,
+            is_top: true,
+            is_construct: false,
+        });
+        let res = self.run_loop(target_depth);
+        if let Some(p) = async_promise {
+            match res {
+                Ok(_) => return Ok(JsValue::from_object(p)),
+                Err(err) => {
+                    self.close_upvalues_from(reg_base);
+                    self.regs.truncate(reg_base);
+                    while self.frames.len() > target_depth {
+                        self.frames.pop();
+                    }
+                    match err {
+                        VmError::Interrupted | VmError::OutOfMemory => return Err(err),
+                        other => {
+                            let reason = self.vm_error_to_thrown(fn_realm, other)?;
+                            reject_promise(self, p, reason);
+                            return Ok(JsValue::from_object(p));
+                        }
+                    }
+                }
+            }
+        }
+        if res.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while self.frames.len() > target_depth {
+                self.frames.pop();
+            }
+        }
+        res
+    }
+
+    fn call_native(
+        &mut self,
+        nf_id: NativeFnId,
+        realm: RealmId,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        let kind = self.heap.native_fns[nf_id.0 as usize].kind.clone();
+        match kind {
+            NativeKind::Plain(func) => func(self, realm, this_val, args),
+            NativeKind::PromiseSettler { promise, is_reject } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                if is_reject {
+                    reject_promise(self, promise, val);
+                } else if let Some(inner) = is_promise(self, val) {
+                    if inner != promise {
+                        let res_fn = self.alloc_promise_settler(promise, false);
+                        let rej_fn = self.alloc_promise_settler(promise, true);
+                        attach_reaction(
+                            self,
+                            inner,
+                            PromiseReaction::Callback {
+                                on_fulfill: res_fn,
+                                on_reject: rej_fn,
+                                target: None,
+                            },
+                        );
+                    }
+                } else {
+                    resolve_promise(self, promise, val);
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            NativeKind::PromiseAllStep {
+                results,
+                remaining,
+                target,
+                index,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.heap.write_barrier(val);
+                self.heap.arrays.get_mut(results.0).elements[index] = val;
+                let left = self
+                    .heap
+                    .get_property(remaining, AtomId::VALUE)
+                    .as_int32()
+                    .unwrap_or(1)
+                    - 1;
+                self.heap
+                    .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
+                if left == 0 {
+                    resolve_promise(self, target, JsValue::from_array(results));
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+            NativeKind::PromiseFinally {
+                callback,
+                target,
+                is_reject,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let _ = self.call_value(realm, callback, JsValue::UNDEFINED, &[])?;
+                if is_reject {
+                    reject_promise(self, target, val);
+                } else {
+                    resolve_promise(self, target, val);
+                }
+                Ok(JsValue::UNDEFINED)
+            }
+        }
+    }
+
+    pub fn vm_error_to_thrown_public(
+        &mut self,
+        realm: RealmId,
+        err: VmError,
+    ) -> Result<JsValue, VmError> {
+        self.vm_error_to_thrown(realm, err)
+    }
+
+    #[inline]
+    pub fn gc_safepoint(&mut self) -> Result<(), VmError> {
+        if self.heap.stress_gc || self.heap.allocs_since_gc >= self.heap.gc_threshold {
+            self.collect_garbage();
+        }
+        if let Some(limit) = self.heap.max_heap_objects {
+            if self.heap.total_live_allocations() >= limit {
+                self.collect_garbage();
+                if self.heap.total_live_allocations() >= limit {
+                    return Err(VmError::OutOfMemory);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn collect_garbage(&mut self) {
+        while !self.gc_step(usize::MAX) {}
+    }
+
+    /// Advances incremental Tri-Color Mark & Sweep GC by up to `work_budget` nodes.
+    /// Returns `true` when a full GC cycle completes and returns to `Idle`.
+    pub fn gc_step(&mut self, work_budget: usize) -> bool {
+        let phase = std::mem::take(&mut self.gc_phase);
+        match phase {
+            GcPhase::Idle => {
+                let mut tracer = Tracer::new();
+                self.scan_roots(&mut tracer);
+                self.heap.incremental_active = true;
+                self.heap.barrier_buffer.clear();
+                self.gc_phase = GcPhase::Marking(tracer);
+                if work_budget == 0 {
+                    return false;
+                }
+                self.gc_step(work_budget)
+            }
+            GcPhase::Marking(mut tracer) => {
+                let barriers = std::mem::take(&mut self.heap.barrier_buffer);
+                for v in barriers {
+                    tracer.mark_value(v);
+                }
+                let budget = work_budget.max(1);
+                let mut done = 0usize;
+                while done < budget {
+                    let Some(node) = tracer.gray_stack.pop() else {
+                        break;
+                    };
+                    self.trace_one_node(node, &mut tracer);
+                    done += 1;
+                }
+                let post_barriers = std::mem::take(&mut self.heap.barrier_buffer);
+                for v in post_barriers {
+                    tracer.mark_value(v);
+                }
+                if tracer.gray_stack.is_empty() {
+                    self.scan_roots(&mut tracer);
+                    while let Some(node) = tracer.gray_stack.pop() {
+                        self.trace_one_node(node, &mut tracer);
+                    }
+                    self.gc_phase = GcPhase::Sweeping;
+                } else {
+                    self.gc_phase = GcPhase::Marking(tracer);
+                }
+                false
+            }
+            GcPhase::Sweeping => {
+                let mut tracer = Tracer::new();
+                let barriers = std::mem::take(&mut self.heap.barrier_buffer);
+                for v in barriers {
+                    tracer.mark_value(v);
+                }
+                self.scan_roots(&mut tracer);
+                while let Some(node) = tracer.gray_stack.pop() {
+                    self.trace_one_node(node, &mut tracer);
+                }
+                self.sweep_all();
+                self.gc_phase = GcPhase::Idle;
+                true
+            }
+        }
+    }
+
+    fn scan_roots(&self, tracer: &mut Tracer) {
+        for frame in &self.frames {
+            let end = (frame.reg_base + frame.max_regs).min(self.regs.len());
+            for &val in &self.regs[frame.reg_base..end] {
+                tracer.mark_value(val);
+            }
+            tracer.mark_value(frame.func_val);
+            tracer.mark_value(frame.this_val);
+            for &uv in &frame.upvalues {
+                tracer.mark_upvalue(uv);
+            }
+            for &arg in &frame.raw_args {
+                tracer.mark_value(arg);
+            }
+            if let Some(p) = frame.async_promise {
+                tracer.mark_object(p);
+            }
+        }
+
+        for &(_, uv) in &self.open_upvalues {
+            tracer.mark_upvalue(uv);
+        }
+
+        for &val in &self.roots {
+            tracer.mark_value(val);
+        }
+
+        for &(_, exports_obj) in &self.module_stack {
+            tracer.mark_object(exports_obj);
+        }
+
+        for realm in &self.realms {
+            tracer.mark_object(realm.object_proto);
+            tracer.mark_object(realm.array_proto);
+            tracer.mark_object(realm.string_proto);
+            tracer.mark_object(realm.number_proto);
+            tracer.mark_object(realm.boolean_proto);
+            tracer.mark_object(realm.symbol_proto);
+            tracer.mark_object(realm.promise_proto);
+            tracer.mark_object(realm.regexp_proto);
+            tracer.mark_object(realm.map_proto);
+            tracer.mark_object(realm.set_proto);
+            tracer.mark_object(realm.array_buffer_proto);
+            tracer.mark_object(realm.typed_array_proto);
+            tracer.mark_object(realm.error_proto);
+            tracer.mark_object(realm.type_error_proto);
+            tracer.mark_object(realm.reference_error_proto);
+            tracer.mark_object(realm.syntax_error_proto);
+            tracer.mark_object(realm.range_error_proto);
+            tracer.mark_object(realm.global_object);
+            for &val in realm.globals.values() {
+                tracer.mark_value(val);
+            }
+            for &mod_obj in realm.module_cache.values() {
+                tracer.mark_object(mod_obj);
+            }
+        }
+
+        for nf in &self.heap.native_fns {
+            if let Some(backing) = nf.backing_object {
+                tracer.mark_object(backing);
+            }
+            match &nf.kind {
+                NativeKind::Plain(_) => {}
+                NativeKind::PromiseSettler { promise, .. } => tracer.mark_object(*promise),
+                NativeKind::PromiseAllStep {
+                    results,
+                    remaining,
+                    target,
+                    ..
+                } => {
+                    tracer.mark_array(*results);
+                    tracer.mark_object(*remaining);
+                    tracer.mark_object(*target);
+                }
+                NativeKind::PromiseFinally {
+                    callback, target, ..
+                } => {
+                    tracer.mark_value(*callback);
+                    tracer.mark_object(*target);
+                }
+            }
+        }
+
+        for job in self.microtasks.iter() {
+            match job {
+                MicrotaskJob::Call(v) => tracer.mark_value(*v),
+                MicrotaskJob::PromiseReaction {
+                    on_fulfill,
+                    on_reject,
+                    target,
+                    settled_val,
+                    ..
+                } => {
+                    tracer.mark_value(*on_fulfill);
+                    tracer.mark_value(*on_reject);
+                    if let Some(t) = target {
+                        tracer.mark_object(*t);
+                    }
+                    tracer.mark_value(*settled_val);
+                }
+                MicrotaskJob::ResumeAsync {
+                    frame_id,
+                    settled_val,
+                    ..
+                } => {
+                    tracer.mark_async_frame(*frame_id);
+                    tracer.mark_value(*settled_val);
+                }
+            }
+        }
+    }
+
+    fn trace_one_node(&mut self, node: GcNode, tracer: &mut Tracer) {
+        match node {
+            GcNode::Object(id) => {
+                if !self.heap.objects.is_live(id.0)
+                    || self.heap.objects.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.objects.set_color(id.0, MarkColor::Black);
+                let rec = *self.heap.objects.get(id.0);
+                self.heap.prop_slots.set_color(rec.slots.0, MarkColor::Black);
+                if rec.exotic != ObjectRecord::NO_EXOTIC {
+                    tracer.mark_exotic(ExoticId(rec.exotic));
+                }
+                if let Some(proto) = self.heap.shapes.get(rec.shape).prototype {
+                    tracer.mark_object(proto);
+                }
+                let slots = self.heap.prop_slots.get(rec.slots.0);
+                for &val in &slots.values {
+                    tracer.mark_value(val);
+                }
+            }
+            GcNode::Array(id) => {
+                if !self.heap.arrays.is_live(id.0)
+                    || self.heap.arrays.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.arrays.set_color(id.0, MarkColor::Black);
+                let arr = self.heap.arrays.get(id.0);
+                for &val in &arr.elements {
+                    tracer.mark_value(val);
+                }
+            }
+            GcNode::Function(id) => {
+                if !self.heap.functions.is_live(id.0)
+                    || self.heap.functions.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.functions.set_color(id.0, MarkColor::Black);
+                let func = self.heap.functions.get(id.0);
+                for &uv in &func.upvalues {
+                    tracer.mark_upvalue(uv);
+                }
+                if let Some(b) = func.backing_object {
+                    tracer.mark_object(b);
+                }
+                if let Some(p) = func.prototype_prop {
+                    tracer.mark_object(p);
+                }
+                if let Some(h) = func.home_object {
+                    tracer.mark_object(h);
+                }
+            }
+            GcNode::Upvalue(id) => {
+                if !self.heap.upvalues.is_live(id.0)
+                    || self.heap.upvalues.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.upvalues.set_color(id.0, MarkColor::Black);
+                let uv = *self.heap.upvalues.get(id.0);
+                if let UpvalueState::Closed(val) = uv.state {
+                    tracer.mark_value(val);
+                }
+            }
+            GcNode::String(id) => {
+                if !self.heap.strings.is_live(id.0)
+                    || self.heap.strings.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.strings.set_color(id.0, MarkColor::Black);
+            }
+            GcNode::HostObject(id) => {
+                if !self.heap.host_objects.is_live(id.0)
+                    || self.heap.host_objects.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.host_objects.set_color(id.0, MarkColor::Black);
+                let host = Rc::clone(self.heap.host_objects.get(id.0));
+                if let Ok(guard) = host.try_borrow() {
+                    guard.trace(tracer);
+                };
+            }
+            GcNode::Accessor(id) => {
+                if !self.heap.accessors.is_live(id.0)
+                    || self.heap.accessors.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.accessors.set_color(id.0, MarkColor::Black);
+                let pair = *self.heap.accessors.get(id.0);
+                tracer.mark_value(pair.getter);
+                tracer.mark_value(pair.setter);
+            }
+            GcNode::Exotic(id) => {
+                if !self.heap.exotics.is_live(id.0)
+                    || self.heap.exotics.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.exotics.set_color(id.0, MarkColor::Black);
+                match self.heap.exotics.get(id.0) {
+                    ExoticData::Error { .. } | ExoticData::RegExp(_) => {}
+                    ExoticData::Promise(rec) => {
+                        match rec.state {
+                            PromiseState::Pending => {}
+                            PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => {
+                                tracer.mark_value(v);
+                            }
+                        }
+                        for r in &rec.reactions {
+                            match r {
+                                PromiseReaction::Callback {
+                                    on_fulfill,
+                                    on_reject,
+                                    target,
+                                } => {
+                                    tracer.mark_value(*on_fulfill);
+                                    tracer.mark_value(*on_reject);
+                                    if let Some(t) = target {
+                                        tracer.mark_object(*t);
+                                    }
+                                }
+                                PromiseReaction::ResumeAsync { frame_id } => {
+                                    tracer.mark_async_frame(*frame_id);
+                                }
+                            }
+                        }
+                    }
+                    ExoticData::Map(m) => {
+                        for &(k, v) in &m.entries {
+                            tracer.mark_value(k);
+                            tracer.mark_value(v);
+                        }
+                    }
+                    ExoticData::Set(s) => {
+                        for &v in &s.values {
+                            tracer.mark_value(v);
+                        }
+                    }
+                    ExoticData::ArrayBuffer(buf_id) => {
+                        tracer.mark_buffer(*buf_id);
+                    }
+                    ExoticData::TypedArray(ta) => {
+                        tracer.mark_object(ta.buffer_obj);
+                        tracer.mark_buffer(ta.buffer_id);
+                    }
+                }
+            }
+            GcNode::AsyncFrame(id) => {
+                if !self.heap.async_frames.is_live(id.0)
+                    || self.heap.async_frames.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.async_frames.set_color(id.0, MarkColor::Black);
+                let snap = self.heap.async_frames.get(id.0);
+                tracer.mark_value(snap.func_val);
+                tracer.mark_value(snap.this_val);
+                tracer.mark_object(snap.promise);
+                for &v in &snap.regs {
+                    tracer.mark_value(v);
+                }
+                for &uv in &snap.upvalues {
+                    tracer.mark_upvalue(uv);
+                }
+            }
+            GcNode::Buffer(id) => {
+                if !self.heap.buffers.is_live(id.0)
+                    || self.heap.buffers.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.buffers.set_color(id.0, MarkColor::Black);
+            }
+        }
+    }
+
+    fn sweep_all(&mut self) {
+        self.heap.objects.sweep_white();
+        self.heap.prop_slots.sweep_white();
+        self.heap.accessors.sweep_white();
+        self.heap.exotics.sweep_white();
+        self.heap.async_frames.sweep_white();
+        self.heap.buffers.sweep_white();
+        self.heap.arrays.sweep_white();
+        self.heap.functions.sweep_white();
+        self.heap.upvalues.sweep_white();
+        self.heap.strings.sweep_white();
+        self.heap.host_objects.sweep_white();
+        self.heap.incremental_active = false;
+        self.heap.barrier_buffer.clear();
+        self.heap.gc_collections += 1;
+        self.heap.allocs_since_gc = 0;
+        self.heap.gc_threshold = (self.heap.total_live_allocations() * 2).max(2048);
+    }
+
+    pub fn get_object_prop_with_getter(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        key: PropKey,
+    ) -> Result<JsValue, VmError> {
+        let Some((val, flags)) = self.heap.lookup_property_entry(obj_id, key) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        if flags.is_accessor() {
+            let getter = val
+                .as_accessor()
+                .map(|id| self.heap.accessors.get(id.0).getter)
+                .unwrap_or(JsValue::UNDEFINED);
+            if getter.is_function() {
+                return self.call_value(realm, getter, JsValue::from_object(obj_id), &[]);
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        Ok(val)
+    }
+
+    pub fn set_object_prop_with_setter(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        key: PropKey,
+        value: JsValue,
+    ) -> Result<(), VmError> {
+        if let Some((existing, flags)) = self.heap.lookup_property_entry(obj_id, key) {
+            if flags.is_accessor() {
+                let setter = existing
+                    .as_accessor()
+                    .map(|id| self.heap.accessors.get(id.0).setter)
+                    .unwrap_or(JsValue::UNDEFINED);
+                if setter.is_function() {
+                    let _ = self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                }
+                return Ok(());
+            }
+        }
+        let _ = self.heap.set_own_property_key(obj_id, key, value);
+        Ok(())
+    }
+
+    fn capture_upvalue(&mut self, abs_reg: usize) -> UpvalueId {
+        for &(slot, uv_id) in &self.open_upvalues {
+            if slot == abs_reg {
+                return uv_id;
+            }
+        }
+        let uv_id = self.heap.alloc_upvalue(UpvalueState::Open(abs_reg));
+        self.open_upvalues.push((abs_reg, uv_id));
+        uv_id
+    }
+
+    fn close_upvalues_from(&mut self, min_abs_reg: usize) {
+        let mut i = 0;
+        while i < self.open_upvalues.len() {
+            let (slot, uv_id) = self.open_upvalues[i];
+            if slot >= min_abs_reg {
+                let val = self.regs[slot];
+                self.heap.write_barrier(val);
+                self.heap.upvalues.get_mut(uv_id.0).state = UpvalueState::Closed(val);
+                self.open_upvalues.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn tick_fuel(&mut self) -> Result<(), VmError> {
+        if self.fuel == 0 || self.interrupt.is_interrupted() {
+            return Err(VmError::Interrupted);
+        }
+        self.fuel -= 1;
+        Ok(())
+    }
+
+    fn vm_error_to_thrown(&mut self, realm: RealmId, err: VmError) -> Result<JsValue, VmError> {
+        match err {
+            VmError::Throw(v) => Ok(v),
+            VmError::TypeError(m) => Ok(make_error(self, realm, AtomId::TYPE_ERROR, &m)),
+            VmError::ReferenceError(m) => Ok(make_error(self, realm, AtomId::REFERENCE_ERROR, &m)),
+            VmError::SyntaxError(m) => Ok(make_error(self, realm, AtomId::SYNTAX_ERROR, &m)),
+            VmError::RangeError(m) => Ok(make_error(self, realm, AtomId::RANGE_ERROR, &m)),
+            VmError::RuntimeError(m) => Ok(make_error(self, realm, AtomId::ERROR, &m)),
+            uncatchable @ (VmError::Interrupted | VmError::OutOfMemory) => Err(uncatchable),
+        }
+    }
+
+    fn handle_exception(
+        &mut self,
+        base_depth: usize,
+        realm: RealmId,
+        err: VmError,
+    ) -> Result<(), VmError> {
+        let thrown = self.vm_error_to_thrown(realm, err)?;
+        while self.frames.len() > base_depth {
+            let frame_idx = self.frames.len() - 1;
+            let proto_id = self.frames[frame_idx].proto_id;
+            let cur_pc = self.frames[frame_idx].pc.saturating_sub(1) as u32;
+            let matched = self.heap.protos[proto_id as usize]
+                .exception_handlers
+                .iter()
+                .rev()
+                .find(|eh| cur_pc >= eh.try_start && cur_pc < eh.try_end)
+                .copied();
+            if let Some(eh) = matched {
+                let reg_base = self.frames[frame_idx].reg_base;
+                self.close_upvalues_from(reg_base + eh.scope_close_reg as usize);
+                self.regs[reg_base + eh.exception_reg as usize] = thrown;
+                self.frames[frame_idx].pc = eh.handler_pc as usize;
+                return Ok(());
+            }
+            let popped = self.frames.pop().unwrap();
+            self.close_upvalues_from(popped.reg_base);
+            self.regs.truncate(popped.reg_base);
+            if let Some(p) = popped.async_promise {
+                reject_promise(self, p, thrown);
+                if popped.is_top || self.frames.len() <= base_depth {
+                    return Ok(());
+                }
+                self.regs[popped.ret_reg] = JsValue::from_object(p);
+                return Ok(());
+            }
+            if popped.is_top {
+                break;
+            }
+        }
+        Err(VmError::Throw(thrown))
+    }
+
+    fn invoke_dispatch(
+        &mut self,
+        realm: RealmId,
+        ret_abs_reg: usize,
+        callee: JsValue,
+        this_val: JsValue,
+        args: Vec<JsValue>,
+        is_construct: bool,
+    ) -> Result<Option<JsValue>, VmError> {
+        if let Some(nf_id) = callee.as_native_fn() {
+            if is_construct && !self.heap.native_fns[nf_id.0 as usize].is_constructor {
+                return Err(VmError::TypeError("value is not a constructor".into()));
+            }
+            let v = self.call_native(nf_id, realm, this_val, &args)?;
+            return Ok(Some(v));
+        }
+        let Some(fn_id) = callee.as_function() else {
+            return Err(VmError::TypeError(if is_construct {
+                "value is not a constructor".into()
+            } else {
+                "value is not a function".into()
+            }));
+        };
+        let (new_proto_id, new_upvalues, new_realm) = {
+            let f = self.heap.functions.get(fn_id.0);
+            (f.proto_id, f.upvalues.clone(), f.realm)
+        };
+        let actual_this = if is_construct {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            let proto_obj = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+            JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
+        } else {
+            this_val
+        };
+        let (new_max_regs, param_count, is_async) = {
+            let p = &self.heap.protos[new_proto_id as usize];
+            (p.max_regs as usize, p.param_count as usize, p.is_async)
+        };
+        let async_promise = if is_async {
+            Some(alloc_promise(self, new_realm))
+        } else {
+            None
+        };
+        let new_base = self.regs.len();
+        self.regs.resize(new_base + new_max_regs, JsValue::UNDEFINED);
+        let copy_count = param_count.min(args.len()).min(new_max_regs);
+        self.regs[new_base..new_base + copy_count].copy_from_slice(&args[..copy_count]);
+        self.frames.push(CallFrame {
+            proto_id: new_proto_id,
+            func_val: callee,
+            realm: new_realm,
+            pc: 0,
+            reg_base: new_base,
+            max_regs: new_max_regs,
+            ret_reg: ret_abs_reg,
+            this_val: actual_this,
+            upvalues: new_upvalues,
+            raw_args: args,
+            async_promise,
+            is_top: false,
+            is_construct,
+        });
+        Ok(None)
+    }
+
+    fn run_loop(&mut self, base_depth: usize) -> Result<JsValue, VmError> {
+        macro_rules! try_vm {
+            ($realm:expr, $expr:expr) => {
+                match $expr {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.handle_exception(base_depth, $realm, e)?;
+                        if self.frames.len() <= base_depth {
+                            return Ok(JsValue::UNDEFINED);
+                        }
+                        continue;
+                    }
+                }
+            };
+        }
+
+        loop {
+            let frame_idx = self.frames.len() - 1;
+            let proto_id = self.frames[frame_idx].proto_id;
+            let pc = self.frames[frame_idx].pc;
+            let reg_base = self.frames[frame_idx].reg_base;
+            let realm = self.frames[frame_idx].realm;
+
+            let inst = self.heap.protos[proto_id as usize].code[pc];
+            self.frames[frame_idx].pc = pc + 1;
+            let op = inst.op();
+            let a = inst.a() as usize;
+
+            match op {
+                OpCode::LoadUndefined => self.regs[reg_base + a] = JsValue::UNDEFINED,
+                OpCode::LoadNull => self.regs[reg_base + a] = JsValue::NULL,
+                OpCode::LoadBool => {
+                    self.regs[reg_base + a] = JsValue::from_bool(inst.bx() != 0);
+                }
+                OpCode::LoadTdz => self.regs[reg_base + a] = JsValue::TDZ,
+                OpCode::LoadSmi => {
+                    self.regs[reg_base + a] = JsValue::from_int32(inst.sbx() as i32);
+                }
+                OpCode::LoadConst => {
+                    let c = self.heap.protos[proto_id as usize].constants[inst.bx() as usize];
+                    self.regs[reg_base + a] = match c {
+                        Constant::Int(i) => JsValue::from_int32(i),
+                        Constant::Float(f) => JsValue::from_f64(f),
+                        Constant::Atom(atom) => {
+                            let s = self.atoms.get(atom);
+                            if let Some(inline) = JsValue::try_from_inline_ascii(s) {
+                                inline
+                            } else {
+                                JsValue::from_atom_str(atom)
+                            }
+                        }
+                    };
+                }
+                OpCode::Move => {
+                    let b = inst.b() as usize;
+                    self.regs[reg_base + a] = self.regs[reg_base + b];
+                }
+                OpCode::LoadThis => {
+                    self.regs[reg_base + a] = self.frames[frame_idx].this_val;
+                }
+                OpCode::CheckTdz => {
+                    if self.regs[reg_base + a].is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "cannot access lexical variable before initialization".into(),
+                            ))
+                        );
+                    }
+                }
+                OpCode::GetUpval => {
+                    let uv_idx = inst.b() as usize;
+                    let uv_id = self.frames[frame_idx].upvalues[uv_idx];
+                    let val = match self.heap.upvalues.get(uv_id.0).state {
+                        UpvalueState::Open(slot) => self.regs[slot],
+                        UpvalueState::Closed(v) => v,
+                    };
+                    if val.is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "cannot access lexical variable before initialization".into(),
+                            ))
+                        );
+                    }
+                    self.regs[reg_base + a] = val;
+                }
+                OpCode::SetUpval => {
+                    let uv_idx = inst.b() as usize;
+                    let val = self.regs[reg_base + a];
+                    let uv_id = self.frames[frame_idx].upvalues[uv_idx];
+                    match self.heap.upvalues.get(uv_id.0).state {
+                        UpvalueState::Open(slot) => {
+                            if self.regs[slot].is_tdz() {
+                                try_vm!(
+                                    realm,
+                                    Err(VmError::ReferenceError(
+                                        "cannot assign lexical variable before initialization".into(),
+                                    ))
+                                );
+                            }
+                            self.regs[slot] = val;
+                        }
+                        UpvalueState::Closed(prev) => {
+                            if prev.is_tdz() {
+                                try_vm!(
+                                    realm,
+                                    Err(VmError::ReferenceError(
+                                        "cannot assign lexical variable before initialization".into(),
+                                    ))
+                                );
+                            }
+                            self.heap.write_barrier(val);
+                            self.heap.upvalues.get_mut(uv_id.0).state = UpvalueState::Closed(val);
+                        }
+                    }
+                }
+                OpCode::CloseUpvalues => {
+                    self.close_upvalues_from(reg_base + a);
+                }
+                OpCode::GetGlobal => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("GetGlobal expects atom constant");
+                    };
+                    self.regs[reg_base + a] = self.get_global(realm, atom);
+                }
+                OpCode::SetGlobal => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("SetGlobal expects atom constant");
+                    };
+                    let val = self.regs[reg_base + a];
+                    self.set_global(realm, atom, val);
+                }
+                OpCode::Closure => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let nested_proto_id =
+                        self.heap.protos[proto_id as usize].nested_protos[inst.bx() as usize];
+                    let uv_descs = self.heap.protos[nested_proto_id as usize].upvalues.clone();
+                    let mut uvs = Vec::with_capacity(uv_descs.len());
+                    for desc in uv_descs {
+                        if desc.is_local {
+                            let uv = self.capture_upvalue(reg_base + desc.index as usize);
+                            uvs.push(uv);
+                        } else {
+                            let uv = self.frames[frame_idx].upvalues[desc.index as usize];
+                            uvs.push(uv);
+                        }
+                    }
+                    let fn_id = self.heap.alloc_function(nested_proto_id, uvs, realm);
+                    self.regs[reg_base + a] = JsValue::from_function(fn_id);
+                }
+                OpCode::Add => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+                        let sum = (x as i64) + (y as i64);
+                        if let Ok(i) = i32::try_from(sum) {
+                            self.regs[reg_base + a] = JsValue::from_int32(i);
+                        } else {
+                            self.regs[reg_base + a] = JsValue::from_f64(sum as f64);
+                        }
+                    } else if lhs.is_string() || rhs.is_string() {
+                        let ls = self.format_value(lhs);
+                        let rs = self.format_value(rhs);
+                        let mut combined = String::with_capacity(ls.len() + rs.len());
+                        combined.push_str(&ls);
+                        combined.push_str(&rs);
+                        let val = self.alloc_string_value(&combined);
+                        self.regs[reg_base + a] = val;
+                    } else {
+                        let res = to_number_strict(self, lhs) + to_number_strict(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_number(res);
+                    }
+                }
+                OpCode::Sub => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = numeric_sub(lhs, rhs);
+                }
+                OpCode::Mul => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = numeric_mul(lhs, rhs);
+                }
+                OpCode::Div => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let res = to_number_strict(self, lhs) / to_number_strict(self, rhs);
+                    self.regs[reg_base + a] = JsValue::from_number(res);
+                }
+                OpCode::Mod => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+                        if y != 0 && !(x == i32::MIN && y == -1) {
+                            self.regs[reg_base + a] = JsValue::from_int32(x % y);
+                        } else {
+                            self.regs[reg_base + a] =
+                                JsValue::from_number((x as f64) % (y as f64));
+                        }
+                    } else {
+                        let res = to_number_strict(self, lhs) % to_number_strict(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_number(res);
+                    }
+                }
+                OpCode::Pow => {
+                    let lhs = to_number_strict(self, self.regs[reg_base + inst.b() as usize]);
+                    let rhs = to_number_strict(self, self.regs[reg_base + inst.c() as usize]);
+                    self.regs[reg_base + a] = JsValue::from_number(lhs.powf(rhs));
+                }
+                OpCode::Neg => {
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    if let Some(i) = v.as_int32() {
+                        if i != 0 && i != i32::MIN {
+                            self.regs[reg_base + a] = JsValue::from_int32(-i);
+                        } else {
+                            self.regs[reg_base + a] = JsValue::from_f64(-(i as f64));
+                        }
+                    } else {
+                        self.regs[reg_base + a] = JsValue::from_f64(-to_number_strict(self, v));
+                    }
+                }
+                OpCode::ToNumber => {
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    self.regs[reg_base + a] = JsValue::from_number(to_number_strict(self, v));
+                }
+                OpCode::ToString => {
+                    let s = self.format_value(self.regs[reg_base + inst.b() as usize]);
+                    let v = self.alloc_string_value(&s);
+                    self.regs[reg_base + a] = v;
+                }
+                OpCode::Not => {
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(!self.is_truthy(v));
+                }
+                OpCode::BitNot => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    self.regs[reg_base + a] = JsValue::from_int32(!x);
+                }
+                OpCode::BitAnd => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
+                    self.regs[reg_base + a] = JsValue::from_int32(x & y);
+                }
+                OpCode::BitOr => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
+                    self.regs[reg_base + a] = JsValue::from_int32(x | y);
+                }
+                OpCode::BitXor => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
+                    self.regs[reg_base + a] = JsValue::from_int32(x ^ y);
+                }
+                OpCode::Shl => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
+                    self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shl(y));
+                }
+                OpCode::Shr => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
+                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
+                    self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shr(y));
+                }
+                OpCode::UShr => {
+                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]) as u32;
+                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
+                    self.regs[reg_base + a] = JsValue::from_number(x.wrapping_shr(y) as f64);
+                }
+                OpCode::TypeOf => {
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    let atom = v.typeof_atom();
+                    let s = self.atoms.get(atom);
+                    self.regs[reg_base + a] = JsValue::try_from_inline_ascii(s)
+                        .unwrap_or_else(|| JsValue::from_atom_str(atom));
+                }
+                OpCode::StrictEq => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.strict_eq(lhs, rhs));
+                }
+                OpCode::StrictNotEq => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(!self.strict_eq(lhs, rhs));
+                }
+                OpCode::Eq => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.abstract_eq(lhs, rhs));
+                }
+                OpCode::NotEq => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(!self.abstract_eq(lhs, rhs));
+                }
+                OpCode::Lt => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(lhs, rhs));
+                }
+                OpCode::Le => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(lhs, rhs));
+                }
+                OpCode::Gt => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(rhs, lhs));
+                }
+                OpCode::Ge => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(rhs, lhs));
+                }
+                OpCode::In => {
+                    let key_val = self.regs[reg_base + inst.b() as usize];
+                    let obj_val = self.regs[reg_base + inst.c() as usize];
+                    let key = self.value_to_prop_key(key_val);
+                    let found = if let Some(obj_id) = obj_val.as_object() {
+                        self.heap.has_property(obj_id, key)
+                    } else if let Some(host_id) = obj_val.as_host_object() {
+                        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+                        let root_mark = self.push_root(obj_val);
+                        let own_hit = if let PropKey::Atom(atom) = key {
+                            match rc.borrow().get_prop(self, realm, atom) {
+                                Ok(opt) => opt.is_some(),
+                                Err(e) => {
+                                    self.pop_roots(root_mark);
+                                    try_vm!(realm, Err(e));
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        };
+                        let proto_hit = if own_hit {
+                            true
+                        } else if let Some(proto_id) = rc.borrow().prototype(self, realm) {
+                            self.heap.has_property(proto_id, key)
+                        } else {
+                            false
+                        };
+                        self.pop_roots(root_mark);
+                        proto_hit
+                    } else if let Some(arr_id) = obj_val.as_array() {
+                        if let PropKey::Atom(atom) = key {
+                            if atom == AtomId::LENGTH {
+                                true
+                            } else if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
+                                idx < self.heap.arrays.get(arr_id.0).elements.len()
+                            } else {
+                                self.heap.has_property(self.realms[realm.0 as usize].array_proto, key)
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError("cannot use 'in' operator on primitive".into()))
+                        )
+                    };
+                    self.regs[reg_base + a] = JsValue::from_bool(found);
+                }
+                OpCode::InstanceOf => {
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let target_proto = self.get_ctor_prototype(rhs);
+                    let result = match (lhs.as_object(), lhs.as_host_object(), target_proto) {
+                        (Some(obj_id), _, Some(proto_id)) => self.is_in_proto_chain(obj_id, proto_id),
+                        (_, Some(host_id), Some(proto_id)) => {
+                            let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+                            let proto_opt = rc.borrow().prototype(self, realm);
+                            match proto_opt {
+                                Some(p) => p == proto_id || self.is_in_proto_chain(p, proto_id),
+                                None => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    self.regs[reg_base + a] = JsValue::from_bool(result);
+                }
+                OpCode::NewObject => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let proto = self.realms[realm.0 as usize].object_proto;
+                    let obj = self.heap.alloc_object(Some(proto));
+                    self.regs[reg_base + a] = JsValue::from_object(obj);
+                }
+                OpCode::NewArray => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let start = reg_base + inst.b() as usize;
+                    let count = inst.c() as usize;
+                    let elems = self.regs[start..start + count].to_vec();
+                    let arr = self.heap.alloc_array(elems);
+                    self.regs[reg_base + a] = JsValue::from_array(arr);
+                }
+                OpCode::GetProp => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let const_idx = extra.prop_const_idx() as usize;
+                    let ic_slot = extra.prop_ic_slot() as usize;
+                    let Constant::Atom(key) =
+                        self.heap.protos[proto_id as usize].constants[const_idx]
+                    else {
+                        unreachable!("GetProp expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let val = try_vm!(realm, self.eval_get_prop(realm, proto_id, ic_slot, obj_val, key));
+                    self.regs[reg_base + a] = val;
+                }
+                OpCode::SetProp => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let const_idx = extra.prop_const_idx() as usize;
+                    let ic_slot = extra.prop_ic_slot() as usize;
+                    let Constant::Atom(key) =
+                        self.heap.protos[proto_id as usize].constants[const_idx]
+                    else {
+                        unreachable!("SetProp expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + a];
+                    let val = self.regs[reg_base + inst.b() as usize];
+                    try_vm!(realm, self.eval_set_prop(realm, proto_id, ic_slot, obj_val, key, val));
+                }
+                OpCode::GetElem => {
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let key_val = self.regs[reg_base + inst.c() as usize];
+                    let val = try_vm!(realm, self.eval_get_elem(realm, obj_val, key_val));
+                    self.regs[reg_base + a] = val;
+                }
+                OpCode::SetElem => {
+                    let obj_val = self.regs[reg_base + a];
+                    let key_val = self.regs[reg_base + inst.b() as usize];
+                    let val = self.regs[reg_base + inst.c() as usize];
+                    try_vm!(realm, self.eval_set_elem(realm, obj_val, key_val, val));
+                }
+                OpCode::DeleteProp => {
+                    let Constant::Atom(key) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("DeleteProp expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + a];
+                    let ok = if let Some(obj_id) = obj_val.as_object() {
+                        self.heap.delete_own_property(obj_id, key.into())
+                    } else {
+                        true
+                    };
+                    self.regs[reg_base + a] = JsValue::from_bool(ok);
+                }
+                OpCode::DeleteElem => {
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let key_val = self.regs[reg_base + inst.c() as usize];
+                    let ok = if let Some(obj_id) = obj_val.as_object() {
+                        let key = self.value_to_prop_key(key_val);
+                        self.heap.delete_own_property(obj_id, key)
+                    } else {
+                        true
+                    };
+                    self.regs[reg_base + a] = JsValue::from_bool(ok);
+                }
+                OpCode::DefineAccessor => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let obj_val = self.regs[reg_base + a];
+                    let key_val = self.regs[reg_base + inst.b() as usize];
+                    let fn_val = self.regs[reg_base + inst.c() as usize];
+                    let target_obj = self.ensure_define_target(realm, obj_val);
+                    if let Some(obj_id) = target_obj {
+                        if let Some(fid) = fn_val.as_function() {
+                            self.heap.functions.get_mut(fid.0).home_object = Some(obj_id);
+                        }
+                        let key = self.value_to_prop_key(key_val);
+                        if extra.0 == 0 {
+                            self.heap.define_accessor(obj_id, key, Some(fn_val), None);
+                        } else {
+                            self.heap.define_accessor(obj_id, key, None, Some(fn_val));
+                        }
+                    }
+                }
+                OpCode::DefineMethod => {
+                    let obj_val = self.regs[reg_base + a];
+                    let key_val = self.regs[reg_base + inst.b() as usize];
+                    let fn_val = self.regs[reg_base + inst.c() as usize];
+                    if let Some(obj_id) = self.ensure_define_target(realm, obj_val) {
+                        if let Some(fid) = fn_val.as_function() {
+                            self.heap.functions.get_mut(fid.0).home_object = Some(obj_id);
+                        }
+                        let key = self.value_to_prop_key(key_val);
+                        self.heap.set_own_property_with_flags(
+                            obj_id,
+                            key,
+                            fn_val,
+                            PropertyFlags::BUILTIN_METHOD,
+                        );
+                    }
+                }
+                OpCode::CopyProps => {
+                    let dst_val = self.regs[reg_base + a];
+                    let src_val = self.regs[reg_base + inst.b() as usize];
+                    if let (Some(dst_id), Some(src_id)) = (dst_val.as_object(), src_val.as_object()) {
+                        let atoms = self.heap.own_enumerable_atoms(src_id);
+                        for atom in atoms {
+                            let v = try_vm!(realm, self.get_object_prop_with_getter(realm, src_id, atom.into()));
+                            self.heap.set_own_property(dst_id, atom, v);
+                        }
+                    }
+                }
+                OpCode::ForInKeys => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let mut keys = Vec::new();
+                    if let Some(obj_id) = obj_val.as_object() {
+                        let atoms = self.heap.all_enumerable_atoms(obj_id);
+                        for atom in atoms {
+                            let s = self.atoms.get(atom).to_string();
+                            keys.push(self.alloc_string_value(&s));
+                        }
+                    } else if let Some(arr_id) = obj_val.as_array() {
+                        let len = self.heap.arrays.get(arr_id.0).elements.len();
+                        for i in 0..len {
+                            let s = i.to_string();
+                            keys.push(self.alloc_string_value(&s));
+                        }
+                    }
+                    self.regs[reg_base + a] = JsValue::from_array(self.heap.alloc_array(keys));
+                }
+                OpCode::RestArgs => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let start = inst.b() as usize;
+                    let raw = &self.frames[frame_idx].raw_args;
+                    let rest = if start < raw.len() {
+                        raw[start..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    self.regs[reg_base + a] = JsValue::from_array(self.heap.alloc_array(rest));
+                }
+                OpCode::SpreadPush => {
+                    let arr_val = self.regs[reg_base + a];
+                    let item = self.regs[reg_base + inst.b() as usize];
+                    let is_single = inst.c() != 0;
+                    if let Some(arr_id) = arr_val.as_array() {
+                        if is_single {
+                            self.heap.write_barrier(item);
+                            self.heap.arrays.get_mut(arr_id.0).elements.push(item);
+                        } else if let Some(src_arr) = item.as_array() {
+                            let cloned = self.heap.arrays.get(src_arr.0).elements.clone();
+                            for &v in &cloned {
+                                self.heap.write_barrier(v);
+                            }
+                            self.heap.arrays.get_mut(arr_id.0).elements.extend(cloned);
+                        } else if item.is_string() {
+                            let s = self.format_value(item);
+                            for ch in s.chars() {
+                                let mut buf = [0u8; 4];
+                                let v = self.alloc_string_value(ch.encode_utf8(&mut buf));
+                                self.heap.write_barrier(v);
+                                self.heap.arrays.get_mut(arr_id.0).elements.push(v);
+                            }
+                        } else {
+                            let iter = try_vm!(realm, self.create_iterator(realm, item));
+                            loop {
+                                let (v, done) = try_vm!(realm, self.iterator_next(realm, iter));
+                                if done {
+                                    break;
+                                }
+                                self.heap.write_barrier(v);
+                                self.heap.arrays.get_mut(arr_id.0).elements.push(v);
+                            }
+                        }
+                    }
+                }
+                OpCode::GetIterator => {
+                    let iterable = self.regs[reg_base + inst.b() as usize];
+                    let iter = try_vm!(realm, self.create_iterator(realm, iterable));
+                    self.regs[reg_base + a] = iter;
+                }
+                OpCode::IteratorNext => {
+                    let done_reg = inst.b() as usize;
+                    let iter = self.regs[reg_base + inst.c() as usize];
+                    let (v, done) = try_vm!(realm, self.iterator_next(realm, iter));
+                    self.regs[reg_base + a] = v;
+                    self.regs[reg_base + done_reg] = JsValue::from_bool(done);
+                }
+                OpCode::SetClassProto => {
+                    let ctor_val = self.regs[reg_base + a];
+                    let super_val = self.regs[reg_base + inst.b() as usize];
+                    if let (Some(ctor_id), Some(super_proto)) =
+                        (ctor_val.as_function(), self.get_ctor_prototype(super_val))
+                    {
+                        let obj_proto = self.realms[realm.0 as usize].object_proto;
+                        let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
+                        let cur_shape = self.heap.objects.get(derived_proto.0).shape;
+                        let linked = self.heap.shapes.with_prototype(cur_shape, Some(super_proto));
+                        self.heap.objects.get_mut(derived_proto.0).shape = linked;
+
+                        let derived_backing = self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
+                        if let Some(super_backing) = self.ensure_define_target(realm, super_val) {
+                            let bs = self.heap.objects.get(derived_backing.0).shape;
+                            let linked_b = self.heap.shapes.with_prototype(bs, Some(super_backing));
+                            self.heap.objects.get_mut(derived_backing.0).shape = linked_b;
+                        }
+                    }
+                }
+                OpCode::GetSuperProp => {
+                    let key_val = self.regs[reg_base + inst.b() as usize];
+                    let key = self.value_to_prop_key(key_val);
+                    let home = self.frames[frame_idx]
+                        .func_val
+                        .as_function()
+                        .and_then(|fid| self.heap.functions.get(fid.0).home_object);
+                    let super_proto = home.and_then(|h| {
+                        let s = self.heap.objects.get(h.0).shape;
+                        self.heap.shapes.get(s).prototype
+                    });
+                    let val = if let Some(sp) = super_proto {
+                        try_vm!(realm, self.get_object_prop_with_getter(realm, sp, key))
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    self.regs[reg_base + a] = val;
+                }
+                OpCode::SuperConstruct => {
+                    self.tick_fuel()?;
+                    let args_arr = self.regs[reg_base + inst.b() as usize];
+                    let args = args_arr
+                        .as_array()
+                        .map(|aid| self.heap.arrays.get(aid.0).elements.clone())
+                        .unwrap_or_default();
+                    let cur_fn = self.frames[frame_idx].func_val;
+                    let this_val = self.frames[frame_idx].this_val;
+                    let super_ctor = cur_fn.as_function().and_then(|fid| {
+                        let backing = self.heap.functions.get(fid.0).backing_object?;
+                        let s = self.heap.objects.get(backing.0).shape;
+                        let super_back = self.heap.shapes.get(s).prototype?;
+                        self.find_fn_by_backing(super_back)
+                    });
+                    if let Some(sc) = super_ctor {
+                        if let Some(ret) = try_vm!(
+                            realm,
+                            self.invoke_dispatch(realm, reg_base + a, sc, this_val, args, false)
+                        ) {
+                            self.regs[reg_base + a] = ret;
+                        }
+                    } else {
+                        self.regs[reg_base + a] = this_val;
+                    }
+                }
+                OpCode::Await => {
+                    let awaited = self.regs[reg_base + inst.b() as usize];
+                    let promise_obj = self.frames[frame_idx].async_promise;
+                    let async_p = try_vm!(
+                        realm,
+                        promise_obj.ok_or_else(|| {
+                            VmError::SyntaxError("await outside async function".into())
+                        })
+                    );
+                    self.close_upvalues_from(reg_base);
+                    let popped = self.frames.pop().unwrap();
+                    let saved_regs = self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
+                    self.regs.truncate(popped.reg_base);
+
+                    let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
+                        proto_id: popped.proto_id,
+                        func_val: popped.func_val,
+                        realm: popped.realm,
+                        pc: popped.pc,
+                        resume_reg: a,
+                        regs: saved_regs,
+                        this_val: popped.this_val,
+                        upvalues: popped.upvalues,
+                        promise: async_p,
+                    });
+                    let target_p = if let Some(pid) = is_promise(self, awaited) {
+                        pid
+                    } else {
+                        let np = alloc_promise(self, realm);
+                        resolve_promise(self, np, awaited);
+                        np
+                    };
+                    attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
+
+                    if popped.is_top || self.frames.len() <= base_depth {
+                        return Ok(JsValue::from_object(async_p));
+                    }
+                    self.regs[popped.ret_reg] = JsValue::from_object(async_p);
+                }
+                OpCode::Jump => {
+                    let offset = inst.sbx() as isize;
+                    if offset < 0 {
+                        self.tick_fuel()?;
+                    }
+                    let next_pc = (self.frames[frame_idx].pc as isize + offset) as usize;
+                    self.frames[frame_idx].pc = next_pc;
+                }
+                OpCode::JumpIfFalse => {
+                    let cond = self.regs[reg_base + a];
+                    if !self.is_truthy(cond) {
+                        let offset = inst.sbx() as isize;
+                        if offset < 0 {
+                            self.tick_fuel()?;
+                        }
+                        self.frames[frame_idx].pc =
+                            (self.frames[frame_idx].pc as isize + offset) as usize;
+                    }
+                }
+                OpCode::JumpIfTrue => {
+                    let cond = self.regs[reg_base + a];
+                    if self.is_truthy(cond) {
+                        let offset = inst.sbx() as isize;
+                        if offset < 0 {
+                            self.tick_fuel()?;
+                        }
+                        self.frames[frame_idx].pc =
+                            (self.frames[frame_idx].pc as isize + offset) as usize;
+                    }
+                }
+                OpCode::JumpIfNullish => {
+                    let cond = self.regs[reg_base + a];
+                    if cond.is_nullish() {
+                        let offset = inst.sbx() as isize;
+                        self.frames[frame_idx].pc =
+                            (self.frames[frame_idx].pc as isize + offset) as usize;
+                    }
+                }
+                OpCode::JumpIfNotNullish => {
+                    let cond = self.regs[reg_base + a];
+                    if !cond.is_nullish() {
+                        let offset = inst.sbx() as isize;
+                        self.frames[frame_idx].pc =
+                            (self.frames[frame_idx].pc as isize + offset) as usize;
+                    }
+                }
+                OpCode::JumpIfNotUndef => {
+                    let cond = self.regs[reg_base + a];
+                    if !cond.is_undefined() {
+                        let offset = inst.sbx() as isize;
+                        self.frames[frame_idx].pc =
+                            (self.frames[frame_idx].pc as isize + offset) as usize;
+                    }
+                }
+                OpCode::Throw => {
+                    let exc = self.regs[reg_base + a];
+                    self.handle_exception(base_depth, realm, VmError::Throw(exc))?;
+                    if self.frames.len() <= base_depth {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                }
+                OpCode::Call | OpCode::CallMethod => {
+                    self.tick_fuel()?;
+                    let callee_reg = reg_base + inst.b() as usize;
+                    let argc = inst.c() as usize;
+                    let callee = self.regs[callee_reg];
+                    let this_val = if op == OpCode::CallMethod {
+                        self.regs[callee_reg - 1]
+                    } else {
+                        JsValue::from_object(self.realms[realm.0 as usize].global_object)
+                    };
+                    let args = self.regs[callee_reg + 1..callee_reg + 1 + argc].to_vec();
+                    if let Some(ret) = try_vm!(
+                        realm,
+                        self.invoke_dispatch(realm, reg_base + a, callee, this_val, args, false)
+                    ) {
+                        self.regs[reg_base + a] = ret;
+                    }
+                }
+                OpCode::Construct => {
+                    self.tick_fuel()?;
+                    try_vm!(realm, self.gc_safepoint());
+                    let callee_reg = reg_base + inst.b() as usize;
+                    let argc = inst.c() as usize;
+                    let callee = self.regs[callee_reg];
+                    let args = self.regs[callee_reg + 1..callee_reg + 1 + argc].to_vec();
+                    if let Some(ret) = try_vm!(
+                        realm,
+                        self.invoke_dispatch(
+                            realm,
+                            reg_base + a,
+                            callee,
+                            JsValue::UNDEFINED,
+                            args,
+                            true
+                        )
+                    ) {
+                        self.regs[reg_base + a] = ret;
+                    }
+                }
+                OpCode::CallSpread | OpCode::CallMethodSpread | OpCode::ConstructSpread => {
+                    self.tick_fuel()?;
+                    let callee_reg = reg_base + inst.b() as usize;
+                    let arr_reg = reg_base + inst.c() as usize;
+                    let callee = self.regs[callee_reg];
+                    let args = self.regs[arr_reg]
+                        .as_array()
+                        .map(|aid| self.heap.arrays.get(aid.0).elements.clone())
+                        .unwrap_or_default();
+                    let this_val = if op == OpCode::CallMethodSpread {
+                        self.regs[callee_reg - 1]
+                    } else {
+                        JsValue::from_object(self.realms[realm.0 as usize].global_object)
+                    };
+                    let is_ctor = op == OpCode::ConstructSpread;
+                    if let Some(ret) = try_vm!(
+                        realm,
+                        self.invoke_dispatch(realm, reg_base + a, callee, this_val, args, is_ctor)
+                    ) {
+                        self.regs[reg_base + a] = ret;
+                    }
+                }
+                OpCode::Return => {
+                    let mut ret_val = self.regs[reg_base + a];
+                    self.close_upvalues_from(reg_base);
+                    let popped = self.frames.pop().unwrap();
+                    self.regs.truncate(popped.reg_base);
+                    if let Some(p) = popped.async_promise {
+                        resolve_promise(self, p, ret_val);
+                        ret_val = JsValue::from_object(p);
+                    } else if popped.is_construct
+                        && !ret_val.is_object()
+                        && !ret_val.is_array()
+                        && !ret_val.is_function()
+                    {
+                        ret_val = popped.this_val;
+                    }
+                    if popped.is_top || self.frames.len() <= base_depth {
+                        return Ok(ret_val);
+                    }
+                    self.regs[popped.ret_reg] = ret_val;
+                }
+                OpCode::NewRegExp => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    try_vm!(realm, self.gc_safepoint());
+                    let pat_atom = match self.heap.protos[proto_id as usize].constants
+                        [inst.bx() as usize]
+                    {
+                        Constant::Atom(at) => at,
+                        _ => unreachable!("NewRegExp pattern expects atom constant"),
+                    };
+                    let flg_atom = match self.heap.protos[proto_id as usize].constants
+                        [extra.0 as usize]
+                    {
+                        Constant::Atom(at) => at,
+                        _ => unreachable!("NewRegExp flags expects atom constant"),
+                    };
+                    let pat = self.atoms.get(pat_atom).to_string();
+                    let flg = self.atoms.get(flg_atom).to_string();
+                    let obj = try_vm!(
+                        realm,
+                        crate::builtins::regexp::alloc_regexp(self, realm, &pat, &flg)
+                    );
+                    self.regs[reg_base + a] = JsValue::from_object(obj);
+                }
+                OpCode::ImportModule => {
+                    let Constant::Atom(spec_atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("ImportModule expects atom constant");
+                    };
+                    let spec = self.atoms.get(spec_atom).to_string();
+                    let referrer = self
+                        .module_stack
+                        .last()
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_default();
+                    let ns_obj = try_vm!(
+                        realm,
+                        self.eval_module(realm, &referrer, &spec, None, false)
+                    );
+                    self.regs[reg_base + a] = JsValue::from_object(ns_obj);
+                }
+                OpCode::ExportBinding => {
+                    let Constant::Atom(export_atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("ExportBinding expects atom constant");
+                    };
+                    let val = self.regs[reg_base + a];
+                    if let Some(&(_, exports_obj)) = self.module_stack.last() {
+                        self.heap.set_own_property(exports_obj, export_atom, val);
+                    } else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(
+                                "export statement outside module".into()
+                            ))
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_define_target(&mut self, realm: RealmId, val: JsValue) -> Option<ObjectId> {
+        if let Some(obj_id) = val.as_object() {
+            Some(obj_id)
+        } else if let Some(fn_id) = val.as_function() {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            Some(self.heap.ensure_fn_backing_object(fn_id, obj_proto))
+        } else if let Some(nf_id) = val.as_native_fn() {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            Some(self.heap.ensure_native_backing_object(nf_id, obj_proto))
+        } else {
+            None
+        }
+    }
+
+    fn find_fn_by_backing(&self, backing: ObjectId) -> Option<JsValue> {
+        for fid in self.heap.functions.iter_live_ids() {
+            if self.heap.functions.get(fid).backing_object == Some(backing) {
+                return Some(JsValue::from_function(crate::arena::FunctionId(fid)));
+            }
+        }
+        for (i, nf) in self.heap.native_fns.iter().enumerate() {
+            if nf.backing_object == Some(backing) {
+                return Some(JsValue::from_native_fn(NativeFnId(i as u32)));
+            }
+        }
+        None
+    }
+
+    fn create_iterator(&mut self, realm: RealmId, iterable: JsValue) -> Result<JsValue, VmError> {
+        let iter_key = PropKey::Symbol(SymbolId::ITERATOR);
+        let method = if let Some(obj_id) = iterable.as_object() {
+            self.get_object_prop_with_getter(realm, obj_id, iter_key)?
+        } else if iterable.is_array() {
+            let arr_proto = self.realms[realm.0 as usize].array_proto;
+            self.get_object_prop_with_getter(realm, arr_proto, iter_key)?
+        } else if iterable.is_string() {
+            let str_proto = self.realms[realm.0 as usize].string_proto;
+            self.get_object_prop_with_getter(realm, str_proto, iter_key)?
+        } else {
+            JsValue::UNDEFINED
+        };
+        if !method.is_function() {
+            return Err(VmError::TypeError("value is not iterable".into()));
+        }
+        self.call_value(realm, method, iterable, &[])
+    }
+
+    fn iterator_next(&mut self, realm: RealmId, iter: JsValue) -> Result<(JsValue, bool), VmError> {
+        let Some(obj_id) = iter.as_object() else {
+            return Err(VmError::TypeError("iterator must be an object".into()));
+        };
+        let next_fn = self.get_object_prop_with_getter(realm, obj_id, AtomId::NEXT.into())?;
+        if !next_fn.is_function() {
+            return Err(VmError::TypeError("iterator.next is not a function".into()));
+        }
+        let res = self.call_value(realm, next_fn, iter, &[])?;
+        let Some(res_obj) = res.as_object() else {
+            return Err(VmError::TypeError("iterator result is not an object".into()));
+        };
+        let done_val = self.get_object_prop_with_getter(realm, res_obj, AtomId::DONE.into())?;
+        let val = self.get_object_prop_with_getter(realm, res_obj, AtomId::VALUE.into())?;
+        Ok((val, self.is_truthy(done_val)))
+    }
+
+    fn eval_get_prop(
+        &mut self,
+        realm: RealmId,
+        proto_id: u32,
+        ic_slot: usize,
+        obj_val: JsValue,
+        key: AtomId,
+    ) -> Result<JsValue, VmError> {
+        let pk: PropKey = key.into();
+        if let Some(obj_id) = obj_val.as_object() {
+            let rec = *self.heap.objects.get(obj_id.0);
+            if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
+                self.heap.ic_hits += 1;
+                return Ok(self.heap.prop_slots.get(rec.slots.0).values[offset as usize]);
+            }
+            self.heap.ic_misses += 1;
+            if let Some(entry) = self.heap.shapes.lookup_entry(rec.shape, pk) {
+                if !entry.flags.is_accessor() {
+                    self.heap.feedback[proto_id as usize][ic_slot]
+                        .insert(rec.shape, entry.offset);
+                    return Ok(self.heap.prop_slots.get(rec.slots.0).values[entry.offset as usize]);
+                }
+            }
+            self.get_object_prop_with_getter(realm, obj_id, pk)
+        } else if let Some(arr_id) = obj_val.as_array() {
+            if key == AtomId::LENGTH {
+                Ok(JsValue::from_int32(
+                    self.heap.arrays.get(arr_id.0).elements.len() as i32,
+                ))
+            } else {
+                let arr_proto = self.realms[realm.0 as usize].array_proto;
+                self.get_object_prop_with_getter(realm, arr_proto, pk)
+            }
+        } else if obj_val.is_string() {
+            if key == AtomId::LENGTH {
+                Ok(JsValue::from_int32(self.string_len_utf16(obj_val) as i32))
+            } else {
+                let str_proto = self.realms[realm.0 as usize].string_proto;
+                self.get_object_prop_with_getter(realm, str_proto, pk)
+            }
+        } else if obj_val.is_number() {
+            let num_proto = self.realms[realm.0 as usize].number_proto;
+            self.get_object_prop_with_getter(realm, num_proto, pk)
+        } else if obj_val.is_bool() {
+            let bool_proto = self.realms[realm.0 as usize].boolean_proto;
+            self.get_object_prop_with_getter(realm, bool_proto, pk)
+        } else if obj_val.is_symbol() {
+            let sym_proto = self.realms[realm.0 as usize].symbol_proto;
+            self.get_object_prop_with_getter(realm, sym_proto, pk)
+        } else if let Some(fn_id) = obj_val.as_function() {
+            if key == AtomId::PROTOTYPE {
+                let obj_proto = self.realms[realm.0 as usize].object_proto;
+                let proto = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+                return Ok(JsValue::from_object(proto));
+            }
+            if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
+                self.get_object_prop_with_getter(realm, backing, pk)
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        } else if let Some(nf_id) = obj_val.as_native_fn() {
+            if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
+                self.get_object_prop_with_getter(realm, backing, pk)
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        } else if let Some(host_id) = obj_val.as_host_object() {
+            self.host_get_prop(realm, host_id, pk)
+        } else if obj_val.is_nullish() {
+            Err(VmError::TypeError(format!(
+                "cannot read property '{}' of null or undefined",
+                self.atoms.get(key)
+            )))
+        } else {
+            Ok(JsValue::UNDEFINED)
+        }
+    }
+
+    fn eval_set_prop(
+        &mut self,
+        realm: RealmId,
+        proto_id: u32,
+        ic_slot: usize,
+        obj_val: JsValue,
+        key: AtomId,
+        val: JsValue,
+    ) -> Result<(), VmError> {
+        let pk: PropKey = key.into();
+        if let Some(obj_id) = obj_val.as_object() {
+            let rec = *self.heap.objects.get(obj_id.0);
+            if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
+                self.heap.ic_hits += 1;
+                self.heap.write_barrier(val);
+                self.heap.prop_slots.get_mut(rec.slots.0).values[offset as usize] = val;
+                return Ok(());
+            }
+            self.heap.ic_misses += 1;
+            if let Some((existing, flags)) = self.heap.lookup_property_entry(obj_id, pk) {
+                if flags.is_accessor() {
+                    let setter = existing
+                        .as_accessor()
+                        .map(|id| self.heap.accessors.get(id.0).setter)
+                        .unwrap_or(JsValue::UNDEFINED);
+                    if setter.is_function() {
+                        let _ = self.call_value(realm, setter, obj_val, &[val])?;
+                    }
+                    return Ok(());
+                }
+            }
+            let wrote = self.heap.set_own_property_key(obj_id, pk, val);
+            if wrote {
+                let new_rec = *self.heap.objects.get(obj_id.0);
+                if let Some(entry) = self.heap.shapes.lookup_entry(new_rec.shape, pk) {
+                    if !entry.flags.is_accessor() && entry.flags.is_writable() {
+                        self.heap.feedback[proto_id as usize][ic_slot]
+                            .insert(new_rec.shape, entry.offset);
+                    }
+                }
+            }
+            Ok(())
+        } else if let Some(fn_id) = obj_val.as_function() {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            if key == AtomId::PROTOTYPE {
+                if let Some(p_obj) = val.as_object() {
+                    self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
+                }
+                return Ok(());
+            }
+            let backing = self.heap.ensure_fn_backing_object(fn_id, obj_proto);
+            self.heap.set_own_property(backing, key, val);
+            Ok(())
+        } else if let Some(nf_id) = obj_val.as_native_fn() {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
+            self.heap.set_own_property(backing, key, val);
+            Ok(())
+        } else if let Some(host_id) = obj_val.as_host_object() {
+            self.host_set_prop(realm, host_id, pk, val)
+        } else if obj_val.is_nullish() {
+            Err(VmError::TypeError(format!(
+                "cannot set property '{}' of null or undefined",
+                self.atoms.get(key)
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn eval_get_elem(
+        &mut self,
+        realm: RealmId,
+        obj_val: JsValue,
+        key_val: JsValue,
+    ) -> Result<JsValue, VmError> {
+        if let Some(arr_id) = obj_val.as_array() {
+            if let Some(idx) = key_val.as_int32() {
+                if idx >= 0 {
+                    return Ok(self
+                        .heap
+                        .arrays
+                        .get(arr_id.0)
+                        .elements
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(JsValue::UNDEFINED));
+                }
+                return Ok(JsValue::UNDEFINED);
+            }
+            let key = self.value_to_prop_key(key_val);
+            if key == PropKey::Atom(AtomId::LENGTH) {
+                return Ok(JsValue::from_int32(
+                    self.heap.arrays.get(arr_id.0).elements.len() as i32,
+                ));
+            }
+            let arr_proto = self.realms[realm.0 as usize].array_proto;
+            return self.get_object_prop_with_getter(realm, arr_proto, key);
+        }
+        if let Some(obj_id) = obj_val.as_object() {
+            if let Some(rec) = crate::builtins::typed_array::get_typed_array(self, obj_id) {
+                if let Some(idx) = self.as_array_index(key_val) {
+                    if idx < 0 {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    return Ok(crate::builtins::typed_array::read_ta_elem(
+                        self,
+                        rec,
+                        idx as usize,
+                    ));
+                }
+            }
+            let key = self.value_to_prop_key(key_val);
+            return self.get_object_prop_with_getter(realm, obj_id, key);
+        }
+        if obj_val.is_string() {
+            if let Some(idx) = key_val.as_int32() {
+                if idx >= 0 {
+                    let s = self.format_value(obj_val);
+                    let units: Vec<u16> = s.encode_utf16().collect();
+                    if let Some(&u) = units.get(idx as usize) {
+                        let ch = String::from_utf16_lossy(&[u]);
+                        return Ok(self.alloc_string_value(&ch));
+                    }
+                }
+                return Ok(JsValue::UNDEFINED);
+            }
+            let key = self.value_to_prop_key(key_val);
+            let str_proto = self.realms[realm.0 as usize].string_proto;
+            return self.get_object_prop_with_getter(realm, str_proto, key);
+        }
+        if let Some(host_id) = obj_val.as_host_object() {
+            let key = self.value_to_prop_key(key_val);
+            return self.host_get_prop(realm, host_id, key);
+        }
+        if obj_val.is_nullish() {
+            return Err(VmError::TypeError(
+                "cannot read element of null or undefined".into(),
+            ));
+        }
+        Ok(JsValue::UNDEFINED)
+    }
+
+    fn eval_set_elem(
+        &mut self,
+        realm: RealmId,
+        obj_val: JsValue,
+        key_val: JsValue,
+        val: JsValue,
+    ) -> Result<(), VmError> {
+        if let Some(arr_id) = obj_val.as_array() {
+            if let Some(idx) = key_val.as_int32() {
+                if idx >= 0 {
+                    let i = idx as usize;
+                    self.heap.write_barrier(val);
+                    let arr = self.heap.arrays.get_mut(arr_id.0);
+                    if i >= arr.elements.len() {
+                        arr.elements.resize(i + 1, JsValue::UNDEFINED);
+                    }
+                    arr.elements[i] = val;
+                }
+            }
+            return Ok(());
+        }
+        if let Some(obj_id) = obj_val.as_object() {
+            if let Some(rec) = crate::builtins::typed_array::get_typed_array(self, obj_id) {
+                if let Some(idx) = self.as_array_index(key_val) {
+                    if idx >= 0 {
+                        crate::builtins::typed_array::write_ta_elem(self, rec, idx as usize, val);
+                    }
+                    return Ok(());
+                }
+            }
+            let key = self.value_to_prop_key(key_val);
+            return self.set_object_prop_with_setter(realm, obj_id, key, val);
+        }
+        if let Some(host_id) = obj_val.as_host_object() {
+            let key = self.value_to_prop_key(key_val);
+            return self.host_set_prop(realm, host_id, key, val);
+        }
+        if obj_val.is_nullish() {
+            return Err(VmError::TypeError(
+                "cannot set element of null or undefined".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn host_get_prop(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<JsValue, VmError> {
+        let host_val = JsValue::from_host_object(host_id);
+        let root_mark = self.push_root(host_val);
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        if let PropKey::Atom(atom) = key {
+            match rc.borrow().get_prop(self, realm, atom) {
+                Ok(Some(v)) => {
+                    self.pop_roots(root_mark);
+                    return Ok(v);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.pop_roots(root_mark);
+                    return Err(e);
+                }
+            }
+        }
+        let proto_opt = rc.borrow().prototype(self, realm);
+        let res = if let Some(proto_id) = proto_opt {
+            if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
+                if flags.is_accessor() {
+                    let getter = entry_val
+                        .as_accessor()
+                        .map(|id| self.heap.accessors.get(id.0).getter)
+                        .unwrap_or(JsValue::UNDEFINED);
+                    if getter.is_function() {
+                        self.call_value(realm, getter, host_val, &[])
+                    } else {
+                        Ok(JsValue::UNDEFINED)
+                    }
+                } else {
+                    Ok(entry_val)
+                }
+            } else {
+                Ok(JsValue::UNDEFINED)
+            }
+        } else {
+            Ok(JsValue::UNDEFINED)
+        };
+        self.pop_roots(root_mark);
+        res
+    }
+
+    fn host_set_prop(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+        val: JsValue,
+    ) -> Result<(), VmError> {
+        self.heap.write_barrier(val);
+        let host_val = JsValue::from_host_object(host_id);
+        let root_mark = self.push_root(host_val);
+        self.push_root(val);
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        // Snapshot pre-existing child references before taking RefMut so stress_gc
+        // allocations inside set_prop cannot collect them while trace() would fail try_borrow.
+        {
+            let guard = rc.borrow();
+            let mut root_sink = TempRootSink(&mut self.roots);
+            guard.trace(&mut root_sink);
+        }
+        if let PropKey::Atom(atom) = key {
+            match rc.borrow_mut().set_prop(self, realm, atom, val) {
+                Ok(true) => {
+                    self.pop_roots(root_mark);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.pop_roots(root_mark);
+                    return Err(e);
+                }
+            }
+        }
+        let proto_opt = rc.borrow().prototype(self, realm);
+        let res = if let Some(proto_id) = proto_opt {
+            if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
+                if flags.is_accessor() {
+                    let setter = entry_val
+                        .as_accessor()
+                        .map(|id| self.heap.accessors.get(id.0).setter)
+                        .unwrap_or(JsValue::UNDEFINED);
+                    if setter.is_function() {
+                        let _ = self.call_value(realm, setter, host_val, &[val])?;
+                    }
+                }
+            }
+            Ok(())
+        } else {
+            Ok(())
+        };
+        self.pop_roots(root_mark);
+        res
+    }
+
+    fn get_ctor_prototype(&self, ctor: JsValue) -> Option<ObjectId> {
+        if let Some(fn_id) = ctor.as_function() {
+            return self.heap.functions.get(fn_id.0).prototype_prop;
+        }
+        if let Some(nf_id) = ctor.as_native_fn() {
+            if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
+                return self.heap.get_property(backing, AtomId::PROTOTYPE).as_object();
+            }
+        }
+        None
+    }
+
+    fn is_in_proto_chain(&self, obj_id: ObjectId, target_proto: ObjectId) -> bool {
+        let mut cur = self
+            .heap
+            .shapes
+            .get(self.heap.objects.get(obj_id.0).shape)
+            .prototype;
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if id == target_proto {
+                return true;
+            }
+            if hops > 1024 {
+                break;
+            }
+            cur = self
+                .heap
+                .shapes
+                .get(self.heap.objects.get(id.0).shape)
+                .prototype;
+            hops += 1;
+        }
+        false
+    }
+
+    pub fn is_truthy(&self, v: JsValue) -> bool {
+        if let Some(b) = v.is_truthy_non_string() {
+            return b;
+        }
+        self.string_len_utf16(v) > 0
+    }
+
+    pub fn string_len_utf16(&self, v: JsValue) -> usize {
+        if let Some((_, len)) = v.as_inline_ascii_bytes() {
+            len
+        } else if let Some(atom) = v.as_atom_str() {
+            self.atoms.get(atom).encode_utf16().count()
+        } else if let Some(sid) = v.as_heap_str() {
+            self.heap.strings.get(sid.0).len_utf16()
+        } else {
+            0
+        }
+    }
+
+    pub fn strings_equal(&self, a: JsValue, b: JsValue) -> bool {
+        if a.raw_bits() == b.raw_bits() {
+            return true;
+        }
+        match (a.as_inline_ascii_bytes(), b.as_inline_ascii_bytes()) {
+            (Some((ab, al)), Some((bb, bl))) => return ab[..al] == bb[..bl],
+            (Some((ab, al)), None) => {
+                let s = std::str::from_utf8(&ab[..al]).unwrap_or("");
+                if let Some(atom) = b.as_atom_str() {
+                    return self.atoms.get(atom) == s;
+                }
+                if let Some(sid) = b.as_heap_str() {
+                    return self.heap.strings.get(sid.0).eq_str(s);
+                }
+                return false;
+            }
+            (None, Some((bb, bl))) => {
+                let s = std::str::from_utf8(&bb[..bl]).unwrap_or("");
+                if let Some(atom) = a.as_atom_str() {
+                    return self.atoms.get(atom) == s;
+                }
+                if let Some(sid) = a.as_heap_str() {
+                    return self.heap.strings.get(sid.0).eq_str(s);
+                }
+                return false;
+            }
+            (None, None) => {}
+        }
+        if let Some(aa) = a.as_atom_str() {
+            let sa = self.atoms.get(aa);
+            if let Some(ba) = b.as_atom_str() {
+                return aa == ba || sa == self.atoms.get(ba);
+            }
+            if let Some(sid) = b.as_heap_str() {
+                return self.heap.strings.get(sid.0).eq_str(sa);
+            }
+            return false;
+        }
+        if let Some(sid_a) = a.as_heap_str() {
+            if let Some(ba) = b.as_atom_str() {
+                return self.heap.strings.get(sid_a.0).eq_str(self.atoms.get(ba));
+            }
+            if let Some(sid_b) = b.as_heap_str() {
+                return self.heap.strings.get(sid_a.0) == self.heap.strings.get(sid_b.0);
+            }
+        }
+        false
+    }
+
+    pub fn strict_eq(&self, a: JsValue, b: JsValue) -> bool {
+        if a.is_number() && b.is_number() {
+            return a.as_number().unwrap() == b.as_number().unwrap();
+        }
+        if a.is_string() && b.is_string() {
+            return self.strings_equal(a, b);
+        }
+        a.raw_bits() == b.raw_bits()
+    }
+
+    pub fn abstract_eq(&self, a: JsValue, b: JsValue) -> bool {
+        if a.is_nullish() && b.is_nullish() {
+            return true;
+        }
+        if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
+            return self.strict_eq(a, b);
+        }
+        if a.is_number() && b.is_string() {
+            return a.as_number().unwrap() == to_number_strict(self, b);
+        }
+        if a.is_string() && b.is_number() {
+            return to_number_strict(self, a) == b.as_number().unwrap();
+        }
+        if a.is_bool() || b.is_bool() {
+            return to_number_strict(self, a) == to_number_strict(self, b);
+        }
+        a.raw_bits() == b.raw_bits()
+    }
+
+    fn compare_lt(&self, a: JsValue, b: JsValue) -> bool {
+        if a.is_string() && b.is_string() {
+            return self.format_value(a) < self.format_value(b);
+        }
+        if let (Some(x), Some(y)) = (a.as_int32(), b.as_int32()) {
+            return x < y;
+        }
+        to_number_strict(self, a) < to_number_strict(self, b)
+    }
+
+    fn compare_le(&self, a: JsValue, b: JsValue) -> bool {
+        if a.is_string() && b.is_string() {
+            return self.format_value(a) <= self.format_value(b);
+        }
+        if let (Some(x), Some(y)) = (a.as_int32(), b.as_int32()) {
+            return x <= y;
+        }
+        to_number_strict(self, a) <= to_number_strict(self, b)
+    }
+
+    fn as_array_index(&self, key_val: JsValue) -> Option<isize> {
+        if let Some(i) = key_val.as_int32() {
+            return Some(i as isize);
+        }
+        if let Some(f) = key_val.as_f64() {
+            if f.is_finite() && f.fract() == 0.0 && f >= isize::MIN as f64 && f <= isize::MAX as f64
+            {
+                return Some(f as isize);
+            }
+            return None;
+        }
+        if key_val.is_string() {
+            let s = self.format_value(key_val);
+            if let Ok(i) = s.parse::<isize>() {
+                if i.to_string() == s {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn format_value(&self, v: JsValue) -> String {
+        if v.is_undefined() {
+            "undefined".into()
+        } else if v.is_null() {
+            "null".into()
+        } else if let Some(b) = v.as_bool() {
+            if b {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        } else if let Some(i) = v.as_int32() {
+            i.to_string()
+        } else if let Some(f) = v.as_f64() {
+            if f.is_nan() {
+                "NaN".into()
+            } else if f.is_infinite() {
+                if f.is_sign_positive() {
+                    "Infinity".into()
+                } else {
+                    "-Infinity".into()
+                }
+            } else if f == 0.0 {
+                "0".into()
+            } else {
+                format!("{f}")
+            }
+        } else if let Some((buf, len)) = v.as_inline_ascii_bytes() {
+            std::str::from_utf8(&buf[..len]).unwrap_or("").to_string()
+        } else if let Some(atom) = v.as_atom_str() {
+            self.atoms.get(atom).to_string()
+        } else if let Some(sid) = v.as_heap_str() {
+            self.heap.strings.get(sid.0).to_utf8_string()
+        } else if let Some(obj_id) = v.as_object() {
+            let rec = self.heap.objects.get(obj_id.0);
+            if rec.exotic != ObjectRecord::NO_EXOTIC {
+                match self.heap.exotics.get(rec.exotic) {
+                    ExoticData::Error { name } => {
+                        let msg = self.heap.get_property(obj_id, AtomId::MESSAGE);
+                        let msg_s = if msg.is_undefined() {
+                            String::new()
+                        } else {
+                            self.format_value(msg)
+                        };
+                        let n = self.atoms.get(*name);
+                        if msg_s.is_empty() {
+                            return n.to_string();
+                        }
+                        return format!("{n}: {msg_s}");
+                    }
+                    ExoticData::Promise(_) => return "[object Promise]".into(),
+                    ExoticData::RegExp(re) => return format!("/{}/{}", re.pattern, re.flags),
+                    ExoticData::Map(_) => return "[object Map]".into(),
+                    ExoticData::Set(_) => return "[object Set]".into(),
+                    ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
+                    ExoticData::TypedArray(ta) => {
+                        let mut parts = Vec::with_capacity(ta.length);
+                        for i in 0..ta.length {
+                            let el = crate::builtins::typed_array::read_ta_elem(self, *ta, i);
+                            parts.push(self.format_value(el));
+                        }
+                        return parts.join(",");
+                    }
+                }
+            }
+            "[object Object]".into()
+        } else if let Some(arr_id) = v.as_array() {
+            let arr = self.heap.arrays.get(arr_id.0);
+            let mut parts = Vec::with_capacity(arr.elements.len());
+            for &el in &arr.elements {
+                if el.is_nullish() {
+                    parts.push(String::new());
+                } else {
+                    parts.push(self.format_value(el));
+                }
+            }
+            parts.join(",")
+        } else if v.is_function() {
+            "[Function]".into()
+        } else if let Some(h) = v.as_host_object() {
+            format!("[object {}]", self.heap.host_objects.get(h.0).borrow().type_name())
+        } else if let Some(sym) = v.as_symbol() {
+            let desc = self
+                .heap
+                .symbols
+                .get(sym.0 as usize)
+                .and_then(|s| s.description)
+                .map(|a| self.atoms.get(a))
+                .unwrap_or("");
+            format!("Symbol({desc})")
+        } else {
+            "<accessor>".into()
+        }
+    }
+}
+
+struct TempRootSink<'a>(&'a mut Vec<JsValue>);
+
+impl TraceSink for TempRootSink<'_> {
+    #[inline]
+    fn mark_value(&mut self, value: JsValue) {
+        self.0.push(value);
+    }
+    #[inline]
+    fn mark_object(&mut self, id: ObjectId) {
+        self.0.push(JsValue::from_object(id));
+    }
+    #[inline]
+    fn mark_array(&mut self, id: ArrayId) {
+        self.0.push(JsValue::from_array(id));
+    }
+    #[inline]
+    fn mark_function(&mut self, id: FunctionId) {
+        self.0.push(JsValue::from_function(id));
+    }
+    #[inline]
+    fn mark_upvalue(&mut self, _id: UpvalueId) {}
+    #[inline]
+    fn mark_string(&mut self, id: StringId) {
+        self.0.push(JsValue::from_heap_str(id));
+    }
+    #[inline]
+    fn mark_host_object(&mut self, id: HostObjectId) {
+        self.0.push(JsValue::from_host_object(id));
+    }
+    #[inline]
+    fn mark_accessor(&mut self, id: AccessorId) {
+        self.0.push(JsValue::from_accessor(id));
+    }
+    #[inline]
+    fn mark_exotic(&mut self, _id: ExoticId) {}
+    #[inline]
+    fn mark_async_frame(&mut self, _id: AsyncFrameId) {}
+    #[inline]
+    fn mark_buffer(&mut self, _id: BufferId) {}
+}
+
+#[inline]
+fn to_int32(rt: &Runtime, v: JsValue) -> i32 {
+    let n = to_number_strict(rt, v);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let wrapped = n.trunc().rem_euclid(4_294_967_296.0);
+    wrapped as u32 as i32
+}
+
+#[inline]
+fn numeric_sub(lhs: JsValue, rhs: JsValue) -> JsValue {
+    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+        let diff = (x as i64) - (y as i64);
+        if let Ok(i) = i32::try_from(diff) {
+            return JsValue::from_int32(i);
+        }
+        return JsValue::from_f64(diff as f64);
+    }
+    JsValue::from_number(lhs.to_number_lossy() - rhs.to_number_lossy())
+}
+
+#[inline]
+fn numeric_mul(lhs: JsValue, rhs: JsValue) -> JsValue {
+    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+        let prod = (x as i64) * (y as i64);
+        if let Ok(i) = i32::try_from(prod) {
+            if i == 0 && (x < 0 || y < 0) {
+                return JsValue::from_f64(-0.0);
+            }
+            return JsValue::from_int32(i);
+        }
+        return JsValue::from_f64(prod as f64);
+    }
+    JsValue::from_number(lhs.to_number_lossy() * rhs.to_number_lossy())
+}

@@ -1,0 +1,15 @@
+[package]
+name = "js_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "js_cli"
+path = "src/main.rs"
+
+[dependencies]
+js_common = { path = "../js_common" }
+js_syntax = { path = "../js_syntax" }
+js_bytecode = { path = "../js_bytecode" }
+js_vm = { path = "../js_vm" }

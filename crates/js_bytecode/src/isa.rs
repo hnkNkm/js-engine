@@ -1,0 +1,333 @@
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpCode {
+    LoadUndefined = 0,
+    LoadNull = 1,
+    LoadBool = 2,
+    LoadTdz = 3,
+    LoadSmi = 4,
+    LoadConst = 5,
+    Move = 6,
+    LoadThis = 7,
+
+    CheckTdz = 8,
+    GetUpval = 9,
+    SetUpval = 10,
+    CloseUpvalues = 11,
+    GetGlobal = 12,
+    SetGlobal = 13,
+    Closure = 14,
+
+    Add = 15,
+    Sub = 16,
+    Mul = 17,
+    Div = 18,
+    Mod = 19,
+    Pow = 20,
+    Neg = 21,
+    ToNumber = 22,
+    ToString = 23,
+    Not = 24,
+    BitNot = 25,
+    TypeOf = 26,
+
+    BitAnd = 27,
+    BitOr = 28,
+    BitXor = 29,
+    Shl = 30,
+    Shr = 31,
+    UShr = 32,
+
+    Eq = 33,
+    NotEq = 34,
+    StrictEq = 35,
+    StrictNotEq = 36,
+    Lt = 37,
+    Le = 38,
+    Gt = 39,
+    Ge = 40,
+    In = 41,
+    InstanceOf = 42,
+
+    NewObject = 43,
+    NewArray = 44,
+    GetProp = 45,
+    SetProp = 46,
+    GetElem = 47,
+    SetElem = 48,
+    DeleteProp = 49,
+    DeleteElem = 50,
+    DefineAccessor = 51,
+    DefineMethod = 52,
+    CopyProps = 53,
+    ForInKeys = 54,
+
+    // ES6+ Spread, Rest, Iterators, Classes, Async
+    RestArgs = 55,
+    SpreadPush = 56,
+    GetIterator = 57,
+    IteratorNext = 58,
+    SetClassProto = 59,
+    GetSuperProp = 60,
+    SuperConstruct = 61,
+    Await = 62,
+
+    Jump = 63,
+    JumpIfFalse = 64,
+    JumpIfTrue = 65,
+    JumpIfNullish = 66,
+    JumpIfNotNullish = 67,
+    JumpIfNotUndef = 68,
+    Throw = 69,
+    Call = 70,
+    CallMethod = 71,
+    Construct = 72,
+    CallSpread = 73,
+    CallMethodSpread = 74,
+    ConstructSpread = 75,
+    Return = 76,
+    NewRegExp = 77,
+    ImportModule = 78,
+    ExportBinding = 79,
+}
+
+impl OpCode {
+    #[inline]
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::LoadUndefined,
+            1 => Self::LoadNull,
+            2 => Self::LoadBool,
+            3 => Self::LoadTdz,
+            4 => Self::LoadSmi,
+            5 => Self::LoadConst,
+            6 => Self::Move,
+            7 => Self::LoadThis,
+            8 => Self::CheckTdz,
+            9 => Self::GetUpval,
+            10 => Self::SetUpval,
+            11 => Self::CloseUpvalues,
+            12 => Self::GetGlobal,
+            13 => Self::SetGlobal,
+            14 => Self::Closure,
+            15 => Self::Add,
+            16 => Self::Sub,
+            17 => Self::Mul,
+            18 => Self::Div,
+            19 => Self::Mod,
+            20 => Self::Pow,
+            21 => Self::Neg,
+            22 => Self::ToNumber,
+            23 => Self::ToString,
+            24 => Self::Not,
+            25 => Self::BitNot,
+            26 => Self::TypeOf,
+            27 => Self::BitAnd,
+            28 => Self::BitOr,
+            29 => Self::BitXor,
+            30 => Self::Shl,
+            31 => Self::Shr,
+            32 => Self::UShr,
+            33 => Self::Eq,
+            34 => Self::NotEq,
+            35 => Self::StrictEq,
+            36 => Self::StrictNotEq,
+            37 => Self::Lt,
+            38 => Self::Le,
+            39 => Self::Gt,
+            40 => Self::Ge,
+            41 => Self::In,
+            42 => Self::InstanceOf,
+            43 => Self::NewObject,
+            44 => Self::NewArray,
+            45 => Self::GetProp,
+            46 => Self::SetProp,
+            47 => Self::GetElem,
+            48 => Self::SetElem,
+            49 => Self::DeleteProp,
+            50 => Self::DeleteElem,
+            51 => Self::DefineAccessor,
+            52 => Self::DefineMethod,
+            53 => Self::CopyProps,
+            54 => Self::ForInKeys,
+            55 => Self::RestArgs,
+            56 => Self::SpreadPush,
+            57 => Self::GetIterator,
+            58 => Self::IteratorNext,
+            59 => Self::SetClassProto,
+            60 => Self::GetSuperProp,
+            61 => Self::SuperConstruct,
+            62 => Self::Await,
+            63 => Self::Jump,
+            64 => Self::JumpIfFalse,
+            65 => Self::JumpIfTrue,
+            66 => Self::JumpIfNullish,
+            67 => Self::JumpIfNotNullish,
+            68 => Self::JumpIfNotUndef,
+            69 => Self::Throw,
+            70 => Self::Call,
+            71 => Self::CallMethod,
+            72 => Self::Construct,
+            73 => Self::CallSpread,
+            74 => Self::CallMethodSpread,
+            75 => Self::ConstructSpread,
+            76 => Self::Return,
+            77 => Self::NewRegExp,
+            78 => Self::ImportModule,
+            79 => Self::ExportBinding,
+            _ => return None,
+        })
+    }
+
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LoadUndefined => "LOAD_UNDEF",
+            Self::LoadNull => "LOAD_NULL",
+            Self::LoadBool => "LOAD_BOOL",
+            Self::LoadTdz => "LOAD_TDZ",
+            Self::LoadSmi => "LOAD_SMI",
+            Self::LoadConst => "LOAD_CONST",
+            Self::Move => "MOVE",
+            Self::LoadThis => "LOAD_THIS",
+            Self::CheckTdz => "CHECK_TDZ",
+            Self::GetUpval => "GET_UPVAL",
+            Self::SetUpval => "SET_UPVAL",
+            Self::CloseUpvalues => "CLOSE_UPVALS",
+            Self::GetGlobal => "GET_GLOBAL",
+            Self::SetGlobal => "SET_GLOBAL",
+            Self::Closure => "CLOSURE",
+            Self::Add => "ADD",
+            Self::Sub => "SUB",
+            Self::Mul => "MUL",
+            Self::Div => "DIV",
+            Self::Mod => "MOD",
+            Self::Pow => "POW",
+            Self::Neg => "NEG",
+            Self::ToNumber => "TO_NUMBER",
+            Self::ToString => "TO_STRING",
+            Self::Not => "NOT",
+            Self::BitNot => "BIT_NOT",
+            Self::TypeOf => "TYPEOF",
+            Self::BitAnd => "BIT_AND",
+            Self::BitOr => "BIT_OR",
+            Self::BitXor => "BIT_XOR",
+            Self::Shl => "SHL",
+            Self::Shr => "SHR",
+            Self::UShr => "USHR",
+            Self::Eq => "EQ",
+            Self::NotEq => "NOT_EQ",
+            Self::StrictEq => "STRICT_EQ",
+            Self::StrictNotEq => "STRICT_NOT_EQ",
+            Self::Lt => "LT",
+            Self::Le => "LE",
+            Self::Gt => "GT",
+            Self::Ge => "GE",
+            Self::In => "IN",
+            Self::InstanceOf => "INSTANCEOF",
+            Self::NewObject => "NEW_OBJ",
+            Self::NewArray => "NEW_ARRAY",
+            Self::GetProp => "GET_PROP",
+            Self::SetProp => "SET_PROP",
+            Self::GetElem => "GET_ELEM",
+            Self::SetElem => "SET_ELEM",
+            Self::DeleteProp => "DELETE_PROP",
+            Self::DeleteElem => "DELETE_ELEM",
+            Self::DefineAccessor => "DEFINE_ACCESSOR",
+            Self::DefineMethod => "DEFINE_METHOD",
+            Self::CopyProps => "COPY_PROPS",
+            Self::ForInKeys => "FOR_IN_KEYS",
+            Self::RestArgs => "REST_ARGS",
+            Self::SpreadPush => "SPREAD_PUSH",
+            Self::GetIterator => "GET_ITERATOR",
+            Self::IteratorNext => "ITER_NEXT",
+            Self::SetClassProto => "SET_CLASS_PROTO",
+            Self::GetSuperProp => "GET_SUPER_PROP",
+            Self::SuperConstruct => "SUPER_CONSTRUCT",
+            Self::Await => "AWAIT",
+            Self::Jump => "JUMP",
+            Self::JumpIfFalse => "JMP_IF_FALSE",
+            Self::JumpIfTrue => "JMP_IF_TRUE",
+            Self::JumpIfNullish => "JMP_IF_NULLISH",
+            Self::JumpIfNotNullish => "JMP_IF_NOT_NULLISH",
+            Self::JumpIfNotUndef => "JMP_IF_NOT_UNDEF",
+            Self::Throw => "THROW",
+            Self::Call => "CALL",
+            Self::CallMethod => "CALL_METHOD",
+            Self::Construct => "CONSTRUCT",
+            Self::CallSpread => "CALL_SPREAD",
+            Self::CallMethodSpread => "CALL_METHOD_SPREAD",
+            Self::ConstructSpread => "CONSTRUCT_SPREAD",
+            Self::Return => "RETURN",
+            Self::NewRegExp => "NEW_REGEXP",
+            Self::ImportModule => "IMPORT_MODULE",
+            Self::ExportBinding => "EXPORT_BINDING",
+        }
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instruction(pub u32);
+
+impl Instruction {
+    #[inline]
+    pub const fn abc(op: OpCode, a: u8, b: u8, c: u8) -> Self {
+        Self(((op as u32) << 24) | ((a as u32) << 16) | ((b as u32) << 8) | (c as u32))
+    }
+
+    #[inline]
+    pub const fn abx(op: OpCode, a: u8, bx: u16) -> Self {
+        Self(((op as u32) << 24) | ((a as u32) << 16) | (bx as u32))
+    }
+
+    #[inline]
+    pub const fn asbx(op: OpCode, a: u8, sbx: i16) -> Self {
+        Self::abx(op, a, sbx as u16)
+    }
+
+    #[inline]
+    pub const fn prop_extra(const_idx: u16, ic_slot: u16) -> Self {
+        Self(((const_idx as u32) << 16) | (ic_slot as u32))
+    }
+
+    #[inline]
+    pub fn op(self) -> OpCode {
+        OpCode::from_u8((self.0 >> 24) as u8).expect("invalid opcode byte")
+    }
+
+    #[inline]
+    pub const fn a(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn b(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn c(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn bx(self) -> u16 {
+        (self.0 & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn sbx(self) -> i16 {
+        self.bx() as i16
+    }
+
+    #[inline]
+    pub const fn prop_const_idx(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    #[inline]
+    pub const fn prop_ic_slot(self) -> u16 {
+        (self.0 & 0xFFFF) as u16
+    }
+}

@@ -1,0 +1,205 @@
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use js_common::AtomId;
+
+use crate::arena::{AsyncFrameId, ObjectId, RealmId};
+use crate::gc::TraceSink;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum VmError {
+    Throw(JsValue),
+    RuntimeError(String),
+    ReferenceError(String),
+    TypeError(String),
+    SyntaxError(String),
+    RangeError(String),
+    Interrupted,
+    OutOfMemory,
+}
+
+impl std::fmt::Display for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Throw(v) => write!(f, "Uncaught {v:?}"),
+            Self::RuntimeError(m) => write!(f, "Error: {m}"),
+            Self::ReferenceError(m) => write!(f, "ReferenceError: {m}"),
+            Self::TypeError(m) => write!(f, "TypeError: {m}"),
+            Self::SyntaxError(m) => write!(f, "SyntaxError: {m}"),
+            Self::RangeError(m) => write!(f, "RangeError: {m}"),
+            Self::Interrupted => write!(f, "Error: execution interrupted"),
+            Self::OutOfMemory => write!(f, "RangeError: out of heap memory"),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
+#[derive(Clone, Debug, Default)]
+pub struct InterruptHandle(Arc<AtomicBool>);
+
+impl InterruptHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn interrupt(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_interrupted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub trait HostHooks {
+    fn console_log(&mut self, line: &str);
+    fn now_millis(&self) -> f64;
+    fn load_module(&mut self, _referrer: &str, specifier: &str) -> Result<(String, String), String> {
+        Err(format!("module loader not configured for {specifier:?}"))
+    }
+}
+
+pub struct StdoutHostHooks;
+
+impl HostHooks for StdoutHostHooks {
+    fn console_log(&mut self, line: &str) {
+        println!("{line}");
+    }
+
+    fn now_millis(&self) -> f64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
+    }
+}
+
+#[derive(Default)]
+pub struct BufferHostHooks {
+    pub logs: Vec<String>,
+}
+
+impl HostHooks for BufferHostHooks {
+    fn console_log(&mut self, line: &str) {
+        self.logs.push(line.to_string());
+    }
+
+    fn now_millis(&self) -> f64 {
+        0.0
+    }
+}
+
+pub trait HostObject: Any {
+    fn type_name(&self) -> &str;
+
+    fn prototype(&self, _rt: &Runtime, _realm: RealmId) -> Option<ObjectId> {
+        None
+    }
+
+    fn get_prop(
+        &self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        _key: AtomId,
+    ) -> Result<Option<JsValue>, VmError> {
+        Ok(None)
+    }
+
+    fn set_prop(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        _key: AtomId,
+        _value: JsValue,
+    ) -> Result<bool, VmError> {
+        Ok(false)
+    }
+
+    fn trace(&self, tracer: &mut dyn TraceSink);
+}
+
+#[derive(Debug)]
+pub struct RealmData {
+    pub id: RealmId,
+    pub object_proto: ObjectId,
+    pub array_proto: ObjectId,
+    pub string_proto: ObjectId,
+    pub number_proto: ObjectId,
+    pub boolean_proto: ObjectId,
+    pub symbol_proto: ObjectId,
+    pub promise_proto: ObjectId,
+    pub regexp_proto: ObjectId,
+    pub map_proto: ObjectId,
+    pub set_proto: ObjectId,
+    pub array_buffer_proto: ObjectId,
+    pub typed_array_proto: ObjectId,
+    pub error_proto: ObjectId,
+    pub type_error_proto: ObjectId,
+    pub reference_error_proto: ObjectId,
+    pub syntax_error_proto: ObjectId,
+    pub range_error_proto: ObjectId,
+    pub global_object: ObjectId,
+    pub globals: HashMap<AtomId, JsValue>,
+    pub module_cache: HashMap<String, ObjectId>,
+}
+
+#[derive(Clone, Debug)]
+pub enum MicrotaskJob {
+    Call(JsValue),
+    PromiseReaction {
+        on_fulfill: JsValue,
+        on_reject: JsValue,
+        target: Option<ObjectId>,
+        settled_val: JsValue,
+        is_reject: bool,
+    },
+    ResumeAsync {
+        frame_id: AsyncFrameId,
+        settled_val: JsValue,
+        is_reject: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct MicrotaskQueue {
+    queue: VecDeque<MicrotaskJob>,
+}
+
+impl MicrotaskQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn enqueue(&mut self, job: JsValue) {
+        self.queue.push_back(MicrotaskJob::Call(job));
+    }
+
+    pub fn enqueue_job(&mut self, job: MicrotaskJob) {
+        self.queue.push_back(job);
+    }
+
+    pub fn pop(&mut self) -> Option<MicrotaskJob> {
+        self.queue.pop_front()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &MicrotaskJob> {
+        self.queue.iter()
+    }
+}

@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/js_common",
+    "crates/js_syntax",
+    "crates/js_bytecode",
+    "crates/js_vm",
+    "crates/js_ffi",
+    "crates/js_cli",
+    "crates/js_test262",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
