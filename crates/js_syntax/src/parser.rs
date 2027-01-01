@@ -1940,3 +1940,469 @@ fn infix_op(kind: TokenKind) -> Option<(u8, bool, InfixOp)> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(src: &str) -> (Program, AstArena, AtomTable) {
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        let program = parse_program(src, &mut atoms, &mut arena)
+            .unwrap_or_else(|e| panic!("parse failed for {src:?}: {} at {:?}", e.message, e.span));
+        (program, arena, atoms)
+    }
+
+    fn parse_err(src: &str) -> ParseError {
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        parse_program(src, &mut atoms, &mut arena).expect_err("expected parse error")
+    }
+
+    fn expr_stmt_expr(arena: &AstArena, stmt: StmtId) -> ExprId {
+        match &arena.stmt(stmt).kind {
+            StmtKind::ExprStmt(expr) => *expr,
+            other => panic!("expected expression statement, got {other:?}"),
+        }
+    }
+
+    fn var_init(arena: &AstArena, program: &Program, index: usize) -> ExprId {
+        match &arena.stmt(program.body[index]).kind {
+            StmtKind::VarDecl { decls, .. } => decls[0].init.expect("missing initializer"),
+            other => panic!("expected variable declaration, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_operator_precedence_and_associativity() {
+        let (program, arena, _) = parse("1 + 2 * 3;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } = &arena.expr(root).kind
+        else {
+            panic!("expected addition");
+        };
+        assert!(matches!(&arena.expr(*left).kind, ExprKind::Int(1)));
+        let ExprKind::Binary {
+            op: BinaryOp::Mul,
+            left: l2,
+            right: r2,
+        } = &arena.expr(*right).kind
+        else {
+            panic!("expected multiplication");
+        };
+        assert!(matches!(&arena.expr(*l2).kind, ExprKind::Int(2)));
+        assert!(matches!(&arena.expr(*r2).kind, ExprKind::Int(3)));
+
+        let (program, arena, _) = parse("2 ** 3 ** 2;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::Binary {
+            op: BinaryOp::Pow,
+            left,
+            right,
+        } = &arena.expr(root).kind
+        else {
+            panic!("expected exponentiation");
+        };
+        assert!(matches!(&arena.expr(*left).kind, ExprKind::Int(2)));
+        let ExprKind::Binary {
+            op: BinaryOp::Pow,
+            left: l2,
+            right: r2,
+        } = &arena.expr(*right).kind
+        else {
+            panic!("expected right-associative exponentiation");
+        };
+        assert!(matches!(&arena.expr(*l2).kind, ExprKind::Int(3)));
+        assert!(matches!(&arena.expr(*r2).kind, ExprKind::Int(2)));
+
+        let (program, arena, atoms) = parse("a = b = 1;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::Assign {
+            op: AssignOp::Assign,
+            target,
+            value,
+        } = &arena.expr(root).kind
+        else {
+            panic!("expected assignment");
+        };
+        assert!(matches!(&arena.expr(*target).kind, ExprKind::Ident(a) if atoms.get(*a) == "a"));
+        let ExprKind::Assign {
+            target: inner_target,
+            value: inner_value,
+            ..
+        } = &arena.expr(*value).kind
+        else {
+            panic!("expected nested assignment");
+        };
+        assert!(
+            matches!(&arena.expr(*inner_target).kind, ExprKind::Ident(a) if atoms.get(*a) == "b")
+        );
+        assert!(matches!(&arena.expr(*inner_value).kind, ExprKind::Int(1)));
+
+        let (program, arena, atoms) = parse("a || b && c;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::Logical {
+            op: LogicalOp::Or,
+            left,
+            right,
+        } = &arena.expr(root).kind
+        else {
+            panic!("expected logical or");
+        };
+        assert!(matches!(&arena.expr(*left).kind, ExprKind::Ident(a) if atoms.get(*a) == "a"));
+        let ExprKind::Logical {
+            op: LogicalOp::And,
+            left: l2,
+            right: r2,
+        } = &arena.expr(*right).kind
+        else {
+            panic!("expected logical and");
+        };
+        assert!(matches!(&arena.expr(*l2).kind, ExprKind::Ident(a) if atoms.get(*a) == "b"));
+        assert!(matches!(&arena.expr(*r2).kind, ExprKind::Ident(a) if atoms.get(*a) == "c"));
+    }
+
+    #[test]
+    fn handles_asi_and_throw_newline_errors() {
+        let (program, arena, atoms) = parse("function f() { return\n42; }");
+        let StmtKind::FunctionDecl(data) = &arena.stmt(program.body[0]).kind else {
+            panic!("expected function declaration");
+        };
+        assert_eq!(data.name.map(|a| atoms.get(a)), Some("f"));
+        let StmtKind::Block(stmts) = &arena.stmt(data.body).kind else {
+            panic!("expected function body block");
+        };
+        assert_eq!(stmts.len(), 2);
+        assert!(matches!(&arena.stmt(stmts[0]).kind, StmtKind::Return(None)));
+        let StmtKind::ExprStmt(expr_id) = &arena.stmt(stmts[1]).kind else {
+            panic!("expected expression statement");
+        };
+        assert!(matches!(&arena.expr(*expr_id).kind, ExprKind::Int(42)));
+
+        let (program, arena, atoms) = parse("let a = 1\nlet b = 2");
+        assert_eq!(program.body.len(), 2);
+        for (index, name) in ["a", "b"].iter().enumerate() {
+            let StmtKind::VarDecl {
+                kind: VarKind::Let,
+                decls,
+            } = &arena.stmt(program.body[index]).kind
+            else {
+                panic!("expected let declaration");
+            };
+            assert_eq!(decls.len(), 1);
+            let BindingPattern::Ident(atom) = &decls[0].pattern else {
+                panic!("expected identifier pattern");
+            };
+            assert_eq!(atoms.get(*atom), *name);
+            let init = decls[0].init.expect("missing initializer");
+            assert!(matches!(&arena.expr(init).kind, ExprKind::Int(_)));
+        }
+
+        let err = parse_err("throw\n1;");
+        assert_eq!(err.message, "illegal newline after throw");
+        assert_eq!(err.span.start, 0);
+    }
+
+    #[test]
+    fn parses_arrow_functions_and_backtracks_parenthesized_expressions() {
+        let (program, arena, atoms) = parse("const f = (a, b) => a + b;");
+        let init = var_init(&arena, &program, 0);
+        let ExprKind::Function(data) = &arena.expr(init).kind else {
+            panic!("expected arrow function");
+        };
+        assert!(data.is_arrow);
+        assert!(data.is_arrow_expr);
+        assert!(!data.is_async);
+        assert_eq!(data.params.len(), 2);
+        assert!(
+            matches!(&data.params[0].pattern, BindingPattern::Ident(a) if atoms.get(*a) == "a")
+        );
+        assert!(
+            matches!(&data.params[1].pattern, BindingPattern::Ident(a) if atoms.get(*a) == "b")
+        );
+        let body_expr = data.expr_body.expect("missing expression body");
+        assert!(matches!(
+            &arena.expr(body_expr).kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+
+        let (program, arena, atoms) = parse("const g = async x => await x;");
+        let init = var_init(&arena, &program, 0);
+        let ExprKind::Function(data) = &arena.expr(init).kind else {
+            panic!("expected async arrow function");
+        };
+        assert!(data.is_arrow && data.is_arrow_expr && data.is_async);
+        assert_eq!(data.params.len(), 1);
+        let body_expr = data.expr_body.expect("missing expression body");
+        let ExprKind::Await(inner) = &arena.expr(body_expr).kind else {
+            panic!("expected await expression");
+        };
+        assert!(matches!(&arena.expr(*inner).kind, ExprKind::Ident(a) if atoms.get(*a) == "x"));
+
+        let (program, arena, _) = parse("const h = (a + b);");
+        let init = var_init(&arena, &program, 0);
+        assert!(matches!(
+            &arena.expr(init).kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        assert!(!matches!(&arena.expr(init).kind, ExprKind::Function(_)));
+
+        let (program, arena, atoms) = parse("const k = x => ({ a: x });");
+        let init = var_init(&arena, &program, 0);
+        let ExprKind::Function(data) = &arena.expr(init).kind else {
+            panic!("expected arrow function");
+        };
+        assert!(data.is_arrow_expr);
+        let body_expr = data.expr_body.expect("missing expression body");
+        let ExprKind::ObjectLiteral(props) = &arena.expr(body_expr).kind else {
+            panic!("expected object literal body");
+        };
+        assert_single_object_prop(props, &arena, &atoms);
+
+        let (program, arena, _) = parse("const m = (x) => { return x; };");
+        let init = var_init(&arena, &program, 0);
+        let ExprKind::Function(data) = &arena.expr(init).kind else {
+            panic!("expected block arrow function");
+        };
+        assert!(data.is_arrow && !data.is_arrow_expr);
+        assert!(data.expr_body.is_none());
+        assert!(matches!(&arena.stmt(data.body).kind, StmtKind::Block(_)));
+    }
+
+    fn assert_single_object_prop(props: &[ObjectProp], arena: &AstArena, atoms: &AtomTable) {
+        assert_eq!(props.len(), 1);
+        assert!(matches!(&props[0].key, PropKeyKind::Atom(a) if atoms.get(*a) == "a"));
+        assert!(
+            matches!(&arena.expr(props[0].value).kind, ExprKind::Ident(a) if atoms.get(*a) == "x")
+        );
+    }
+
+    #[test]
+    fn parses_destructuring_binding_patterns() {
+        let (program, arena, atoms) = parse("const {a, b: c = 1, ...rest} = obj;");
+        let StmtKind::VarDecl {
+            kind: VarKind::Const,
+            decls,
+        } = &arena.stmt(program.body[0]).kind
+        else {
+            panic!("expected const declaration");
+        };
+        assert_eq!(decls.len(), 1);
+        let BindingPattern::Object { props, rest } = &decls[0].pattern else {
+            panic!("expected object binding pattern");
+        };
+        assert_eq!(rest.as_ref().map(|a| atoms.get(*a)), Some("rest"));
+        assert_eq!(props.len(), 2);
+        assert!(matches!(&props[0].key, PropKeyKind::Atom(a) if atoms.get(*a) == "a"));
+        assert!(matches!(&props[0].target, BindingPattern::Ident(a) if atoms.get(*a) == "a"));
+        assert!(props[0].default.is_none());
+        assert!(matches!(&props[1].key, PropKeyKind::Atom(a) if atoms.get(*a) == "b"));
+        assert!(matches!(&props[1].target, BindingPattern::Ident(a) if atoms.get(*a) == "c"));
+        let default = props[1].default.expect("missing default value");
+        assert!(matches!(&arena.expr(default).kind, ExprKind::Int(1)));
+
+        let (program, arena, atoms) = parse("const [x, , ...ys] = arr;");
+        let StmtKind::VarDecl { decls, .. } = &arena.stmt(program.body[0]).kind else {
+            panic!("expected const declaration");
+        };
+        let BindingPattern::Array { elems, rest } = &decls[0].pattern else {
+            panic!("expected array binding pattern");
+        };
+        assert_eq!(elems.len(), 2);
+        let first = elems[0].as_ref().expect("missing first element");
+        assert!(matches!(&first.target, BindingPattern::Ident(a) if atoms.get(*a) == "x"));
+        assert!(first.default.is_none());
+        assert!(elems[1].is_none());
+        assert!(matches!(rest.as_deref(), Some(BindingPattern::Ident(a)) if atoms.get(*a) == "ys"));
+    }
+
+    #[test]
+    fn parses_import_and_export_forms() {
+        let (program, arena, atoms) =
+            parse(r#"import def, {a as b} from "m"; export {b as c}; export default 1;"#);
+        assert_eq!(program.body.len(), 3);
+        let StmtKind::Import { specifiers, source } = &arena.stmt(program.body[0]).kind else {
+            panic!("expected import declaration");
+        };
+        assert_eq!(atoms.get(*source), "m");
+        assert_eq!(specifiers.len(), 2);
+        assert!(matches!(&specifiers[0], ImportSpecifier::Default(a) if atoms.get(*a) == "def"));
+        assert!(matches!(
+            &specifiers[1],
+            ImportSpecifier::Named { imported, local }
+                if atoms.get(*imported) == "a" && atoms.get(*local) == "b"
+        ));
+        let StmtKind::ExportNamed { decl, specifiers } = &arena.stmt(program.body[1]).kind else {
+            panic!("expected named export");
+        };
+        assert!(decl.is_none());
+        assert_eq!(specifiers.len(), 1);
+        assert_eq!(atoms.get(specifiers[0].local), "b");
+        assert_eq!(atoms.get(specifiers[0].exported), "c");
+        let StmtKind::ExportDefault(expr) = &arena.stmt(program.body[2]).kind else {
+            panic!("expected default export");
+        };
+        assert!(matches!(&arena.expr(*expr).kind, ExprKind::Int(1)));
+
+        let (program, arena, atoms) =
+            parse(r#"import * as ns from "m"; import "side"; export const v = 2;"#);
+        assert_eq!(program.body.len(), 3);
+        let StmtKind::Import { specifiers, source } = &arena.stmt(program.body[0]).kind else {
+            panic!("expected namespace import");
+        };
+        assert_eq!(atoms.get(*source), "m");
+        assert_eq!(specifiers.len(), 1);
+        assert!(matches!(&specifiers[0], ImportSpecifier::Namespace(a) if atoms.get(*a) == "ns"));
+        let StmtKind::Import { specifiers, source } = &arena.stmt(program.body[1]).kind else {
+            panic!("expected side-effect import");
+        };
+        assert!(specifiers.is_empty());
+        assert_eq!(atoms.get(*source), "side");
+        let StmtKind::ExportNamed { decl, specifiers } = &arena.stmt(program.body[2]).kind else {
+            panic!("expected exported declaration");
+        };
+        assert!(specifiers.is_empty());
+        let decl_id = decl.expect("missing exported declaration");
+        let StmtKind::VarDecl {
+            kind: VarKind::Const,
+            decls,
+        } = &arena.stmt(decl_id).kind
+        else {
+            panic!("expected exported const declaration");
+        };
+        assert_eq!(decls.len(), 1);
+        let init = decls[0].init.expect("missing initializer");
+        assert!(matches!(&arena.expr(init).kind, ExprKind::Int(2)));
+    }
+
+    #[test]
+    fn parses_class_fields_private_members_static_blocks_and_methods() {
+        let src = "class C extends B { static x = 1; #p; static { this.y = 2; } get v() { return this.#p; } constructor() {} }";
+        let (program, arena, atoms) = parse(src);
+        let StmtKind::ClassDecl(data) = &arena.stmt(program.body[0]).kind else {
+            panic!("expected class declaration");
+        };
+        assert_eq!(data.name.map(|a| atoms.get(a)), Some("C"));
+        let super_expr = data.super_class.expect("missing super class");
+        assert!(matches!(&arena.expr(super_expr).kind, ExprKind::Ident(a) if atoms.get(*a) == "B"));
+        assert_eq!(data.fields.len(), 1);
+        let field = &data.fields[0];
+        assert!(!field.is_static);
+        assert!(field.init.is_none());
+        assert!(matches!(&field.key, PropKeyKind::Atom(a) if atoms.get(*a) == "\0#p"));
+
+        assert_eq!(data.static_items.len(), 2);
+        match &data.static_items[0] {
+            ClassStaticItem::Field(f) => {
+                assert!(f.is_static);
+                assert!(matches!(&f.key, PropKeyKind::Atom(a) if atoms.get(*a) == "x"));
+                let init = f.init.expect("missing static field initializer");
+                assert!(matches!(&arena.expr(init).kind, ExprKind::Int(1)));
+            }
+            other => panic!("expected static field, got {other:?}"),
+        }
+        match &data.static_items[1] {
+            ClassStaticItem::Block(stmt_id) => {
+                let StmtKind::Block(stmts) = &arena.stmt(*stmt_id).kind else {
+                    panic!("expected static block");
+                };
+                assert_eq!(stmts.len(), 1);
+            }
+            other => panic!("expected static block, got {other:?}"),
+        }
+
+        assert_eq!(data.members.len(), 1);
+        let member = &data.members[0];
+        assert_eq!(member.kind, PropKind::Get);
+        assert!(!member.is_static);
+        assert!(matches!(&member.key, PropKeyKind::Atom(a) if atoms.get(*a) == "v"));
+        assert!(member.func.params.is_empty());
+        let StmtKind::Block(body_stmts) = &arena.stmt(member.func.body).kind else {
+            panic!("expected getter body");
+        };
+        assert_eq!(body_stmts.len(), 1);
+        let StmtKind::Return(Some(ret_expr)) = &arena.stmt(body_stmts[0]).kind else {
+            panic!("expected return statement");
+        };
+        let ExprKind::MemberProp { property, .. } = &arena.expr(*ret_expr).kind else {
+            panic!("expected private member access");
+        };
+        assert_eq!(atoms.get(*property), "\0#p");
+        assert!(data.constructor.is_some());
+    }
+
+    #[test]
+    fn parses_template_literals_and_tagged_templates() {
+        let (program, arena, atoms) = parse("`a${1 + 2}b${x}c`;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::TemplateLiteral { quasis, exprs } = &arena.expr(root).kind else {
+            panic!("expected template literal");
+        };
+        assert_eq!(quasis.len(), 3);
+        assert_eq!(atoms.get(quasis[0]), "a");
+        assert_eq!(atoms.get(quasis[1]), "b");
+        assert_eq!(atoms.get(quasis[2]), "c");
+        assert_eq!(exprs.len(), 2);
+        assert!(matches!(
+            &arena.expr(exprs[0]).kind,
+            ExprKind::Binary {
+                op: BinaryOp::Add,
+                ..
+            }
+        ));
+        assert!(matches!(&arena.expr(exprs[1]).kind, ExprKind::Ident(a) if atoms.get(*a) == "x"));
+
+        let (program, arena, atoms) = parse("tag`a${x}b`;");
+        let root = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::TaggedTemplate {
+            tag,
+            quasis,
+            raw_quasis,
+            exprs,
+        } = &arena.expr(root).kind
+        else {
+            panic!("expected tagged template");
+        };
+        assert!(matches!(&arena.expr(*tag).kind, ExprKind::Ident(a) if atoms.get(*a) == "tag"));
+        assert_eq!(quasis.len(), 2);
+        assert_eq!(raw_quasis.len(), 2);
+        assert_eq!(exprs.len(), 1);
+        assert_eq!(atoms.get(quasis[0]), "a");
+        assert_eq!(atoms.get(raw_quasis[0]), "a");
+        assert_eq!(atoms.get(quasis[1]), "b");
+        assert!(matches!(&arena.expr(exprs[0]).kind, ExprKind::Ident(a) if atoms.get(*a) == "x"));
+    }
+
+    #[test]
+    fn reports_parse_errors_with_messages_and_spans() {
+        assert_eq!(
+            parse_err("const x;").message,
+            "const declaration requires initializer"
+        );
+        let err = parse_err("const = ;");
+        assert_eq!(err.message, "expected binding pattern");
+        assert_eq!(err.span, Span::new(6, 7));
+        assert_eq!(
+            parse_err("try {}").message,
+            "missing catch or finally after try"
+        );
+        let err = parse_err("1 = 2;");
+        assert_eq!(err.message, "invalid assignment target");
+        assert_eq!(err.span, Span::new(0, 1));
+        assert_eq!(
+            parse_err("import x \"m\";").message,
+            "expected 'from' in import"
+        );
+        assert_eq!(parse_err("class {}").message, "expected class name");
+    }
+}

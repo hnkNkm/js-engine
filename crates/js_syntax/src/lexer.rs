@@ -934,3 +934,275 @@ fn is_ident_start_char(ch: Option<char>) -> bool {
 fn is_ident_continue(c: char) -> bool {
     c == '_' || c == '$' || c.is_alphanumeric()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LexError, Lexer};
+    use crate::token::{Token, TokenKind};
+    use js_common::{AtomTable, Span};
+
+    fn tokenize(src: &str) -> (Vec<Token>, AtomTable) {
+        let mut atoms = AtomTable::new();
+        let tokens = Lexer::new(src, &mut atoms).tokenize().unwrap_or_else(|e| {
+            panic!("tokenize failed for {src:?}: {} at {:?}", e.message, e.span)
+        });
+        (tokens, atoms)
+    }
+
+    fn tokenize_err(src: &str) -> LexError {
+        let mut atoms = AtomTable::new();
+        Lexer::new(src, &mut atoms)
+            .tokenize()
+            .expect_err("expected lex error")
+    }
+
+    fn assert_lex_err(src: &str, message: &str) {
+        let err = tokenize_err(src);
+        assert_eq!(err.message, message, "unexpected error for {src:?}");
+    }
+
+    #[test]
+    fn tracks_newlines_for_asi_and_spans() {
+        let (tokens, atoms) = tokenize("let x = 1;\nlet y = 2;");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds.len(), 11);
+        assert_eq!(kinds[0], TokenKind::Let);
+        assert_eq!(kinds[1], TokenKind::Ident(atoms.lookup("x").unwrap()));
+        assert_eq!(kinds[2], TokenKind::Assign);
+        assert_eq!(kinds[3], TokenKind::Int(1));
+        assert_eq!(kinds[4], TokenKind::Semicolon);
+        assert_eq!(kinds[5], TokenKind::Let);
+        assert_eq!(kinds[6], TokenKind::Ident(atoms.lookup("y").unwrap()));
+        assert_eq!(kinds[7], TokenKind::Assign);
+        assert_eq!(kinds[8], TokenKind::Int(2));
+        assert_eq!(kinds[9], TokenKind::Semicolon);
+        assert_eq!(kinds[10], TokenKind::Eof);
+
+        assert!(!tokens[0].had_newline_before);
+        assert!(tokens[5].had_newline_before);
+        assert_eq!(tokens[1].span, Span::new(4, 5));
+        assert_eq!(tokens[5].span, Span::new(11, 14));
+        assert_eq!(tokens[10].span, Span::new(21, 21));
+
+        let (tokens, atoms) = tokenize("a /*\n*/ b // c\n d");
+        let idents: Vec<&str> = tokens
+            .iter()
+            .filter_map(|t| match t.kind {
+                TokenKind::Ident(a) => Some(atoms.get(a)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(idents, vec!["a", "b", "d"]);
+        let b_token = tokens
+            .iter()
+            .find(|t| matches!(t.kind, TokenKind::Ident(a) if atoms.get(a) == "b"))
+            .expect("missing b token");
+        let d_token = tokens
+            .iter()
+            .find(|t| matches!(t.kind, TokenKind::Ident(a) if atoms.get(a) == "d"))
+            .expect("missing d token");
+        assert!(!tokens[0].had_newline_before);
+        assert!(b_token.had_newline_before);
+        assert!(d_token.had_newline_before);
+
+        let (tokens, _) = tokenize("a /* inline */ b");
+        let b_token = tokens
+            .iter()
+            .find(|t| matches!(t.kind, TokenKind::Ident(_)) && t.span.start == 15)
+            .expect("missing b token");
+        assert!(!b_token.had_newline_before);
+    }
+
+    #[test]
+    fn lexes_numeric_literals_and_rejects_malformed_ones() {
+        let (tokens, atoms) = tokenize("0x10 0b1010 0o17 1_000 1.5e2 10n 0xFFn");
+        assert_eq!(tokens[0].kind, TokenKind::Int(16));
+        assert_eq!(tokens[1].kind, TokenKind::Int(10));
+        assert_eq!(tokens[2].kind, TokenKind::Int(15));
+        assert_eq!(tokens[3].kind, TokenKind::Int(1000));
+        assert_eq!(tokens[4].kind, TokenKind::Number(150.0));
+        match tokens[5].kind {
+            TokenKind::BigInt(atom) => assert_eq!(atoms.get(atom), "10"),
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+        match tokens[6].kind {
+            TokenKind::BigInt(atom) => assert_eq!(atoms.get(atom), "0xFF"),
+            other => panic!("expected BigInt, got {other:?}"),
+        }
+        assert_eq!(tokens[7].kind, TokenKind::Eof);
+
+        let (tokens, _) = tokenize("3000000000");
+        assert_eq!(tokens[0].kind, TokenKind::Number(3_000_000_000.0));
+
+        assert_lex_err("1e", "expected exponent digits");
+        assert_lex_err("1.5n", "Invalid BigInt literal");
+        assert_lex_err("0x", "expected digits after 0x");
+        assert_lex_err("0b2", "expected digits after 0b");
+    }
+
+    #[test]
+    fn lexes_string_escapes_and_reports_unterminated_literals() {
+        let (tokens, atoms) = tokenize(r#""a\n\x41\u0042\u{1F600}""#);
+        match tokens[0].kind {
+            TokenKind::String(atom) => assert_eq!(atoms.get(atom), "a\nAB😀"),
+            other => panic!("expected string, got {other:?}"),
+        }
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+
+        let (tokens, atoms) = tokenize(r"'it\'s'");
+        match tokens[0].kind {
+            TokenKind::String(atom) => assert_eq!(atoms.get(atom), "it's"),
+            other => panic!("expected string, got {other:?}"),
+        }
+
+        assert_lex_err("\"abc", "unterminated string literal");
+        assert_lex_err("\"abc\nd\"", "unterminated string literal");
+        assert_lex_err("/* x", "unterminated block comment");
+        assert_lex_err("/abc", "unterminated regular expression literal");
+        assert_lex_err("`abc", "unterminated template literal");
+    }
+
+    #[test]
+    fn lexes_template_cooked_raw_and_nested_interpolation() {
+        let (tokens, atoms) = tokenize("`a${1}b${x}c`");
+        assert_eq!(tokens.len(), 6);
+        match tokens[0].kind {
+            TokenKind::TemplateHead { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "a");
+                assert_eq!(atoms.get(raw), "a");
+            }
+            other => panic!("expected template head, got {other:?}"),
+        }
+        assert_eq!(tokens[1].kind, TokenKind::Int(1));
+        match tokens[2].kind {
+            TokenKind::TemplateMiddle { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "b");
+                assert_eq!(atoms.get(raw), "b");
+            }
+            other => panic!("expected template middle, got {other:?}"),
+        }
+        assert_eq!(tokens[3].kind, TokenKind::Ident(atoms.lookup("x").unwrap()));
+        match tokens[4].kind {
+            TokenKind::TemplateTail { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "c");
+                assert_eq!(atoms.get(raw), "c");
+            }
+            other => panic!("expected template tail, got {other:?}"),
+        }
+        assert_eq!(tokens[5].kind, TokenKind::Eof);
+
+        let (tokens, atoms) = tokenize("`x${{a: 1}.a}y`");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert!(matches!(kinds[0], TokenKind::TemplateHead { .. }));
+        assert_eq!(kinds[1], TokenKind::LBrace);
+        assert_eq!(kinds[2], TokenKind::Ident(atoms.lookup("a").unwrap()));
+        assert_eq!(kinds[3], TokenKind::Colon);
+        assert_eq!(kinds[4], TokenKind::Int(1));
+        assert_eq!(kinds[5], TokenKind::RBrace);
+        assert_eq!(kinds[6], TokenKind::Dot);
+        assert_eq!(kinds[7], TokenKind::Ident(atoms.lookup("a").unwrap()));
+        assert!(matches!(kinds[8], TokenKind::TemplateTail { .. }));
+        assert_eq!(kinds[9], TokenKind::Eof);
+        match tokens[8].kind {
+            TokenKind::TemplateTail { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "y");
+                assert_eq!(atoms.get(raw), "y");
+            }
+            other => panic!("expected template tail, got {other:?}"),
+        }
+
+        let (tokens, atoms) = tokenize("`a\r\nb`");
+        match tokens[0].kind {
+            TokenKind::TemplateNoSub { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "a\r\nb");
+                assert_eq!(atoms.get(raw), "a\nb");
+            }
+            other => panic!("expected template without substitution, got {other:?}"),
+        }
+
+        let (tokens, atoms) = tokenize(r"`a\nb`");
+        match tokens[0].kind {
+            TokenKind::TemplateNoSub { cooked, raw } => {
+                assert_eq!(atoms.get(cooked), "a\nb");
+                assert_eq!(atoms.get(raw), "a\\nb");
+            }
+            other => panic!("expected template without substitution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn distinguishes_regex_literals_from_division() {
+        let (tokens, atoms) = tokenize("let r = /ab+/gi;");
+        assert_eq!(tokens[0].kind, TokenKind::Let);
+        assert_eq!(tokens[1].kind, TokenKind::Ident(atoms.lookup("r").unwrap()));
+        assert_eq!(tokens[2].kind, TokenKind::Assign);
+        match tokens[3].kind {
+            TokenKind::RegExp { pattern, flags } => {
+                assert_eq!(atoms.get(pattern), "ab+");
+                assert_eq!(atoms.get(flags), "gi");
+            }
+            other => panic!("expected regex, got {other:?}"),
+        }
+        assert_eq!(tokens[4].kind, TokenKind::Semicolon);
+        assert_eq!(tokens[5].kind, TokenKind::Eof);
+
+        let (tokens, atoms) = tokenize("a / b / c");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds.len(), 6);
+        assert_eq!(kinds[0], TokenKind::Ident(atoms.lookup("a").unwrap()));
+        assert_eq!(kinds[1], TokenKind::Slash);
+        assert_eq!(kinds[2], TokenKind::Ident(atoms.lookup("b").unwrap()));
+        assert_eq!(kinds[3], TokenKind::Slash);
+        assert_eq!(kinds[4], TokenKind::Ident(atoms.lookup("c").unwrap()));
+        assert_eq!(kinds[5], TokenKind::Eof);
+
+        let (tokens, atoms) = tokenize("return /x/;");
+        assert_eq!(tokens[0].kind, TokenKind::Return);
+        match tokens[1].kind {
+            TokenKind::RegExp { pattern, flags } => {
+                assert_eq!(atoms.get(pattern), "x");
+                assert_eq!(atoms.get(flags), "");
+            }
+            other => panic!("expected regex, got {other:?}"),
+        }
+
+        let (tokens, atoms) = tokenize(r"/[/]/");
+        match tokens[0].kind {
+            TokenKind::RegExp { pattern, flags } => {
+                assert_eq!(atoms.get(pattern), "[/]");
+                assert_eq!(atoms.get(flags), "");
+            }
+            other => panic!("expected regex, got {other:?}"),
+        }
+
+        let (tokens, _) = tokenize("a /= b");
+        assert_eq!(tokens[1].kind, TokenKind::SlashAssign);
+    }
+
+    #[test]
+    fn mangles_private_names_and_recognizes_keywords() {
+        let (tokens, atoms) = tokenize("#x");
+        match tokens[0].kind {
+            TokenKind::PrivateIdent(atom) => assert_eq!(atoms.get(atom), "\0#x"),
+            other => panic!("expected private identifier, got {other:?}"),
+        }
+        assert_eq!(tokens[1].kind, TokenKind::Eof);
+        assert_lex_err("# 1", "expected identifier after '#'");
+
+        let (tokens, atoms) =
+            tokenize("let letx if while yield await class extends super undefined");
+        let kinds: Vec<TokenKind> = tokens.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds.len(), 11);
+        assert_eq!(kinds[0], TokenKind::Let);
+        assert_eq!(kinds[1], TokenKind::Ident(atoms.lookup("letx").unwrap()));
+        assert_eq!(kinds[2], TokenKind::If);
+        assert_eq!(kinds[3], TokenKind::While);
+        assert_eq!(kinds[4], TokenKind::Yield);
+        assert_eq!(kinds[5], TokenKind::Await);
+        assert_eq!(kinds[6], TokenKind::Class);
+        assert_eq!(kinds[7], TokenKind::Extends);
+        assert_eq!(kinds[8], TokenKind::Super);
+        assert_eq!(kinds[9], TokenKind::Undefined);
+        assert_eq!(kinds[10], TokenKind::Eof);
+    }
+}
