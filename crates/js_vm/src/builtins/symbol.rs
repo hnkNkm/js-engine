@@ -14,6 +14,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     };
 
     define_method(rt, sym_proto, "toString", proto_to_string);
+    rt.define_accessor_fns(sym_proto, "description", Some(proto_description), None);
 
     let ctor_id = rt.heap.register_native_fn(AtomId::SYMBOL, ctor_symbol);
     let ctor_val = JsValue::from_native_fn(ctor_id);
@@ -34,6 +35,24 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         backing,
         AtomId::TO_STRING_TAG.into(),
         JsValue::from_symbol(SymbolId::TO_STRING_TAG),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::TO_PRIMITIVE.into(),
+        JsValue::from_symbol(SymbolId::TO_PRIMITIVE),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::HAS_INSTANCE.into(),
+        JsValue::from_symbol(SymbolId::HAS_INSTANCE),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::IS_CONCAT_SPREADABLE.into(),
+        JsValue::from_symbol(SymbolId::IS_CONCAT_SPREADABLE),
         PropertyFlags::NON_ENUM_CONST,
     );
     define_method(rt, backing, "for", static_for);
@@ -115,4 +134,23 @@ fn proto_to_string(
     }
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))
+}
+
+fn proto_description(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(sym) = this.as_symbol() else {
+        return Err(VmError::TypeError("Symbol.prototype.description requires a symbol".into()));
+    };
+    let desc = rt.heap.symbols.get(sym.0 as usize).and_then(|e| e.description);
+    match desc {
+        Some(atom) => {
+            let s = rt.atoms.get(atom).to_string();
+            Ok(rt.alloc_string_value(&s))
+        }
+        None => Ok(JsValue::UNDEFINED),
+    }
 }

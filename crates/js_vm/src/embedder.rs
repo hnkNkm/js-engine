@@ -150,6 +150,8 @@ pub struct RealmData {
     pub regexp_proto: ObjectId,
     pub map_proto: ObjectId,
     pub set_proto: ObjectId,
+    pub weak_map_proto: ObjectId,
+    pub weak_set_proto: ObjectId,
     pub array_buffer_proto: ObjectId,
     pub typed_array_proto: ObjectId,
     pub error_proto: ObjectId,

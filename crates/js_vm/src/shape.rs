@@ -329,4 +329,57 @@ impl ShapeTree {
         }
         true
     }
+
+    pub fn prevent_extensions_shape(&mut self, from: ShapeId) -> ShapeId {
+        let base = &self.shapes[from.0 as usize];
+        if !base.extensible {
+            return from;
+        }
+        let next_id = ShapeId(u32::try_from(self.shapes.len()).expect("ShapeTree overflow"));
+        self.shapes.push(Shape {
+            prototype: base.prototype,
+            extensible: false,
+            entries: base.entries.clone(),
+            transitions: Vec::new(),
+        });
+        next_id
+    }
+
+    pub fn is_extensible(&self, id: ShapeId) -> bool {
+        self.shapes[id.0 as usize].extensible
+    }
+
+    pub fn seal_shape(&mut self, from: ShapeId) -> ShapeId {
+        let base = &self.shapes[from.0 as usize];
+        let entries: Vec<ShapeEntry> = base
+            .entries
+            .iter()
+            .map(|e| ShapeEntry {
+                key: e.key,
+                offset: e.offset,
+                flags: PropertyFlags(e.flags.0 & !PropertyFlags::CONFIGURABLE),
+            })
+            .collect();
+        let next_id = ShapeId(u32::try_from(self.shapes.len()).expect("ShapeTree overflow"));
+        self.shapes.push(Shape {
+            prototype: base.prototype,
+            extensible: false,
+            entries,
+            transitions: Vec::new(),
+        });
+        next_id
+    }
+
+    pub fn is_sealed(&self, id: ShapeId) -> bool {
+        let shape = &self.shapes[id.0 as usize];
+        if shape.extensible {
+            return false;
+        }
+        for e in &shape.entries {
+            if e.flags.is_configurable() {
+                return false;
+            }
+        }
+        true
+    }
 }

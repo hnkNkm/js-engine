@@ -120,6 +120,8 @@ impl Runtime {
         let regexp_proto = self.heap.alloc_object(Some(object_proto));
         let map_proto = self.heap.alloc_object(Some(object_proto));
         let set_proto = self.heap.alloc_object(Some(object_proto));
+        let weak_map_proto = self.heap.alloc_object(Some(object_proto));
+        let weak_set_proto = self.heap.alloc_object(Some(object_proto));
         let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_proto = self.heap.alloc_object(Some(object_proto));
         let error_proto = self.heap.alloc_object(Some(object_proto));
@@ -144,6 +146,8 @@ impl Runtime {
             regexp_proto,
             map_proto,
             set_proto,
+            weak_map_proto,
+            weak_set_proto,
             array_buffer_proto,
             typed_array_proto,
             error_proto,
@@ -674,6 +678,13 @@ impl Runtime {
         if let Some(nf_id) = callee.as_native_fn() {
             return self.call_native(nf_id, realm, this_val, args);
         }
+        if let Some(obj_id) = callee.as_object() {
+            if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                return crate::builtins::proxy_reflect::proxy_apply(
+                    self, realm, obj_id, this_val, args,
+                );
+            }
+        }
         let Some(fn_id) = callee.as_function() else {
             return Err(VmError::TypeError("value is not callable".into()));
         };
@@ -893,6 +904,7 @@ impl Runtime {
                     while let Some(node) = tracer.gray_stack.pop() {
                         self.trace_one_node(node, &mut tracer);
                     }
+                    self.mark_ephemerons(&mut tracer);
                     self.gc_phase = GcPhase::Sweeping;
                 } else {
                     self.gc_phase = GcPhase::Marking(tracer);
@@ -909,6 +921,7 @@ impl Runtime {
                 while let Some(node) = tracer.gray_stack.pop() {
                     self.trace_one_node(node, &mut tracer);
                 }
+                self.mark_ephemerons(&mut tracer);
                 self.sweep_all();
                 self.gc_phase = GcPhase::Idle;
                 true
@@ -960,6 +973,8 @@ impl Runtime {
             tracer.mark_object(realm.regexp_proto);
             tracer.mark_object(realm.map_proto);
             tracer.mark_object(realm.set_proto);
+            tracer.mark_object(realm.weak_map_proto);
+            tracer.mark_object(realm.weak_set_proto);
             tracer.mark_object(realm.array_buffer_proto);
             tracer.mark_object(realm.typed_array_proto);
             tracer.mark_object(realm.error_proto);
@@ -1188,6 +1203,15 @@ impl Runtime {
                             tracer.mark_value(v);
                         }
                     }
+                    ExoticData::WeakMap(_) | ExoticData::WeakSet(_) => {
+                        // Weak keys are handled by mark_ephemerons() and pruned in sweep_all().
+                    }
+                    ExoticData::Proxy {
+                        target, handler, ..
+                    } => {
+                        tracer.mark_value(*target);
+                        tracer.mark_value(*handler);
+                    }
                     ExoticData::ArrayBuffer(buf_id) => {
                         tracer.mark_buffer(*buf_id);
                     }
@@ -1226,7 +1250,124 @@ impl Runtime {
         }
     }
 
+    fn is_node_white(&self, node: GcNode) -> bool {
+        match node {
+            GcNode::Object(id) => {
+                self.heap.objects.is_live(id.0)
+                    && self.heap.objects.color(id.0) == MarkColor::White
+            }
+            GcNode::Array(id) => {
+                self.heap.arrays.is_live(id.0) && self.heap.arrays.color(id.0) == MarkColor::White
+            }
+            GcNode::Function(id) => {
+                self.heap.functions.is_live(id.0)
+                    && self.heap.functions.color(id.0) == MarkColor::White
+            }
+            GcNode::Upvalue(id) => {
+                self.heap.upvalues.is_live(id.0)
+                    && self.heap.upvalues.color(id.0) == MarkColor::White
+            }
+            GcNode::String(id) => {
+                self.heap.strings.is_live(id.0)
+                    && self.heap.strings.color(id.0) == MarkColor::White
+            }
+            GcNode::HostObject(id) => {
+                self.heap.host_objects.is_live(id.0)
+                    && self.heap.host_objects.color(id.0) == MarkColor::White
+            }
+            GcNode::Accessor(id) => {
+                self.heap.accessors.is_live(id.0)
+                    && self.heap.accessors.color(id.0) == MarkColor::White
+            }
+            GcNode::Exotic(id) => {
+                self.heap.exotics.is_live(id.0)
+                    && self.heap.exotics.color(id.0) == MarkColor::White
+            }
+            GcNode::AsyncFrame(id) => {
+                self.heap.async_frames.is_live(id.0)
+                    && self.heap.async_frames.color(id.0) == MarkColor::White
+            }
+            GcNode::Buffer(id) => {
+                self.heap.buffers.is_live(id.0)
+                    && self.heap.buffers.color(id.0) == MarkColor::White
+            }
+        }
+    }
+
+    fn mark_ephemerons(&mut self, tracer: &mut Tracer) {
+        let live_exotics: Vec<u32> = self.heap.exotics.iter_live_ids().collect();
+        loop {
+            let mut marked_any = false;
+            for &ex_id in &live_exotics {
+                if self.heap.exotics.color(ex_id) != MarkColor::Black {
+                    continue;
+                }
+                let pairs = match self.heap.exotics.get(ex_id) {
+                    ExoticData::WeakMap(entries) => entries.clone(),
+                    _ => continue,
+                };
+                for (k, v) in pairs {
+                    if self.heap.objects.is_live(k.0)
+                        && self.heap.objects.color(k.0) == MarkColor::Black
+                    {
+                        tracer.mark_value(v);
+                        while let Some(node) = tracer.gray_stack.pop() {
+                            if self.is_node_white(node) {
+                                marked_any = true;
+                                self.trace_one_node(node, tracer);
+                            }
+                        }
+                    }
+                }
+            }
+            if !marked_any {
+                break;
+            }
+        }
+    }
+
     fn sweep_all(&mut self) {
+        // Prune dead weak keys before sweeping objects so colors are still accurate.
+        let live_exotics: Vec<u32> = self.heap.exotics.iter_live_ids().collect();
+        for ex_id in live_exotics {
+            let dead_obj = |heap: &Heap, id: ObjectId| -> bool {
+                !heap.objects.is_live(id.0) || heap.objects.color(id.0) == MarkColor::White
+            };
+            let is_weak = matches!(
+                self.heap.exotics.get(ex_id),
+                ExoticData::WeakMap(_) | ExoticData::WeakSet(_)
+            );
+            if !is_weak {
+                continue;
+            }
+            let alive_map: Option<Vec<(ObjectId, JsValue)>> = match self.heap.exotics.get(ex_id) {
+                ExoticData::WeakMap(entries) => Some(
+                    entries
+                        .iter()
+                        .copied()
+                        .filter(|&(k, _)| !dead_obj(&self.heap, k))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            if let Some(filtered) = alive_map {
+                *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakMap(filtered);
+                continue;
+            }
+            let alive_set: Option<Vec<ObjectId>> = match self.heap.exotics.get(ex_id) {
+                ExoticData::WeakSet(keys) => Some(
+                    keys.iter()
+                        .copied()
+                        .filter(|&k| !dead_obj(&self.heap, k))
+                        .collect(),
+                ),
+                _ => None,
+            };
+            if let Some(filtered) = alive_set {
+                *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakSet(filtered);
+            }
+        }
+
         self.heap.objects.sweep_white();
         self.heap.prop_slots.sweep_white();
         self.heap.accessors.sweep_white();
@@ -1245,12 +1386,79 @@ impl Runtime {
         self.heap.gc_threshold = (self.heap.total_live_allocations() * 2).max(2048);
     }
 
+    pub fn to_primitive(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+        hint: &str,
+    ) -> Result<JsValue, VmError> {
+        let Some(obj_id) = val.as_object() else {
+            return Ok(val);
+        };
+        let root = self.push_root(val);
+        let to_prim_key = PropKey::Symbol(SymbolId::TO_PRIMITIVE);
+        let method = self.get_object_prop_with_getter(realm, obj_id, to_prim_key)?;
+        if !method.is_nullish() {
+            if !method.is_function() {
+                self.pop_roots(root);
+                return Err(VmError::TypeError("@@toPrimitive is not a function".into()));
+            }
+            let hint_val = self.alloc_string_value(hint);
+            let res = self.call_value(realm, method, val, &[hint_val])?;
+            self.pop_roots(root);
+            if res.is_object() || res.is_array() || res.is_function() {
+                return Err(VmError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return Ok(res);
+        }
+        let is_date = {
+            let ex = self.heap.objects.get(obj_id.0).exotic;
+            ex != ObjectRecord::NO_EXOTIC && matches!(self.heap.exotics.get(ex), ExoticData::Date(_))
+        };
+        let order = if hint == "string" || (hint == "default" && is_date) {
+            [AtomId::TO_STRING, AtomId::VALUE_OF]
+        } else {
+            [AtomId::VALUE_OF, AtomId::TO_STRING]
+        };
+        for m_atom in order {
+            let m = self.get_object_prop_with_getter(realm, obj_id, m_atom.into())?;
+            if m.is_function() {
+                let res = self.call_value(realm, m, val, &[])?;
+                if !res.is_object() && !res.is_array() && !res.is_function() {
+                    self.pop_roots(root);
+                    return Ok(res);
+                }
+            }
+        }
+        self.pop_roots(root);
+        Err(VmError::TypeError(
+            "Cannot convert object to primitive value".into(),
+        ))
+    }
+
     pub fn get_object_prop_with_getter(
         &mut self,
         realm: RealmId,
         obj_id: ObjectId,
         key: PropKey,
     ) -> Result<JsValue, VmError> {
+        self.get_object_prop_with_receiver(realm, obj_id, JsValue::from_object(obj_id), key)
+    }
+
+    pub fn get_object_prop_with_receiver(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        receiver: JsValue,
+        key: PropKey,
+    ) -> Result<JsValue, VmError> {
+        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+            return crate::builtins::proxy_reflect::proxy_get(
+                self, realm, obj_id, key, receiver,
+            );
+        }
         let Some((val, flags)) = self.heap.lookup_property_entry(obj_id, key) else {
             return Ok(JsValue::UNDEFINED);
         };
@@ -1260,7 +1468,7 @@ impl Runtime {
                 .map(|id| self.heap.accessors.get(id.0).getter)
                 .unwrap_or(JsValue::UNDEFINED);
             if getter.is_function() {
-                return self.call_value(realm, getter, JsValue::from_object(obj_id), &[]);
+                return self.call_value(realm, getter, receiver, &[]);
             }
             return Ok(JsValue::UNDEFINED);
         }
@@ -1274,6 +1482,17 @@ impl Runtime {
         key: PropKey,
         value: JsValue,
     ) -> Result<(), VmError> {
+        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+            let _ = crate::builtins::proxy_reflect::proxy_set(
+                self,
+                realm,
+                obj_id,
+                key,
+                value,
+                JsValue::from_object(obj_id),
+            )?;
+            return Ok(());
+        }
         if let Some((existing, flags)) = self.heap.lookup_property_entry(obj_id, key) {
             if flags.is_accessor() {
                 let setter = existing
@@ -1414,6 +1633,18 @@ impl Runtime {
             }
             let v = self.call_native(nf_id, realm, this_val, &args)?;
             return Ok(Some(v));
+        }
+        if let Some(obj_id) = callee.as_object() {
+            if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                let v = if is_construct {
+                    crate::builtins::proxy_reflect::proxy_construct(self, realm, obj_id, &args)?
+                } else {
+                    crate::builtins::proxy_reflect::proxy_apply(
+                        self, realm, obj_id, this_val, &args,
+                    )?
+                };
+                return Ok(Some(v));
+            }
         }
         let Some(fn_id) = callee.as_function() else {
             return Err(VmError::TypeError(if is_construct {
@@ -1620,8 +1851,14 @@ impl Runtime {
                     self.regs[reg_base + a] = JsValue::from_function(fn_id);
                 }
                 OpCode::Add => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "default"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "default"));
+                    }
                     if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
                         let sum = (x as i64) + (y as i64);
                         if let Ok(i) = i32::try_from(sum) {
@@ -1643,24 +1880,48 @@ impl Runtime {
                     }
                 }
                 OpCode::Sub => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = numeric_sub(lhs, rhs);
                 }
                 OpCode::Mul => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = numeric_mul(lhs, rhs);
                 }
                 OpCode::Div => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     let res = to_number_strict(self, lhs) / to_number_strict(self, rhs);
                     self.regs[reg_base + a] = JsValue::from_number(res);
                 }
                 OpCode::Mod => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
                         if y != 0 && !(x == i32::MIN && y == -1) {
                             self.regs[reg_base + a] = JsValue::from_int32(x % y);
@@ -1674,12 +1935,23 @@ impl Runtime {
                     }
                 }
                 OpCode::Pow => {
-                    let lhs = to_number_strict(self, self.regs[reg_base + inst.b() as usize]);
-                    let rhs = to_number_strict(self, self.regs[reg_base + inst.c() as usize]);
+                    let mut lv = self.regs[reg_base + inst.b() as usize];
+                    let mut rv = self.regs[reg_base + inst.c() as usize];
+                    if lv.is_object() {
+                        lv = try_vm!(realm, self.to_primitive(realm, lv, "number"));
+                    }
+                    if rv.is_object() {
+                        rv = try_vm!(realm, self.to_primitive(realm, rv, "number"));
+                    }
+                    let lhs = to_number_strict(self, lv);
+                    let rhs = to_number_strict(self, rv);
                     self.regs[reg_base + a] = JsValue::from_number(lhs.powf(rhs));
                 }
                 OpCode::Neg => {
-                    let v = self.regs[reg_base + inst.b() as usize];
+                    let mut v = self.regs[reg_base + inst.b() as usize];
+                    if v.is_object() {
+                        v = try_vm!(realm, self.to_primitive(realm, v, "number"));
+                    }
                     if let Some(i) = v.as_int32() {
                         if i != 0 && i != i32::MIN {
                             self.regs[reg_base + a] = JsValue::from_int32(-i);
@@ -1692,12 +1964,23 @@ impl Runtime {
                 }
                 OpCode::ToNumber => {
                     let v = self.regs[reg_base + inst.b() as usize];
-                    self.regs[reg_base + a] = JsValue::from_number(to_number_strict(self, v));
+                    let prim = if v.is_object() {
+                        try_vm!(realm, self.to_primitive(realm, v, "number"))
+                    } else {
+                        v
+                    };
+                    self.regs[reg_base + a] = JsValue::from_number(to_number_strict(self, prim));
                 }
                 OpCode::ToString => {
-                    let s = self.format_value(self.regs[reg_base + inst.b() as usize]);
-                    let v = self.alloc_string_value(&s);
-                    self.regs[reg_base + a] = v;
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    let prim = if v.is_object() {
+                        try_vm!(realm, self.to_primitive(realm, v, "string"))
+                    } else {
+                        v
+                    };
+                    let s = self.format_value(prim);
+                    let out = self.alloc_string_value(&s);
+                    self.regs[reg_base + a] = out;
                 }
                 OpCode::Not => {
                     let v = self.regs[reg_base + inst.b() as usize];
@@ -1765,23 +2048,47 @@ impl Runtime {
                     self.regs[reg_base + a] = JsValue::from_bool(!self.abstract_eq(lhs, rhs));
                 }
                 OpCode::Lt => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(lhs, rhs));
                 }
                 OpCode::Le => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(lhs, rhs));
                 }
                 OpCode::Gt => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(rhs, lhs));
                 }
                 OpCode::Ge => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_object() {
+                        lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
+                    }
+                    if rhs.is_object() {
+                        rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(rhs, lhs));
                 }
                 OpCode::In => {
@@ -1789,7 +2096,14 @@ impl Runtime {
                     let obj_val = self.regs[reg_base + inst.c() as usize];
                     let key = self.value_to_prop_key(key_val);
                     let found = if let Some(obj_id) = obj_val.as_object() {
-                        self.heap.has_property(obj_id, key)
+                        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                            try_vm!(
+                                realm,
+                                crate::builtins::proxy_reflect::proxy_has(self, realm, obj_id, key)
+                            )
+                        } else {
+                            self.heap.has_property(obj_id, key)
+                        }
                     } else if let Some(host_id) = obj_val.as_host_object() {
                         let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
                         let root_mark = self.push_root(obj_val);
@@ -1918,7 +2232,19 @@ impl Runtime {
                     };
                     let obj_val = self.regs[reg_base + a];
                     let ok = if let Some(obj_id) = obj_val.as_object() {
-                        self.heap.delete_own_property(obj_id, key.into())
+                        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                            try_vm!(
+                                realm,
+                                crate::builtins::proxy_reflect::proxy_delete(
+                                    self,
+                                    realm,
+                                    obj_id,
+                                    key.into()
+                                )
+                            )
+                        } else {
+                            self.heap.delete_own_property(obj_id, key.into())
+                        }
                     } else {
                         true
                     };
@@ -1929,7 +2255,16 @@ impl Runtime {
                     let key_val = self.regs[reg_base + inst.c() as usize];
                     let ok = if let Some(obj_id) = obj_val.as_object() {
                         let key = self.value_to_prop_key(key_val);
-                        self.heap.delete_own_property(obj_id, key)
+                        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                            try_vm!(
+                                realm,
+                                crate::builtins::proxy_reflect::proxy_delete(
+                                    self, realm, obj_id, key
+                                )
+                            )
+                        } else {
+                            self.heap.delete_own_property(obj_id, key)
+                        }
                     } else {
                         true
                     };
@@ -2443,6 +2778,13 @@ impl Runtime {
         let pk: PropKey = key.into();
         if let Some(obj_id) = obj_val.as_object() {
             let rec = *self.heap.objects.get(obj_id.0);
+            if rec.exotic != ObjectRecord::NO_EXOTIC {
+                if let ExoticData::Proxy { .. } = self.heap.exotics.get(rec.exotic) {
+                    return crate::builtins::proxy_reflect::proxy_get(
+                        self, realm, obj_id, pk, obj_val,
+                    );
+                }
+            }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
                 self.heap.ic_hits += 1;
                 return Ok(self.heap.prop_slots.get(rec.slots.0).values[offset as usize]);
@@ -2463,24 +2805,24 @@ impl Runtime {
                 ))
             } else {
                 let arr_proto = self.realms[realm.0 as usize].array_proto;
-                self.get_object_prop_with_getter(realm, arr_proto, pk)
+                self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk)
             }
         } else if obj_val.is_string() {
             if key == AtomId::LENGTH {
                 Ok(JsValue::from_int32(self.string_len_utf16(obj_val) as i32))
             } else {
                 let str_proto = self.realms[realm.0 as usize].string_proto;
-                self.get_object_prop_with_getter(realm, str_proto, pk)
+                self.get_object_prop_with_receiver(realm, str_proto, obj_val, pk)
             }
         } else if obj_val.is_number() {
             let num_proto = self.realms[realm.0 as usize].number_proto;
-            self.get_object_prop_with_getter(realm, num_proto, pk)
+            self.get_object_prop_with_receiver(realm, num_proto, obj_val, pk)
         } else if obj_val.is_bool() {
             let bool_proto = self.realms[realm.0 as usize].boolean_proto;
-            self.get_object_prop_with_getter(realm, bool_proto, pk)
+            self.get_object_prop_with_receiver(realm, bool_proto, obj_val, pk)
         } else if obj_val.is_symbol() {
             let sym_proto = self.realms[realm.0 as usize].symbol_proto;
-            self.get_object_prop_with_getter(realm, sym_proto, pk)
+            self.get_object_prop_with_receiver(realm, sym_proto, obj_val, pk)
         } else if let Some(fn_id) = obj_val.as_function() {
             if key == AtomId::PROTOTYPE {
                 let obj_proto = self.realms[realm.0 as usize].object_proto;
@@ -2489,7 +2831,7 @@ impl Runtime {
             }
             if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
                 if self.heap.has_property(backing, pk) {
-                    return self.get_object_prop_with_getter(realm, backing, pk);
+                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
                 }
             }
             if key == AtomId::NAME {
@@ -2506,11 +2848,11 @@ impl Runtime {
                 return Ok(JsValue::from_int32(count));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;
-            self.get_object_prop_with_getter(realm, fn_proto, pk)
+            self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
             if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
                 if self.heap.has_property(backing, pk) {
-                    return self.get_object_prop_with_getter(realm, backing, pk);
+                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
                 }
             }
             if key == AtomId::NAME {
@@ -2524,7 +2866,7 @@ impl Runtime {
                 return Ok(JsValue::from_int32(0));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;
-            self.get_object_prop_with_getter(realm, fn_proto, pk)
+            self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk)
         } else if let Some(host_id) = obj_val.as_host_object() {
             self.host_get_prop(realm, host_id, pk)
         } else if obj_val.is_nullish() {
@@ -2549,6 +2891,14 @@ impl Runtime {
         let pk: PropKey = key.into();
         if let Some(obj_id) = obj_val.as_object() {
             let rec = *self.heap.objects.get(obj_id.0);
+            if rec.exotic != ObjectRecord::NO_EXOTIC {
+                if let ExoticData::Proxy { .. } = self.heap.exotics.get(rec.exotic) {
+                    let _ = crate::builtins::proxy_reflect::proxy_set(
+                        self, realm, obj_id, pk, val, obj_val,
+                    )?;
+                    return Ok(());
+                }
+            }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
                 self.heap.ic_hits += 1;
                 self.heap.write_barrier(val);
@@ -2634,7 +2984,7 @@ impl Runtime {
                 ));
             }
             let arr_proto = self.realms[realm.0 as usize].array_proto;
-            return self.get_object_prop_with_getter(realm, arr_proto, key);
+            return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, key);
         }
         if let Some(obj_id) = obj_val.as_object() {
             if let Some(rec) = crate::builtins::typed_array::get_typed_array(self, obj_id) {
@@ -2666,7 +3016,7 @@ impl Runtime {
             }
             let key = self.value_to_prop_key(key_val);
             let str_proto = self.realms[realm.0 as usize].string_proto;
-            return self.get_object_prop_with_getter(realm, str_proto, key);
+            return self.get_object_prop_with_receiver(realm, str_proto, obj_val, key);
         }
         if let Some(host_id) = obj_val.as_host_object() {
             let key = self.value_to_prop_key(key_val);
@@ -3058,6 +3408,9 @@ impl Runtime {
                     ExoticData::RegExp(re) => return format!("/{}/{}", re.pattern, re.flags),
                     ExoticData::Map(_) => return "[object Map]".into(),
                     ExoticData::Set(_) => return "[object Set]".into(),
+                    ExoticData::WeakMap(_) => return "[object WeakMap]".into(),
+                    ExoticData::WeakSet(_) => return "[object WeakSet]".into(),
+                    ExoticData::Proxy { .. } => return "[object Object]".into(),
                     ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
                     ExoticData::TypedArray(ta) => {
                         let mut parts = Vec::with_capacity(ta.length);

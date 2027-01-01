@@ -52,6 +52,13 @@ pub enum ExoticData {
     RegExp(Box<CompiledRegExp>),
     Map(MapRecord),
     Set(SetRecord),
+    WeakMap(Vec<(ObjectId, JsValue)>),
+    WeakSet(Vec<ObjectId>),
+    Proxy {
+        target: JsValue,
+        handler: JsValue,
+        revoked: bool,
+    },
     ArrayBuffer(BufferId),
     TypedArray(TypedArrayRecord),
 }
@@ -179,6 +186,18 @@ impl Heap {
             },
             SymbolEntry {
                 description: Some(AtomId::TO_STRING_TAG),
+                registry_key: None,
+            },
+            SymbolEntry {
+                description: Some(AtomId::TO_PRIMITIVE),
+                registry_key: None,
+            },
+            SymbolEntry {
+                description: Some(AtomId::HAS_INSTANCE),
+                registry_key: None,
+            },
+            SymbolEntry {
+                description: Some(AtomId::IS_CONCAT_SPREADABLE),
                 registry_key: None,
             },
         ];
@@ -562,6 +581,52 @@ impl Heap {
     pub fn is_frozen(&self, obj_id: ObjectId) -> bool {
         let shape = self.objects.get(obj_id.0).shape;
         self.shapes.is_frozen(shape)
+    }
+
+    pub fn prevent_extensions(&mut self, obj_id: ObjectId) {
+        let shape = self.objects.get(obj_id.0).shape;
+        let next = self.shapes.prevent_extensions_shape(shape);
+        self.objects.get_mut(obj_id.0).shape = next;
+    }
+
+    pub fn is_extensible(&self, obj_id: ObjectId) -> bool {
+        let shape = self.objects.get(obj_id.0).shape;
+        self.shapes.is_extensible(shape)
+    }
+
+    pub fn seal_object(&mut self, obj_id: ObjectId) {
+        let shape = self.objects.get(obj_id.0).shape;
+        let sealed = self.shapes.seal_shape(shape);
+        self.objects.get_mut(obj_id.0).shape = sealed;
+    }
+
+    pub fn is_sealed(&self, obj_id: ObjectId) -> bool {
+        let shape = self.objects.get(obj_id.0).shape;
+        self.shapes.is_sealed(shape)
+    }
+
+    pub fn own_all_atoms(&self, obj_id: ObjectId) -> Vec<AtomId> {
+        let rec = self.objects.get(obj_id.0);
+        let shape = self.shapes.get(rec.shape);
+        let mut out = Vec::new();
+        for e in &shape.entries {
+            if let PropKey::Atom(a) = e.key {
+                out.push(a);
+            }
+        }
+        out
+    }
+
+    pub fn own_symbol_keys(&self, obj_id: ObjectId) -> Vec<SymbolId> {
+        let rec = self.objects.get(obj_id.0);
+        let shape = self.shapes.get(rec.shape);
+        let mut out = Vec::new();
+        for e in &shape.entries {
+            if let PropKey::Symbol(s) = e.key {
+                out.push(s);
+            }
+        }
+        out
     }
 
     pub fn own_enumerable_atoms(&self, obj_id: ObjectId) -> Vec<AtomId> {

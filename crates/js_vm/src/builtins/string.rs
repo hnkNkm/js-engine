@@ -70,11 +70,16 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, name, ctor_val);
 }
 
-fn ctor_string(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    let s = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
+fn ctor_string(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let Some(&first) = args.first() else {
+        return Ok(JsValue::EMPTY_STR);
+    };
+    let prim = if first.is_object() {
+        rt.to_primitive(realm, first, "string")?
+    } else {
+        first
+    };
+    let s = rt.format_value(prim);
     Ok(rt.alloc_string_value(&s))
 }
 

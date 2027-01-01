@@ -10,6 +10,8 @@ use crate::vm::Runtime;
 pub fn install(rt: &mut Runtime, realm: RealmId) {
     let obj_proto = rt.realms[realm.0 as usize].object_proto;
     define_method(rt, obj_proto, "hasOwnProperty", proto_has_own_property);
+    define_method(rt, obj_proto, "propertyIsEnumerable", proto_property_is_enumerable);
+    define_method(rt, obj_proto, "isPrototypeOf", proto_is_prototype_of);
     define_method(rt, obj_proto, "toString", proto_to_string);
     define_method(rt, obj_proto, "valueOf", proto_value_of);
 
@@ -33,8 +35,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "keys", object_keys);
     define_method(rt, backing, "values", object_values);
     define_method(rt, backing, "entries", object_entries);
+    define_method(rt, backing, "fromEntries", object_from_entries);
     define_method(rt, backing, "assign", object_assign);
     define_method(rt, backing, "defineProperty", object_define_property);
+    define_method(rt, backing, "defineProperties", object_define_properties);
+    define_method(rt, backing, "getOwnPropertyNames", object_get_own_property_names);
+    define_method(rt, backing, "getOwnPropertySymbols", object_get_own_property_symbols);
     define_method(
         rt,
         backing,
@@ -45,6 +51,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "setPrototypeOf", object_set_prototype_of);
     define_method(rt, backing, "freeze", object_freeze);
     define_method(rt, backing, "isFrozen", object_is_frozen);
+    define_method(rt, backing, "seal", object_seal);
+    define_method(rt, backing, "isSealed", object_is_sealed);
+    define_method(rt, backing, "preventExtensions", object_prevent_extensions);
+    define_method(rt, backing, "isExtensible", object_is_extensible);
     define_method(rt, backing, "is", object_is);
     define_method(rt, backing, "hasOwn", object_has_own);
 
@@ -87,15 +97,43 @@ fn proto_has_own_property(
 
 fn proto_to_string(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let label = if this.is_undefined() {
-        "[object Undefined]"
-    } else if this.is_null() {
-        "[object Null]"
-    } else if this.is_array() {
+    if this.is_undefined() {
+        return Ok(rt.alloc_string_value("[object Undefined]"));
+    }
+    if this.is_null() {
+        return Ok(rt.alloc_string_value("[object Null]"));
+    }
+    if let Some(obj_id) = this.as_object() {
+        let tag_key = PropKey::Symbol(crate::arena::SymbolId::TO_STRING_TAG);
+        let tag_val = rt.get_object_prop_with_getter(realm, obj_id, tag_key)?;
+        if tag_val.is_string() {
+            let s = rt.format_value(tag_val);
+            return Ok(rt.alloc_string_value(&format!("[object {s}]")));
+        }
+        let ex = rt.heap.objects.get(obj_id.0).exotic;
+        if ex != crate::heap::ObjectRecord::NO_EXOTIC {
+            let label = match rt.heap.exotics.get(ex) {
+                crate::heap::ExoticData::Error { .. } => "[object Error]",
+                crate::heap::ExoticData::Date(_) => "[object Date]",
+                crate::heap::ExoticData::Promise(_) => "[object Promise]",
+                crate::heap::ExoticData::RegExp(_) => "[object RegExp]",
+                crate::heap::ExoticData::Map(_) => "[object Map]",
+                crate::heap::ExoticData::Set(_) => "[object Set]",
+                crate::heap::ExoticData::WeakMap(_) => "[object WeakMap]",
+                crate::heap::ExoticData::WeakSet(_) => "[object WeakSet]",
+                crate::heap::ExoticData::ArrayBuffer(_) => "[object ArrayBuffer]",
+                crate::heap::ExoticData::TypedArray(_) => "[object TypedArray]",
+                crate::heap::ExoticData::Proxy { .. } => "[object Object]",
+            };
+            return Ok(rt.alloc_string_value(label));
+        }
+        return Ok(rt.alloc_string_value("[object Object]"));
+    }
+    let label = if this.is_array() {
         "[object Array]"
     } else if this.is_function() {
         "[object Function]"
@@ -105,10 +143,63 @@ fn proto_to_string(
         "[object Number]"
     } else if this.is_bool() {
         "[object Boolean]"
+    } else if this.is_symbol() {
+        "[object Symbol]"
     } else {
         "[object Object]"
     };
     Ok(rt.alloc_string_value(label))
+}
+
+fn proto_property_is_enumerable(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let key = rt.value_to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    if let Some(obj_id) = this.as_object() {
+        let shape = rt.heap.objects.get(obj_id.0).shape;
+        if let Some(entry) = rt.heap.shapes.lookup_entry(shape, key) {
+            return Ok(JsValue::from_bool(entry.flags.is_enumerable()));
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn proto_is_prototype_of(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(proto_id) = this.as_object() else {
+        return Ok(JsValue::FALSE);
+    };
+    let Some(target_id) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let mut cur = rt
+        .heap
+        .shapes
+        .get(rt.heap.objects.get(target_id.0).shape)
+        .prototype;
+    let mut hops = 0usize;
+    while let Some(id) = cur {
+        if id == proto_id {
+            return Ok(JsValue::TRUE);
+        }
+        if hops > 1024 {
+            break;
+        }
+        cur = rt
+            .heap
+            .shapes
+            .get(rt.heap.objects.get(id.0).shape)
+            .prototype;
+        hops += 1;
+    }
+    Ok(JsValue::FALSE)
 }
 
 fn proto_value_of(
@@ -142,13 +233,22 @@ fn object_create(
 
 fn object_keys(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut keys = Vec::new();
     if let Some(obj) = target.as_object() {
+        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
+            let all = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj)?;
+            for k in all {
+                if !k.is_symbol() {
+                    keys.push(k);
+                }
+            }
+            return Ok(JsValue::from_array(rt.heap.alloc_array(keys)));
+        }
         let atoms = rt.heap.own_enumerable_atoms(obj);
         for a in atoms {
             let s = rt.atoms.get(a).to_string();
@@ -174,6 +274,16 @@ fn object_values(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut values = Vec::new();
     if let Some(obj) = target.as_object() {
+        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
+            let all = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj)?;
+            for k in all {
+                if !k.is_symbol() {
+                    let key = rt.value_to_prop_key(k);
+                    values.push(rt.get_object_prop_with_getter(realm, obj, key)?);
+                }
+            }
+            return Ok(JsValue::from_array(rt.heap.alloc_array(values)));
+        }
         let atoms = rt.heap.own_enumerable_atoms(obj);
         let root_mark = rt.push_root(target);
         for a in atoms {
@@ -198,6 +308,20 @@ fn object_entries(
     let mut entries = Vec::new();
     let root_mark = rt.push_root(target);
     if let Some(obj) = target.as_object() {
+        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
+            let all = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj)?;
+            for k in all {
+                if !k.is_symbol() {
+                    let key = rt.value_to_prop_key(k);
+                    let v = rt.get_object_prop_with_getter(realm, obj, key)?;
+                    let pair = JsValue::from_array(rt.heap.alloc_array(vec![k, v]));
+                    rt.push_root(pair);
+                    entries.push(pair);
+                }
+            }
+            rt.pop_roots(root_mark);
+            return Ok(JsValue::from_array(rt.heap.alloc_array(entries)));
+        }
         let atoms = rt.heap.own_enumerable_atoms(obj);
         for a in atoms {
             let ks = rt.atoms.get(a).to_string();
@@ -349,6 +473,9 @@ fn object_get_prototype_of(
 ) -> Result<JsValue, VmError> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
+        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
+            return crate::builtins::proxy_reflect::proxy_get_proto(rt, realm, obj);
+        }
         let shape = rt.heap.objects.get(obj.0).shape;
         return Ok(rt
             .heap
@@ -377,11 +504,18 @@ fn object_set_prototype_of(
     let Some(target) = target_val.as_object() else {
         return Err(VmError::TypeError("Object.setPrototypeOf called on non-object".into()));
     };
-    let proto = match args.get(1).copied().unwrap_or(JsValue::NULL) {
-        v if v.is_null() => None,
-        v if v.is_object() => v.as_object(),
-        _ => return Err(VmError::TypeError("prototype must be an object or null".into())),
-    };
+    let proto_val = args.get(1).copied().unwrap_or(JsValue::NULL);
+    if !proto_val.is_null() && !proto_val.is_object() {
+        return Err(VmError::TypeError("prototype must be an object or null".into()));
+    }
+    if crate::builtins::proxy_reflect::get_proxy(rt, target).is_some() {
+        let ok = crate::builtins::proxy_reflect::proxy_set_proto(rt, _realm, target, proto_val)?;
+        if !ok {
+            return Err(VmError::TypeError("setPrototypeOf trap returned false".into()));
+        }
+        return Ok(target_val);
+    }
+    let proto = proto_val.as_object();
     let cur_shape = rt.heap.objects.get(target.0).shape;
     let next_shape = rt.heap.shapes.with_prototype(cur_shape, proto);
     rt.heap.objects.get_mut(target.0).shape = next_shape;
@@ -450,6 +584,147 @@ fn object_has_own(
         return Ok(JsValue::from_bool(
             rt.heap.shapes.lookup_entry(shape, key).is_some(),
         ));
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn object_from_entries(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let obj_proto = rt.realms[realm.0 as usize].object_proto;
+    let out = rt.heap.alloc_object(Some(obj_proto));
+    let out_val = JsValue::from_object(out);
+    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(arr_id) = src.as_array() {
+        let items = rt.heap.arrays.get(arr_id.0).elements.clone();
+        let root = rt.push_root(out_val);
+        for item in items {
+            if let Some(pair_id) = item.as_array() {
+                let els = rt.heap.arrays.get(pair_id.0).elements.clone();
+                let k = rt.value_to_prop_key(els.first().copied().unwrap_or(JsValue::UNDEFINED));
+                let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                rt.heap.set_own_property_key(out, k, v);
+            }
+        }
+        rt.pop_roots(root);
+    }
+    Ok(out_val)
+}
+
+fn object_define_properties(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let Some(props_obj) = args.get(1).copied().and_then(|v| v.as_object()) else {
+        return Err(VmError::TypeError("properties must be an object".into()));
+    };
+    let atoms = rt.heap.own_enumerable_atoms(props_obj);
+    let root = rt.push_root(target_val);
+    for a in atoms {
+        let desc = rt.get_object_prop_with_getter(realm, props_obj, a.into())?;
+        let key_s = rt.atoms.get(a).to_string();
+        let key_val = rt.alloc_string_value(&key_s);
+        object_define_property(rt, realm, JsValue::UNDEFINED, &[target_val, key_val, desc])?;
+    }
+    rt.pop_roots(root);
+    Ok(target_val)
+}
+
+fn object_get_own_property_names(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mut names = Vec::new();
+    if let Some(obj) = target.as_object() {
+        let atoms = rt.heap.own_all_atoms(obj);
+        for a in atoms {
+            let s = rt.atoms.get(a).to_string();
+            names.push(rt.alloc_string_value(&s));
+        }
+    } else if let Some(arr) = target.as_array() {
+        let len = rt.heap.arrays.get(arr.0).elements.len();
+        for i in 0..len {
+            let s = i.to_string();
+            names.push(rt.alloc_string_value(&s));
+        }
+        names.push(JsValue::try_from_inline_ascii("length").unwrap());
+    }
+    Ok(JsValue::from_array(rt.heap.alloc_array(names)))
+}
+
+fn object_get_own_property_symbols(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mut syms = Vec::new();
+    if let Some(obj) = target.as_object() {
+        for s in rt.heap.own_symbol_keys(obj) {
+            syms.push(JsValue::from_symbol(s));
+        }
+    }
+    Ok(JsValue::from_array(rt.heap.alloc_array(syms)))
+}
+
+fn object_seal(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(obj) = val.as_object() {
+        rt.heap.seal_object(obj);
+    }
+    Ok(val)
+}
+
+fn object_is_sealed(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(obj) = val.as_object() {
+        return Ok(JsValue::from_bool(rt.heap.is_sealed(obj)));
+    }
+    Ok(JsValue::TRUE)
+}
+
+fn object_prevent_extensions(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(obj) = val.as_object() {
+        rt.heap.prevent_extensions(obj);
+    }
+    Ok(val)
+}
+
+fn object_is_extensible(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(obj) = val.as_object() {
+        return Ok(JsValue::from_bool(rt.heap.is_extensible(obj)));
     }
     Ok(JsValue::FALSE)
 }

@@ -7,11 +7,13 @@ pub mod json;
 pub mod number_math;
 pub mod object;
 pub mod promise;
+pub mod proxy_reflect;
 pub mod regexp;
 pub mod string;
 pub mod symbol;
 pub mod typed_array;
 pub mod uri;
+pub mod weak;
 
 use js_common::AtomId;
 
@@ -69,6 +71,8 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
     promise::install(rt, realm);
     regexp::install(rt, realm);
     collections::install(rt, realm);
+    weak::install(rt, realm);
+    proxy_reflect::install(rt, realm);
     typed_array::install(rt, realm);
 }
 

@@ -47,6 +47,9 @@ pub struct SymbolId(pub u32);
 impl SymbolId {
     pub const ITERATOR: Self = Self(0);
     pub const TO_STRING_TAG: Self = Self(1);
+    pub const TO_PRIMITIVE: Self = Self(2);
+    pub const HAS_INSTANCE: Self = Self(3);
+    pub const IS_CONCAT_SPREADABLE: Self = Self(4);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -1,0 +1,232 @@
+use js_common::AtomId;
+
+use crate::arena::{ObjectId, RealmId};
+use crate::builtins::define_method;
+use crate::embedder::VmError;
+use crate::heap::{ExoticData, ObjectRecord};
+use crate::shape::PropertyFlags;
+use crate::value::JsValue;
+use crate::vm::Runtime;
+
+pub fn install(rt: &mut Runtime, realm: RealmId) {
+    let (obj_proto, wm_proto, ws_proto) = {
+        let r = &rt.realms[realm.0 as usize];
+        (r.object_proto, r.weak_map_proto, r.weak_set_proto)
+    };
+
+    // WeakMap
+    define_method(rt, wm_proto, "get", wm_get);
+    define_method(rt, wm_proto, "set", wm_set);
+    define_method(rt, wm_proto, "has", wm_has);
+    define_method(rt, wm_proto, "delete", wm_delete);
+    let wm_atom = rt.intern("WeakMap");
+    let wm_ctor = rt.heap.register_native_ctor(wm_atom, ctor_weak_map);
+    let wm_backing = rt.heap.ensure_native_backing_object(wm_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        wm_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(wm_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, wm_atom, JsValue::from_native_fn(wm_ctor));
+
+    // WeakSet
+    define_method(rt, ws_proto, "add", ws_add);
+    define_method(rt, ws_proto, "has", ws_has);
+    define_method(rt, ws_proto, "delete", ws_delete);
+    let ws_atom = rt.intern("WeakSet");
+    let ws_ctor = rt.heap.register_native_ctor(ws_atom, ctor_weak_set);
+    let ws_backing = rt.heap.ensure_native_backing_object(ws_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        ws_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(ws_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, ws_atom, JsValue::from_native_fn(ws_ctor));
+}
+
+fn require_object_key(val: JsValue) -> Result<ObjectId, VmError> {
+    val.as_object()
+        .ok_or_else(|| VmError::TypeError("Invalid value used as weak collection key".into()))
+}
+
+fn wm_exotic(rt: &Runtime, this: JsValue) -> Result<u32, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError("WeakMap method called on non-WeakMap".into()));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::WeakMap(_)) {
+        Ok(ex)
+    } else {
+        Err(VmError::TypeError("WeakMap method called on non-WeakMap".into()))
+    }
+}
+
+fn ws_exotic(rt: &Runtime, this: JsValue) -> Result<u32, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError("WeakSet method called on non-WeakSet".into()));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::WeakSet(_)) {
+        Ok(ex)
+    } else {
+        Err(VmError::TypeError("WeakSet method called on non-WeakSet".into()))
+    }
+}
+
+fn ctor_weak_map(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let proto = rt.realms[realm.0 as usize].weak_map_proto;
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::WeakMap(Vec::new()));
+    let wm_val = JsValue::from_object(obj);
+    if let Some(&init) = args.first() {
+        if let Some(arr_id) = init.as_array() {
+            let items = rt.heap.arrays.get(arr_id.0).elements.clone();
+            let root = rt.push_root(wm_val);
+            for item in items {
+                if let Some(pair) = item.as_array() {
+                    let els = rt.heap.arrays.get(pair.0).elements.clone();
+                    let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
+                    let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                    wm_set(rt, realm, wm_val, &[k, v])?;
+                }
+            }
+            rt.pop_roots(root);
+        }
+    }
+    Ok(wm_val)
+}
+
+fn wm_get(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = wm_exotic(rt, this)?;
+    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    if let ExoticData::WeakMap(entries) = rt.heap.exotics.get(ex) {
+        for &(ek, ev) in entries {
+            if ek == key {
+                return Ok(ev);
+            }
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn wm_set(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = wm_exotic(rt, this)?;
+    let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    rt.heap.write_barrier(val);
+    if let ExoticData::WeakMap(entries) = rt.heap.exotics.get_mut(ex) {
+        if let Some(entry) = entries.iter_mut().find(|(ek, _)| *ek == key) {
+            entry.1 = val;
+        } else {
+            entries.push((key, val));
+        }
+    }
+    Ok(this)
+}
+
+fn wm_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = wm_exotic(rt, this)?;
+    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let found = match rt.heap.exotics.get(ex) {
+        ExoticData::WeakMap(entries) => entries.iter().any(|&(ek, _)| ek == key),
+        _ => false,
+    };
+    Ok(JsValue::from_bool(found))
+}
+
+fn wm_delete(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = wm_exotic(rt, this)?;
+    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let removed = match rt.heap.exotics.get_mut(ex) {
+        ExoticData::WeakMap(entries) => {
+            if let Some(i) = entries.iter().position(|&(ek, _)| ek == key) {
+                entries.remove(i);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    Ok(JsValue::from_bool(removed))
+}
+
+fn ctor_weak_set(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let proto = rt.realms[realm.0 as usize].weak_set_proto;
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::WeakSet(Vec::new()));
+    let ws_val = JsValue::from_object(obj);
+    if let Some(&init) = args.first() {
+        if let Some(arr_id) = init.as_array() {
+            let items = rt.heap.arrays.get(arr_id.0).elements.clone();
+            let root = rt.push_root(ws_val);
+            for item in items {
+                ws_add(rt, realm, ws_val, &[item])?;
+            }
+            rt.pop_roots(root);
+        }
+    }
+    Ok(ws_val)
+}
+
+fn ws_add(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = ws_exotic(rt, this)?;
+    let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    if let ExoticData::WeakSet(keys) = rt.heap.exotics.get_mut(ex) {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(this)
+}
+
+fn ws_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = ws_exotic(rt, this)?;
+    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let found = match rt.heap.exotics.get(ex) {
+        ExoticData::WeakSet(keys) => keys.contains(&key),
+        _ => false,
+    };
+    Ok(JsValue::from_bool(found))
+}
+
+fn ws_delete(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = ws_exotic(rt, this)?;
+    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let removed = match rt.heap.exotics.get_mut(ex) {
+        ExoticData::WeakSet(keys) => {
+            if let Some(i) = keys.iter().position(|&k| k == key) {
+                keys.remove(i);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    Ok(JsValue::from_bool(removed))
+}

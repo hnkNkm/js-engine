@@ -139,12 +139,16 @@ pub fn to_number_strict(rt: &Runtime, v: JsValue) -> f64 {
     }
 }
 
-fn ctor_number(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    let n = args
-        .first()
-        .map(|&v| to_number_strict(rt, v))
-        .unwrap_or(0.0);
-    Ok(JsValue::from_number(n))
+fn ctor_number(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let Some(&first) = args.first() else {
+        return Ok(JsValue::from_int32(0));
+    };
+    let prim = if first.is_object() {
+        rt.to_primitive(realm, first, "number")?
+    } else {
+        first
+    };
+    Ok(JsValue::from_number(to_number_strict(rt, prim)))
 }
 
 fn ctor_boolean(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
