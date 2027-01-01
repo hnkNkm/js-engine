@@ -336,6 +336,7 @@ impl Heap {
         }
         let obj = self.alloc_object(None);
         self.arrays.get_mut(arr_id.0).props = Some(obj);
+        self.write_barrier(JsValue::from_object(obj));
         obj
     }
 
@@ -459,6 +460,7 @@ impl Heap {
         }
         let obj = self.alloc_object(Some(object_proto));
         self.functions.get_mut(fn_id.0).backing_object = Some(obj);
+        self.write_barrier(JsValue::from_object(obj));
         obj
     }
 
@@ -474,6 +476,7 @@ impl Heap {
             PropertyFlags::BUILTIN_METHOD,
         );
         self.functions.get_mut(fn_id.0).prototype_prop = Some(proto_obj);
+        self.write_barrier(JsValue::from_object(proto_obj));
         proto_obj
     }
 
@@ -488,6 +491,18 @@ impl Heap {
         let obj = self.alloc_object(Some(object_proto));
         self.native_fns[nf_id.0 as usize].backing_object = Some(obj);
         obj
+    }
+
+    pub fn set_object_prototype(&mut self, obj_id: ObjectId, prototype: Option<ObjectId>) {
+        let cur_shape = self.objects.get(obj_id.0).shape;
+        if self.shapes.get(cur_shape).prototype == prototype {
+            return;
+        }
+        if let Some(proto) = prototype {
+            self.write_barrier(JsValue::from_object(proto));
+        }
+        let next_shape = self.shapes.with_prototype(cur_shape, prototype);
+        self.objects.get_mut(obj_id.0).shape = next_shape;
     }
 
     pub fn set_own_property(&mut self, obj_id: ObjectId, key: AtomId, value: JsValue) {

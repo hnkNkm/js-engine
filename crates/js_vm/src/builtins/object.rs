@@ -588,10 +588,7 @@ fn object_set_prototype_of(
         }
         return Ok(target_val);
     }
-    let proto = proto_val.as_object();
-    let cur_shape = rt.heap.objects.get(target.0).shape;
-    let next_shape = rt.heap.shapes.with_prototype(cur_shape, proto);
-    rt.heap.objects.get_mut(target.0).shape = next_shape;
+    rt.heap.set_object_prototype(target, proto_val.as_object());
     Ok(target_val)
 }
 

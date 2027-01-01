@@ -307,10 +307,7 @@ pub fn proxy_set_proto(
         return Ok(rt.is_truthy(out));
     }
     if let Some(t_id) = target.as_object() {
-        let p = proto.as_object();
-        let cur = rt.heap.objects.get(t_id.0).shape;
-        let next = rt.heap.shapes.with_prototype(cur, p);
-        rt.heap.objects.get_mut(t_id.0).shape = next;
+        rt.heap.set_object_prototype(t_id, proto.as_object());
         return Ok(true);
     }
     Ok(false)
@@ -676,9 +673,7 @@ fn reflect_set_prototype_of(
                 rt, realm, obj_id, proto,
             )?));
         }
-        let cur = rt.heap.objects.get(obj_id.0).shape;
-        let next = rt.heap.shapes.with_prototype(cur, proto.as_object());
-        rt.heap.objects.get_mut(obj_id.0).shape = next;
+        rt.heap.set_object_prototype(obj_id, proto.as_object());
         return Ok(JsValue::TRUE);
     }
     Ok(JsValue::FALSE)

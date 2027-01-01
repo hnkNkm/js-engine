@@ -446,3 +446,195 @@ fn incremental_gc_accessor_update_barrier() {
         .expect("check failed");
     assert_eq!(rt.format_value(check), "new");
 }
+
+#[test]
+fn incremental_gc_array_backing_object_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.arr = [];", false)
+        .expect("setup failed");
+    let arr_id = rt
+        .eval_script(realm, "globalThis.arr", false)
+        .expect("arr lookup failed")
+        .as_array()
+        .expect("arr must be an array");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.arrays.color(arr_id.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    rt.eval_script(realm, "globalThis.arr.extra = { survive: 11 };", false)
+        .expect("mutation failed");
+    let backing_id = rt
+        .heap
+        .arrays
+        .get(arr_id.0)
+        .props
+        .expect("array backing object missing");
+    assert!(rt.heap.incremental_active);
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.objects.is_live(backing_id.0),
+        "array backing object was swept"
+    );
+    let check = rt
+        .eval_script(realm, "globalThis.arr.extra.survive", false)
+        .expect("check failed");
+    assert_eq!(rt.format_value(check), "11");
+}
+
+#[test]
+fn incremental_gc_function_backing_object_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.fn = function () {};", false)
+        .expect("setup failed");
+    let fn_id = rt
+        .eval_script(realm, "globalThis.fn", false)
+        .expect("fn lookup failed")
+        .as_function()
+        .expect("fn must be a function");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.functions.color(fn_id.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    rt.eval_script(realm, "globalThis.fn.extra = { survive: 22 };", false)
+        .expect("mutation failed");
+    let backing_id = rt
+        .heap
+        .functions
+        .get(fn_id.0)
+        .backing_object
+        .expect("function backing object missing");
+    assert!(rt.heap.incremental_active);
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.objects.is_live(backing_id.0),
+        "function backing object was swept"
+    );
+    let check = rt
+        .eval_script(realm, "globalThis.fn.extra.survive", false)
+        .expect("check failed");
+    assert_eq!(rt.format_value(check), "22");
+}
+
+#[test]
+fn incremental_gc_function_prototype_assignment_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.fn = function () {};", false)
+        .expect("setup failed");
+    let fn_id = rt
+        .eval_script(realm, "globalThis.fn", false)
+        .expect("fn lookup failed")
+        .as_function()
+        .expect("fn must be a function");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.functions.color(fn_id.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    let proto_val = rt
+        .eval_script(
+            realm,
+            "globalThis.fn.prototype = { marker: 33 }; globalThis.fn.prototype",
+            false,
+        )
+        .expect("prototype assignment failed");
+    let proto_id = proto_val.as_object().expect("prototype must be an object");
+    assert!(rt.heap.incremental_active);
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.objects.is_live(proto_id.0),
+        "assigned function prototype was swept"
+    );
+    let check = rt
+        .eval_script(realm, "globalThis.fn.prototype.marker", false)
+        .expect("check failed");
+    assert_eq!(rt.format_value(check), "33");
+}
+
+#[test]
+fn incremental_gc_set_prototype_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.objA = {}; globalThis.objB = {};", false)
+        .expect("setup failed");
+    let obj_a = rt
+        .eval_script(realm, "globalThis.objA", false)
+        .expect("objA lookup failed")
+        .as_object()
+        .expect("objA must be an object");
+    let obj_b = rt
+        .eval_script(realm, "globalThis.objB", false)
+        .expect("objB lookup failed")
+        .as_object()
+        .expect("objB must be an object");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.objects.color(obj_a.0) == js_vm::arena::MarkColor::Black
+            && rt.heap.objects.color(obj_b.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    let protos = rt
+        .eval_script(
+            realm,
+            r#"
+            (function () {
+                const pa = { protoMarker: 44 };
+                const pb = { reflectMarker: 55 };
+                Object.setPrototypeOf(globalThis.objA, pa);
+                Reflect.setPrototypeOf(globalThis.objB, pb);
+                return [pa, pb];
+            })();
+            "#,
+            false,
+        )
+        .expect("prototype mutation failed");
+    let protos_id = protos.as_array().expect("expected array result");
+    let proto_a = rt.heap.arrays.get(protos_id.0).elements[0]
+        .as_object()
+        .expect("protoA must be an object");
+    let proto_b = rt.heap.arrays.get(protos_id.0).elements[1]
+        .as_object()
+        .expect("protoB must be an object");
+    assert!(rt.heap.incremental_active);
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.objects.is_live(proto_a.0),
+        "Object.setPrototypeOf prototype was swept"
+    );
+    assert!(
+        rt.heap.objects.is_live(proto_b.0),
+        "Reflect.setPrototypeOf prototype was swept"
+    );
+    let check_a = rt
+        .eval_script(realm, "globalThis.objA.protoMarker", false)
+        .expect("objA check failed");
+    let check_b = rt
+        .eval_script(realm, "globalThis.objB.reflectMarker", false)
+        .expect("objB check failed");
+    assert_eq!(rt.format_value(check_a), "44");
+    assert_eq!(rt.format_value(check_b), "55");
+}

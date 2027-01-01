@@ -3046,19 +3046,14 @@ impl Runtime {
                     {
                         let obj_proto = self.realms[realm.0 as usize].object_proto;
                         let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
-                        let cur_shape = self.heap.objects.get(derived_proto.0).shape;
-                        let linked = self
-                            .heap
-                            .shapes
-                            .with_prototype(cur_shape, Some(super_proto));
-                        self.heap.objects.get_mut(derived_proto.0).shape = linked;
+                        self.heap
+                            .set_object_prototype(derived_proto, Some(super_proto));
 
                         let derived_backing =
                             self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
                         if let Some(super_backing) = self.ensure_define_target(realm, super_val) {
-                            let bs = self.heap.objects.get(derived_backing.0).shape;
-                            let linked_b = self.heap.shapes.with_prototype(bs, Some(super_backing));
-                            self.heap.objects.get_mut(derived_backing.0).shape = linked_b;
+                            self.heap
+                                .set_object_prototype(derived_backing, Some(super_backing));
                         }
                     }
                 }
@@ -3731,6 +3726,7 @@ impl Runtime {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             if key == AtomId::PROTOTYPE {
                 if let Some(p_obj) = val.as_object() {
+                    self.heap.write_barrier(JsValue::from_object(p_obj));
                     self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
                 }
                 return Ok(());
