@@ -1,6 +1,6 @@
 use crate::arena::{
-    AccessorId, ArrayId, AsyncFrameId, BufferId, ExoticId, FunctionId, HostObjectId, ObjectId,
-    StringId, UpvalueId,
+    AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
+    ObjectId, StringId, UpvalueId,
 };
 use crate::value::JsValue;
 
@@ -16,6 +16,7 @@ pub enum GcNode {
     Exotic(ExoticId),
     AsyncFrame(AsyncFrameId),
     Buffer(BufferId),
+    BigInt(BigIntId),
 }
 
 pub trait TraceSink {
@@ -30,6 +31,7 @@ pub trait TraceSink {
     fn mark_exotic(&mut self, id: ExoticId);
     fn mark_async_frame(&mut self, id: AsyncFrameId);
     fn mark_buffer(&mut self, id: BufferId);
+    fn mark_bigint(&mut self, id: BigIntId);
 }
 
 #[derive(Debug, Default)]
@@ -58,6 +60,8 @@ impl TraceSink for Tracer {
             self.mark_host_object(id);
         } else if let Some(id) = value.as_accessor() {
             self.mark_accessor(id);
+        } else if let Some(id) = value.as_bigint() {
+            self.mark_bigint(id);
         }
     }
 
@@ -109,5 +113,10 @@ impl TraceSink for Tracer {
     #[inline]
     fn mark_buffer(&mut self, id: BufferId) {
         self.gray_stack.push(GcNode::Buffer(id));
+    }
+
+    #[inline]
+    fn mark_bigint(&mut self, id: BigIntId) {
+        self.gray_stack.push(GcNode::BigInt(id));
     }
 }

@@ -32,6 +32,9 @@ pub struct HostObjectId(pub u32);
 pub struct StringId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BigIntId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UpvalueId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

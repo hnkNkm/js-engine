@@ -7,6 +7,7 @@ pub enum Constant {
     Int(i32),
     Float(f64),
     Atom(AtomId),
+    BigInt(AtomId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

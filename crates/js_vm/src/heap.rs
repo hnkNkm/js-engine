@@ -5,9 +5,11 @@ use js_bytecode::FunctionProto;
 use js_common::AtomId;
 
 use crate::arena::{
-    AccessorId, ArrayId, AsyncFrameId, BufferId, ExoticId, FunctionId, HostObjectId, NativeFnId,
-    ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, TypedArena, UpvalueId,
+    AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
+    NativeFnId, ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, TypedArena,
+    UpvalueId,
 };
+use crate::bigint::JsBigInt;
 use crate::builtins::collections::{MapRecord, SetRecord};
 use crate::builtins::promise::PromiseRecord;
 use crate::builtins::typed_array::TypedArrayRecord;
@@ -61,6 +63,12 @@ pub enum ExoticData {
     },
     ArrayBuffer(BufferId),
     TypedArray(TypedArrayRecord),
+    DataView {
+        buffer_obj: ObjectId,
+        buffer_id: BufferId,
+        byte_offset: usize,
+        byte_length: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +162,7 @@ pub struct Heap {
     pub functions: TypedArena<JsFunction>,
     pub upvalues: TypedArena<JsUpvalue>,
     pub strings: TypedArena<JsHeapString>,
+    pub bigints: TypedArena<JsBigInt>,
     pub host_objects: TypedArena<Rc<RefCell<dyn HostObject>>>,
     pub native_fns: Vec<NativeFunctionEntry>,
     pub symbols: Vec<SymbolEntry>,
@@ -212,6 +221,7 @@ impl Heap {
             functions: TypedArena::new(),
             upvalues: TypedArena::new(),
             strings: TypedArena::new(),
+            bigints: TypedArena::new(),
             host_objects: TypedArena::new(),
             native_fns: Vec::new(),
             symbols,
@@ -303,6 +313,11 @@ impl Heap {
         StringId(self.strings.alloc(s))
     }
 
+    pub fn alloc_bigint(&mut self, b: JsBigInt) -> BigIntId {
+        self.allocs_since_gc += 1;
+        BigIntId(self.bigints.alloc(b))
+    }
+
     pub fn alloc_host_object(&mut self, obj: Rc<RefCell<dyn HostObject>>) -> HostObjectId {
         self.allocs_since_gc += 1;
         HostObjectId(self.host_objects.alloc(obj))
@@ -369,7 +384,8 @@ impl Heap {
                 || val.is_js_function()
                 || val.is_heap_str()
                 || val.is_host_object()
-                || val.is_accessor())
+                || val.is_accessor()
+                || val.is_bigint())
         {
             self.barrier_buffer.push(val);
         }
@@ -684,6 +700,7 @@ impl Heap {
             + self.functions.live_count()
             + self.upvalues.live_count()
             + self.strings.live_count()
+            + self.bigints.live_count()
             + self.host_objects.live_count()
             + self.accessors.live_count()
             + self.exotics.live_count()

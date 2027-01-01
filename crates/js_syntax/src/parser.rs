@@ -1449,6 +1449,10 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::Number(n), tok.span))
             }
+            TokenKind::BigInt(atom) => {
+                self.advance();
+                Ok(self.arena.alloc_expr(ExprKind::BigInt(atom), tok.span))
+            }
             TokenKind::String(s) => {
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::String(s), tok.span))

@@ -10,9 +10,10 @@ use js_common::{AtomId, AtomTable};
 use js_syntax::{parse_program, AstArena};
 
 use crate::arena::{
-    AccessorId, ArrayId, AsyncFrameId, BufferId, ExoticId, FunctionId, HostObjectId, MarkColor,
-    NativeFnId, ObjectId, RealmId, StringId, SymbolId, UpvalueId,
+    AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
+    MarkColor, NativeFnId, ObjectId, RealmId, StringId, SymbolId, UpvalueId,
 };
+use crate::bigint::JsBigInt;
 use crate::builtins::error::make_error;
 use crate::builtins::install_default_builtins;
 use crate::builtins::number_math::to_number_strict;
@@ -114,6 +115,7 @@ impl Runtime {
         let number_proto = self.heap.alloc_object(Some(object_proto));
         let boolean_proto = self.heap.alloc_object(Some(object_proto));
         let symbol_proto = self.heap.alloc_object(Some(object_proto));
+        let bigint_proto = self.heap.alloc_object(Some(object_proto));
         let function_proto = self.heap.alloc_object(Some(object_proto));
         let date_proto = self.heap.alloc_object(Some(object_proto));
         let promise_proto = self.heap.alloc_object(Some(object_proto));
@@ -124,6 +126,7 @@ impl Runtime {
         let weak_set_proto = self.heap.alloc_object(Some(object_proto));
         let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_proto = self.heap.alloc_object(Some(object_proto));
+        let data_view_proto = self.heap.alloc_object(Some(object_proto));
         let error_proto = self.heap.alloc_object(Some(object_proto));
         let type_error_proto = self.heap.alloc_object(Some(error_proto));
         let reference_error_proto = self.heap.alloc_object(Some(error_proto));
@@ -140,6 +143,7 @@ impl Runtime {
             number_proto,
             boolean_proto,
             symbol_proto,
+            bigint_proto,
             function_proto,
             date_proto,
             promise_proto,
@@ -150,6 +154,7 @@ impl Runtime {
             weak_set_proto,
             array_buffer_proto,
             typed_array_proto,
+            data_view_proto,
             error_proto,
             type_error_proto,
             reference_error_proto,
@@ -306,6 +311,12 @@ impl Runtime {
         let _ = self.gc_safepoint();
         let id = self.heap.alloc_string(JsHeapString::from_utf8(s));
         JsValue::from_heap_str(id)
+    }
+
+    pub fn alloc_bigint_value(&mut self, b: JsBigInt) -> JsValue {
+        let _ = self.gc_safepoint();
+        let id = self.heap.alloc_bigint(b);
+        JsValue::from_bigint(id)
     }
 
     pub fn alloc_promise_settler(&mut self, promise: ObjectId, is_reject: bool) -> JsValue {
@@ -967,6 +978,7 @@ impl Runtime {
             tracer.mark_object(realm.number_proto);
             tracer.mark_object(realm.boolean_proto);
             tracer.mark_object(realm.symbol_proto);
+            tracer.mark_object(realm.bigint_proto);
             tracer.mark_object(realm.function_proto);
             tracer.mark_object(realm.date_proto);
             tracer.mark_object(realm.promise_proto);
@@ -977,6 +989,7 @@ impl Runtime {
             tracer.mark_object(realm.weak_set_proto);
             tracer.mark_object(realm.array_buffer_proto);
             tracer.mark_object(realm.typed_array_proto);
+            tracer.mark_object(realm.data_view_proto);
             tracer.mark_object(realm.error_proto);
             tracer.mark_object(realm.type_error_proto);
             tracer.mark_object(realm.reference_error_proto);
@@ -1219,6 +1232,14 @@ impl Runtime {
                         tracer.mark_object(ta.buffer_obj);
                         tracer.mark_buffer(ta.buffer_id);
                     }
+                    ExoticData::DataView {
+                        buffer_obj,
+                        buffer_id,
+                        ..
+                    } => {
+                        tracer.mark_object(*buffer_obj);
+                        tracer.mark_buffer(*buffer_id);
+                    }
                 }
             }
             GcNode::AsyncFrame(id) => {
@@ -1246,6 +1267,14 @@ impl Runtime {
                     return;
                 }
                 self.heap.buffers.set_color(id.0, MarkColor::Black);
+            }
+            GcNode::BigInt(id) => {
+                if !self.heap.bigints.is_live(id.0)
+                    || self.heap.bigints.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.bigints.set_color(id.0, MarkColor::Black);
             }
         }
     }
@@ -1290,6 +1319,10 @@ impl Runtime {
             GcNode::Buffer(id) => {
                 self.heap.buffers.is_live(id.0)
                     && self.heap.buffers.color(id.0) == MarkColor::White
+            }
+            GcNode::BigInt(id) => {
+                self.heap.bigints.is_live(id.0)
+                    && self.heap.bigints.color(id.0) == MarkColor::White
             }
         }
     }
@@ -1378,6 +1411,7 @@ impl Runtime {
         self.heap.functions.sweep_white();
         self.heap.upvalues.sweep_white();
         self.heap.strings.sweep_white();
+        self.heap.bigints.sweep_white();
         self.heap.host_objects.sweep_white();
         self.heap.incremental_active = false;
         self.heap.barrier_buffer.clear();
@@ -1746,6 +1780,11 @@ impl Runtime {
                                 JsValue::from_atom_str(atom)
                             }
                         }
+                        Constant::BigInt(atom) => {
+                            let raw = self.atoms.get(atom).to_string();
+                            let bi = JsBigInt::parse_str(&raw).unwrap_or_default();
+                            self.alloc_bigint_value(bi)
+                        }
                     };
                 }
                 OpCode::Move => {
@@ -1859,7 +1898,17 @@ impl Runtime {
                     if rhs.is_object() {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "default"));
                     }
-                    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let sum = self.heap.bigints.get(x.0).add(self.heap.bigints.get(y.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(sum);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types, use explicit conversions".into(),
+                            ))
+                        );
+                    } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
                         let sum = (x as i64) + (y as i64);
                         if let Ok(i) = i32::try_from(sum) {
                             self.regs[reg_base + a] = JsValue::from_int32(i);
@@ -1888,7 +1937,14 @@ impl Runtime {
                     if rhs.is_object() {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
-                    self.regs[reg_base + a] = numeric_sub(lhs, rhs);
+                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let diff = self.heap.bigints.get(x.0).sub(self.heap.bigints.get(y.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(diff);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        self.regs[reg_base + a] = numeric_sub(lhs, rhs);
+                    }
                 }
                 OpCode::Mul => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
@@ -1899,7 +1955,14 @@ impl Runtime {
                     if rhs.is_object() {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
-                    self.regs[reg_base + a] = numeric_mul(lhs, rhs);
+                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let prod = self.heap.bigints.get(x.0).mul(self.heap.bigints.get(y.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(prod);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        self.regs[reg_base + a] = numeric_mul(lhs, rhs);
+                    }
                 }
                 OpCode::Div => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
@@ -1910,8 +1973,22 @@ impl Runtime {
                     if rhs.is_object() {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
-                    let res = to_number_strict(self, lhs) / to_number_strict(self, rhs);
-                    self.regs[reg_base + a] = JsValue::from_number(res);
+                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let (q, _) = try_vm!(
+                            realm,
+                            self.heap
+                                .bigints
+                                .get(x.0)
+                                .div_rem(self.heap.bigints.get(y.0))
+                                .map_err(VmError::RangeError)
+                        );
+                        self.regs[reg_base + a] = self.alloc_bigint_value(q);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let res = to_number_strict(self, lhs) / to_number_strict(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_number(res);
+                    }
                 }
                 OpCode::Mod => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
@@ -1922,7 +1999,19 @@ impl Runtime {
                     if rhs.is_object() {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
-                    if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let (_, r) = try_vm!(
+                            realm,
+                            self.heap
+                                .bigints
+                                .get(x.0)
+                                .div_rem(self.heap.bigints.get(y.0))
+                                .map_err(VmError::RangeError)
+                        );
+                        self.regs[reg_base + a] = self.alloc_bigint_value(r);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
                         if y != 0 && !(x == i32::MIN && y == -1) {
                             self.regs[reg_base + a] = JsValue::from_int32(x % y);
                         } else {
@@ -1943,16 +2032,33 @@ impl Runtime {
                     if rv.is_object() {
                         rv = try_vm!(realm, self.to_primitive(realm, rv, "number"));
                     }
-                    let lhs = to_number_strict(self, lv);
-                    let rhs = to_number_strict(self, rv);
-                    self.regs[reg_base + a] = JsValue::from_number(lhs.powf(rhs));
+                    if let (Some(x), Some(y)) = (lv.as_bigint(), rv.as_bigint()) {
+                        let p = try_vm!(
+                            realm,
+                            self.heap
+                                .bigints
+                                .get(x.0)
+                                .pow(self.heap.bigints.get(y.0))
+                                .map_err(VmError::RangeError)
+                        );
+                        self.regs[reg_base + a] = self.alloc_bigint_value(p);
+                    } else if lv.is_bigint() || rv.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let lhs = to_number_strict(self, lv);
+                        let rhs = to_number_strict(self, rv);
+                        self.regs[reg_base + a] = JsValue::from_number(lhs.powf(rhs));
+                    }
                 }
                 OpCode::Neg => {
                     let mut v = self.regs[reg_base + inst.b() as usize];
                     if v.is_object() {
                         v = try_vm!(realm, self.to_primitive(realm, v, "number"));
                     }
-                    if let Some(i) = v.as_int32() {
+                    if let Some(bi) = v.as_bigint() {
+                        let neg = self.heap.bigints.get(bi.0).neg();
+                        self.regs[reg_base + a] = self.alloc_bigint_value(neg);
+                    } else if let Some(i) = v.as_int32() {
                         if i != 0 && i != i32::MIN {
                             self.regs[reg_base + a] = JsValue::from_int32(-i);
                         } else {
@@ -1969,6 +2075,14 @@ impl Runtime {
                     } else {
                         v
                     };
+                    if prim.is_bigint() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot convert a BigInt value to a number".into(),
+                            ))
+                        );
+                    }
                     self.regs[reg_base + a] = JsValue::from_number(to_number_strict(self, prim));
                 }
                 OpCode::ToString => {
@@ -1987,37 +2101,112 @@ impl Runtime {
                     self.regs[reg_base + a] = JsValue::from_bool(!self.is_truthy(v));
                 }
                 OpCode::BitNot => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    self.regs[reg_base + a] = JsValue::from_int32(!x);
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    if let Some(bi) = v.as_bigint() {
+                        let out = self.heap.bigints.get(bi.0).bit_not();
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else {
+                        let x = to_int32(self, v);
+                        self.regs[reg_base + a] = JsValue::from_int32(!x);
+                    }
                 }
                 OpCode::BitAnd => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
-                    self.regs[reg_base + a] = JsValue::from_int32(x & y);
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let out = self.heap.bigints.get(lx.0).bit_and(self.heap.bigints.get(ry.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let x = to_int32(self, lhs);
+                        let y = to_int32(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_int32(x & y);
+                    }
                 }
                 OpCode::BitOr => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
-                    self.regs[reg_base + a] = JsValue::from_int32(x | y);
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let out = self.heap.bigints.get(lx.0).bit_or(self.heap.bigints.get(ry.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let x = to_int32(self, lhs);
+                        let y = to_int32(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_int32(x | y);
+                    }
                 }
                 OpCode::BitXor => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    let y = to_int32(self, self.regs[reg_base + inst.c() as usize]);
-                    self.regs[reg_base + a] = JsValue::from_int32(x ^ y);
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let out = self.heap.bigints.get(lx.0).bit_xor(self.heap.bigints.get(ry.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let x = to_int32(self, lhs);
+                        let y = to_int32(self, rhs);
+                        self.regs[reg_base + a] = JsValue::from_int32(x ^ y);
+                    }
                 }
                 OpCode::Shl => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
-                    self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shl(y));
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let out = try_vm!(
+                            realm,
+                            self.heap
+                                .bigints
+                                .get(lx.0)
+                                .shl(self.heap.bigints.get(ry.0))
+                                .map_err(VmError::RangeError)
+                        );
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let x = to_int32(self, lhs);
+                        let y = (to_int32(self, rhs) as u32) & 0x1F;
+                        self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shl(y));
+                    }
                 }
                 OpCode::Shr => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]);
-                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
-                    self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shr(y));
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let out = try_vm!(
+                            realm,
+                            self.heap
+                                .bigints
+                                .get(lx.0)
+                                .shr(self.heap.bigints.get(ry.0))
+                                .map_err(VmError::RangeError)
+                        );
+                        self.regs[reg_base + a] = self.alloc_bigint_value(out);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                    } else {
+                        let x = to_int32(self, lhs);
+                        let y = (to_int32(self, rhs) as u32) & 0x1F;
+                        self.regs[reg_base + a] = JsValue::from_int32(x.wrapping_shr(y));
+                    }
                 }
                 OpCode::UShr => {
-                    let x = to_int32(self, self.regs[reg_base + inst.b() as usize]) as u32;
-                    let y = (to_int32(self, self.regs[reg_base + inst.c() as usize]) as u32) & 0x1F;
+                    let lhs = self.regs[reg_base + inst.b() as usize];
+                    let rhs = self.regs[reg_base + inst.c() as usize];
+                    if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "BigInts have no unsigned right shift, use >> instead".into(),
+                            ))
+                        );
+                    }
+                    let x = to_int32(self, lhs) as u32;
+                    let y = (to_int32(self, rhs) as u32) & 0x1F;
                     self.regs[reg_base + a] = JsValue::from_number(x.wrapping_shr(y) as f64);
                 }
                 OpCode::TypeOf => {
@@ -2823,6 +3012,9 @@ impl Runtime {
         } else if obj_val.is_symbol() {
             let sym_proto = self.realms[realm.0 as usize].symbol_proto;
             self.get_object_prop_with_receiver(realm, sym_proto, obj_val, pk)
+        } else if obj_val.is_bigint() {
+            let bi_proto = self.realms[realm.0 as usize].bigint_proto;
+            self.get_object_prop_with_receiver(realm, bi_proto, obj_val, pk)
         } else if let Some(fn_id) = obj_val.as_function() {
             if key == AtomId::PROTOTYPE {
                 let obj_proto = self.realms[realm.0 as usize].object_proto;
@@ -2992,7 +3184,7 @@ impl Runtime {
                     if idx < 0 {
                         return Ok(JsValue::UNDEFINED);
                     }
-                    return Ok(crate::builtins::typed_array::read_ta_elem(
+                    return Ok(crate::builtins::typed_array::read_ta_elem_mut(
                         self,
                         rec,
                         idx as usize,
@@ -3216,6 +3408,9 @@ impl Runtime {
         if let Some(b) = v.is_truthy_non_string() {
             return b;
         }
+        if let Some(bi) = v.as_bigint() {
+            return !self.heap.bigints.get(bi.0).is_zero();
+        }
         self.string_len_utf16(v) > 0
     }
 
@@ -3284,6 +3479,9 @@ impl Runtime {
         if a.is_number() && b.is_number() {
             return a.as_number().unwrap() == b.as_number().unwrap();
         }
+        if let (Some(ax), Some(by)) = (a.as_bigint(), b.as_bigint()) {
+            return self.heap.bigints.get(ax.0) == self.heap.bigints.get(by.0);
+        }
         if a.is_string() && b.is_string() {
             return self.strings_equal(a, b);
         }
@@ -3294,8 +3492,29 @@ impl Runtime {
         if a.is_nullish() && b.is_nullish() {
             return true;
         }
-        if (a.is_number() && b.is_number()) || (a.is_string() && b.is_string()) {
+        if (a.is_number() && b.is_number())
+            || (a.is_string() && b.is_string())
+            || (a.is_bigint() && b.is_bigint())
+        {
             return self.strict_eq(a, b);
+        }
+        if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
+            return self.heap.bigints.get(bi.0).cmp_f64(n) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Some(n), Some(bi)) = (a.as_number(), b.as_bigint()) {
+            return self.heap.bigints.get(bi.0).cmp_f64(n) == Some(std::cmp::Ordering::Equal);
+        }
+        if let (Some(bi), true) = (a.as_bigint(), b.is_string()) {
+            if let Ok(other) = JsBigInt::parse_str(&self.format_value(b)) {
+                return self.heap.bigints.get(bi.0) == &other;
+            }
+            return false;
+        }
+        if let (true, Some(bi)) = (a.is_string(), b.as_bigint()) {
+            if let Ok(other) = JsBigInt::parse_str(&self.format_value(a)) {
+                return &other == self.heap.bigints.get(bi.0);
+            }
+            return false;
         }
         if a.is_number() && b.is_string() {
             return a.as_number().unwrap() == to_number_strict(self, b);
@@ -3310,6 +3529,16 @@ impl Runtime {
     }
 
     fn compare_lt(&self, a: JsValue, b: JsValue) -> bool {
+        if let (Some(ax), Some(by)) = (a.as_bigint(), b.as_bigint()) {
+            return self.heap.bigints.get(ax.0).cmp_bigint(self.heap.bigints.get(by.0))
+                == std::cmp::Ordering::Less;
+        }
+        if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
+            return self.heap.bigints.get(bi.0).cmp_f64(n) == Some(std::cmp::Ordering::Less);
+        }
+        if let (Some(n), Some(bi)) = (a.as_number(), b.as_bigint()) {
+            return self.heap.bigints.get(bi.0).cmp_f64(n) == Some(std::cmp::Ordering::Greater);
+        }
         if a.is_string() && b.is_string() {
             return self.format_value(a) < self.format_value(b);
         }
@@ -3320,6 +3549,22 @@ impl Runtime {
     }
 
     fn compare_le(&self, a: JsValue, b: JsValue) -> bool {
+        if let (Some(ax), Some(by)) = (a.as_bigint(), b.as_bigint()) {
+            return self.heap.bigints.get(ax.0).cmp_bigint(self.heap.bigints.get(by.0))
+                != std::cmp::Ordering::Greater;
+        }
+        if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
+            return matches!(
+                self.heap.bigints.get(bi.0).cmp_f64(n),
+                Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+            );
+        }
+        if let (Some(n), Some(bi)) = (a.as_number(), b.as_bigint()) {
+            return matches!(
+                self.heap.bigints.get(bi.0).cmp_f64(n),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            );
+        }
         if a.is_string() && b.is_string() {
             return self.format_value(a) <= self.format_value(b);
         }
@@ -3412,11 +3657,35 @@ impl Runtime {
                     ExoticData::WeakSet(_) => return "[object WeakSet]".into(),
                     ExoticData::Proxy { .. } => return "[object Object]".into(),
                     ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
+                    ExoticData::DataView { .. } => return "[object DataView]".into(),
                     ExoticData::TypedArray(ta) => {
                         let mut parts = Vec::with_capacity(ta.length);
                         for i in 0..ta.length {
-                            let el = crate::builtins::typed_array::read_ta_elem(self, *ta, i);
-                            parts.push(self.format_value(el));
+                            match ta.kind {
+                                crate::builtins::typed_array::TypedArrayKind::BigInt64 => {
+                                    let buf = self.heap.buffers.get(ta.buffer_id.0);
+                                    let p = ta.byte_offset + i * 8;
+                                    let v = i64::from_le_bytes([
+                                        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
+                                        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+                                    ]);
+                                    parts.push(v.to_string());
+                                }
+                                crate::builtins::typed_array::TypedArrayKind::BigUint64 => {
+                                    let buf = self.heap.buffers.get(ta.buffer_id.0);
+                                    let p = ta.byte_offset + i * 8;
+                                    let v = u64::from_le_bytes([
+                                        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
+                                        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+                                    ]);
+                                    parts.push(v.to_string());
+                                }
+                                _ => {
+                                    let el =
+                                        crate::builtins::typed_array::read_ta_elem(self, *ta, i);
+                                    parts.push(self.format_value(el));
+                                }
+                            }
                         }
                         return parts.join(",");
                     }
@@ -3438,6 +3707,12 @@ impl Runtime {
             "[Function]".into()
         } else if let Some(h) = v.as_host_object() {
             format!("[object {}]", self.heap.host_objects.get(h.0).borrow().type_name())
+        } else if let Some(bi) = v.as_bigint() {
+            self.heap
+                .bigints
+                .get(bi.0)
+                .to_string_radix(10)
+                .unwrap_or_else(|_| "0".into())
         } else if let Some(sym) = v.as_symbol() {
             let desc = self
                 .heap
@@ -3492,6 +3767,10 @@ impl TraceSink for TempRootSink<'_> {
     fn mark_async_frame(&mut self, _id: AsyncFrameId) {}
     #[inline]
     fn mark_buffer(&mut self, _id: BufferId) {}
+    #[inline]
+    fn mark_bigint(&mut self, id: BigIntId) {
+        self.0.push(JsValue::from_bigint(id));
+    }
 }
 
 #[inline]

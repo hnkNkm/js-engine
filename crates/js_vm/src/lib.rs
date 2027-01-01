@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+pub mod bigint;
 pub mod builtins;
 pub mod embedder;
 pub mod gc;
@@ -12,8 +13,8 @@ pub mod value;
 pub mod vm;
 
 pub use arena::{
-    AccessorId, ArrayId, AsyncFrameId, BufferId, ExoticId, FunctionId, HostObjectId, NativeFnId,
-    ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, UpvalueId,
+    AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
+    NativeFnId, ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, UpvalueId,
 };
 pub use embedder::{
     BufferHostHooks, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,

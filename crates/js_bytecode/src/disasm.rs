@@ -233,6 +233,7 @@ fn format_const(c: Option<&Constant>, atoms: &AtomTable) -> String {
         Some(Constant::Int(i)) => format!("{i}"),
         Some(Constant::Float(f)) => format!("{f}"),
         Some(Constant::Atom(a)) => format!("{:?}", atoms.get(*a)),
+        Some(Constant::BigInt(a)) => format!("{}n", atoms.get(*a)),
         None => "<invalid>".into(),
     }
 }

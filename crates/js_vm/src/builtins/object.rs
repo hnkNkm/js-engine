@@ -127,6 +127,7 @@ fn proto_to_string(
                 crate::heap::ExoticData::WeakSet(_) => "[object WeakSet]",
                 crate::heap::ExoticData::ArrayBuffer(_) => "[object ArrayBuffer]",
                 crate::heap::ExoticData::TypedArray(_) => "[object TypedArray]",
+                crate::heap::ExoticData::DataView { .. } => "[object DataView]",
                 crate::heap::ExoticData::Proxy { .. } => "[object Object]",
             };
             return Ok(rt.alloc_string_value(label));

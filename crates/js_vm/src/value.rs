@@ -1,7 +1,8 @@
 use js_common::AtomId;
 
 use crate::arena::{
-    AccessorId, ArrayId, FunctionId, HostObjectId, NativeFnId, ObjectId, StringId, SymbolId,
+    AccessorId, ArrayId, BigIntId, FunctionId, HostObjectId, NativeFnId, ObjectId, StringId,
+    SymbolId,
 };
 
 /// 64-bit NaN-boxed JavaScript value.
@@ -40,6 +41,7 @@ const TAG_FUNCTION: u16 = 0x0032;
 const TAG_NATIVE_FN: u16 = 0x0033;
 const TAG_HOST_OBJ: u16 = 0x0034;
 const TAG_SYMBOL: u16 = 0x0035;
+const TAG_BIGINT: u16 = 0x0037;
 
 impl JsValue {
     pub const UNDEFINED: Self = Self::tagged(TAG_UNDEFINED, 0);
@@ -195,6 +197,11 @@ impl JsValue {
     }
 
     #[inline]
+    pub const fn from_bigint(id: BigIntId) -> Self {
+        Self::tagged(TAG_BIGINT, id.0)
+    }
+
+    #[inline]
     pub const fn is_undefined(self) -> bool {
         self.0 == Self::UNDEFINED.0
     }
@@ -293,6 +300,11 @@ impl JsValue {
     #[inline]
     pub const fn is_accessor(self) -> bool {
         self.subtag() == TAG_ACCESSOR
+    }
+
+    #[inline]
+    pub const fn is_bigint(self) -> bool {
+        self.subtag() == TAG_BIGINT
     }
 
     #[inline]
@@ -430,6 +442,15 @@ impl JsValue {
         }
     }
 
+    #[inline]
+    pub const fn as_bigint(self) -> Option<BigIntId> {
+        if self.is_bigint() {
+            Some(BigIntId(self.payload()))
+        } else {
+            None
+        }
+    }
+
     /// Zero-heap-access JS `typeof` tag resolution.
     #[inline]
     pub fn typeof_atom(self) -> AtomId {
@@ -445,6 +466,8 @@ impl JsValue {
             AtomId::STRING
         } else if self.is_function() {
             AtomId::FUNCTION
+        } else if self.is_bigint() {
+            AtomId::BIGINT
         } else {
             AtomId::SYMBOL
         }
@@ -524,6 +547,8 @@ impl std::fmt::Debug for JsValue {
             write!(f, "NativeFn({})", nf.0)
         } else if let Some(h) = self.as_host_object() {
             write!(f, "HostObject({})", h.0)
+        } else if let Some(bi) = self.as_bigint() {
+            write!(f, "BigInt({})", bi.0)
         } else {
             write!(f, "Symbol({})", self.payload())
         }

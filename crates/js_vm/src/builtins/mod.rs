@@ -1,4 +1,5 @@
 pub mod array;
+pub mod bigint;
 pub mod collections;
 pub mod date;
 pub mod error;
@@ -64,6 +65,7 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
     array::install(rt, realm);
     string::install(rt, realm);
     number_math::install(rt, realm);
+    bigint::install(rt, realm);
     date::install(rt, realm);
     uri::install(rt, realm);
     symbol::install(rt, realm);

@@ -1,6 +1,7 @@
 use js_common::AtomId;
 
 use crate::arena::{BufferId, ObjectId, RealmId};
+use crate::bigint::JsBigInt;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, ObjectRecord};
@@ -10,18 +11,27 @@ use crate::vm::Runtime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TypedArrayKind {
+    Int8,
     Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
     Int32,
+    Uint32,
+    Float32,
     Float64,
+    BigInt64,
+    BigUint64,
 }
 
 impl TypedArrayKind {
     #[inline]
     pub fn elem_size(self) -> usize {
         match self {
-            Self::Uint8 => 1,
-            Self::Int32 => 4,
-            Self::Float64 => 8,
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
     }
 }
@@ -36,9 +46,14 @@ pub struct TypedArrayRecord {
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let (obj_proto, buf_proto, ta_proto) = {
+    let (obj_proto, buf_proto, ta_proto, dv_proto) = {
         let r = &rt.realms[realm.0 as usize];
-        (r.object_proto, r.array_buffer_proto, r.typed_array_proto)
+        (
+            r.object_proto,
+            r.array_buffer_proto,
+            r.typed_array_proto,
+            r.data_view_proto,
+        )
     };
 
     // ArrayBuffer
@@ -59,6 +74,14 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     // Shared TypedArray prototype methods
     define_method(rt, ta_proto, "set", ta_set);
     define_method(rt, ta_proto, "subarray", ta_subarray);
+    define_method(rt, ta_proto, "fill", ta_fill);
+    define_method(rt, ta_proto, "slice", ta_slice);
+    define_method(rt, ta_proto, "map", ta_map);
+    define_method(rt, ta_proto, "forEach", ta_for_each);
+    define_method(rt, ta_proto, "indexOf", ta_index_of);
+    define_method(rt, ta_proto, "includes", ta_includes);
+    define_method(rt, ta_proto, "join", ta_join);
+    define_method(rt, ta_proto, "reverse", ta_reverse);
     let ta_iter_fn = rt.heap.register_native_fn(AtomId::ITERATOR, ta_iterator);
     rt.heap.set_own_property_with_flags(
         ta_proto,
@@ -67,9 +90,50 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         PropertyFlags::BUILTIN_METHOD,
     );
 
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint8Array", ctor_uint8);
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int32Array", ctor_int32);
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Float64Array", ctor_float64);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int8Array", 1, ctor_int8);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint8Array", 1, ctor_uint8);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint8ClampedArray", 1, ctor_uint8_clamped);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int16Array", 2, ctor_int16);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint16Array", 2, ctor_uint16);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int32Array", 4, ctor_int32);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint32Array", 4, ctor_uint32);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Float32Array", 4, ctor_float32);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Float64Array", 8, ctor_float64);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "BigInt64Array", 8, ctor_bigint64);
+    install_ta_ctor(rt, realm, obj_proto, ta_proto, "BigUint64Array", 8, ctor_biguint64);
+
+    // DataView
+    define_method(rt, dv_proto, "getInt8", dv_get_i8);
+    define_method(rt, dv_proto, "setInt8", dv_set_i8);
+    define_method(rt, dv_proto, "getUint8", dv_get_u8);
+    define_method(rt, dv_proto, "setUint8", dv_set_u8);
+    define_method(rt, dv_proto, "getInt16", dv_get_i16);
+    define_method(rt, dv_proto, "setInt16", dv_set_i16);
+    define_method(rt, dv_proto, "getUint16", dv_get_u16);
+    define_method(rt, dv_proto, "setUint16", dv_set_u16);
+    define_method(rt, dv_proto, "getInt32", dv_get_i32);
+    define_method(rt, dv_proto, "setInt32", dv_set_i32);
+    define_method(rt, dv_proto, "getUint32", dv_get_u32);
+    define_method(rt, dv_proto, "setUint32", dv_set_u32);
+    define_method(rt, dv_proto, "getFloat32", dv_get_f32);
+    define_method(rt, dv_proto, "setFloat32", dv_set_f32);
+    define_method(rt, dv_proto, "getFloat64", dv_get_f64);
+    define_method(rt, dv_proto, "setFloat64", dv_set_f64);
+    define_method(rt, dv_proto, "getBigInt64", dv_get_bi64);
+    define_method(rt, dv_proto, "setBigInt64", dv_set_bi64);
+    define_method(rt, dv_proto, "getBigUint64", dv_get_bu64);
+    define_method(rt, dv_proto, "setBigUint64", dv_set_bu64);
+
+    let dv_atom = rt.intern("DataView");
+    let dv_ctor = rt.heap.register_native_ctor(dv_atom, ctor_data_view);
+    let dv_backing = rt.heap.ensure_native_backing_object(dv_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        dv_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(dv_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, dv_atom, JsValue::from_native_fn(dv_ctor));
 }
 
 fn install_ta_ctor(
@@ -78,9 +142,10 @@ fn install_ta_ctor(
     obj_proto: ObjectId,
     ta_proto: ObjectId,
     name: &str,
+    bpe: i32,
     ctor: crate::heap::NativeFn,
 ) {
-    let atom = rt.atoms.intern(name);
+    let atom = rt.intern(name);
     let ctor_id = rt.heap.register_native_ctor(atom, ctor);
     let ctor_val = JsValue::from_native_fn(ctor_id);
     let backing = rt.heap.ensure_native_backing_object(ctor_id, obj_proto);
@@ -88,6 +153,13 @@ fn install_ta_ctor(
         backing,
         AtomId::PROTOTYPE.into(),
         JsValue::from_object(ta_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    let bpe_atom = rt.intern("BYTES_PER_ELEMENT");
+    rt.heap.set_own_property_with_flags(
+        backing,
+        bpe_atom.into(),
+        JsValue::from_int32(bpe),
         PropertyFlags::NON_ENUM_CONST,
     );
     rt.set_global(realm, atom, ctor_val);
@@ -104,6 +176,52 @@ pub fn get_typed_array(rt: &Runtime, obj_id: ObjectId) -> Option<TypedArrayRecor
     }
 }
 
+#[inline]
+fn clamp_u8(n: f64) -> u8 {
+    if n.is_nan() || n <= 0.0 {
+        return 0;
+    }
+    if n >= 255.0 {
+        return 255;
+    }
+    let f = n.floor();
+    if f + 0.5 < n {
+        (f + 1.0) as u8
+    } else if n < f + 0.5 || (f as u64).is_multiple_of(2) {
+        f as u8
+    } else {
+        (f + 1.0) as u8
+    }
+}
+
+pub fn read_ta_elem_mut(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue {
+    if idx >= rec.length {
+        return JsValue::UNDEFINED;
+    }
+    let pos = rec.byte_offset + idx * rec.kind.elem_size();
+    match rec.kind {
+        TypedArrayKind::BigInt64 => {
+            let buf = rt.heap.buffers.get(rec.buffer_id.0);
+            let bytes = [
+                buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3],
+                buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7],
+            ];
+            let v = i64::from_le_bytes(bytes);
+            rt.alloc_bigint_value(JsBigInt::from_i64(v))
+        }
+        TypedArrayKind::BigUint64 => {
+            let buf = rt.heap.buffers.get(rec.buffer_id.0);
+            let bytes = [
+                buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3],
+                buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7],
+            ];
+            let v = u64::from_le_bytes(bytes);
+            rt.alloc_bigint_value(JsBigInt::from_u64(v))
+        }
+        _ => read_ta_elem(rt, rec, idx),
+    }
+}
+
 pub fn read_ta_elem(rt: &Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue {
     if idx >= rec.length {
         return JsValue::UNDEFINED;
@@ -111,24 +229,45 @@ pub fn read_ta_elem(rt: &Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue 
     let buf = rt.heap.buffers.get(rec.buffer_id.0);
     let pos = rec.byte_offset + idx * rec.kind.elem_size();
     match rec.kind {
-        TypedArrayKind::Uint8 => JsValue::from_int32(buf[pos] as i32),
-        TypedArrayKind::Int32 => {
-            let bytes = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
-            JsValue::from_int32(i32::from_le_bytes(bytes))
+        TypedArrayKind::Int8 => JsValue::from_int32(buf[pos] as i8 as i32),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+            JsValue::from_int32(buf[pos] as i32)
         }
-        TypedArrayKind::Float64 => {
-            let bytes = [
-                buf[pos],
-                buf[pos + 1],
-                buf[pos + 2],
-                buf[pos + 3],
-                buf[pos + 4],
-                buf[pos + 5],
-                buf[pos + 6],
-                buf[pos + 7],
-            ];
-            JsValue::from_number(f64::from_le_bytes(bytes))
+        TypedArrayKind::Int16 => {
+            JsValue::from_int32(i16::from_le_bytes([buf[pos], buf[pos + 1]]) as i32)
         }
+        TypedArrayKind::Uint16 => {
+            JsValue::from_int32(u16::from_le_bytes([buf[pos], buf[pos + 1]]) as i32)
+        }
+        TypedArrayKind::Int32 => JsValue::from_int32(i32::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+        ])),
+        TypedArrayKind::Uint32 => JsValue::from_number(u32::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+        ]) as f64),
+        TypedArrayKind::Float32 => JsValue::from_number(f32::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+        ]) as f64),
+        TypedArrayKind::Float64 => JsValue::from_number(f64::from_le_bytes([
+            buf[pos],
+            buf[pos + 1],
+            buf[pos + 2],
+            buf[pos + 3],
+            buf[pos + 4],
+            buf[pos + 5],
+            buf[pos + 6],
+            buf[pos + 7],
+        ])),
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => JsValue::UNDEFINED,
     }
 }
 
@@ -136,20 +275,67 @@ pub fn write_ta_elem(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize, val: J
     if idx >= rec.length {
         return;
     }
-    let n = val.to_number_lossy();
-    let buf = rt.heap.buffers.get_mut(rec.buffer_id.0);
     let pos = rec.byte_offset + idx * rec.kind.elem_size();
     match rec.kind {
+        TypedArrayKind::BigInt64 => {
+            let v = if let Some(bi) = val.as_bigint() {
+                rt.heap.bigints.get(bi.0).to_i64_wrapping()
+            } else {
+                val.to_number_lossy() as i64
+            };
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 8]
+                .copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::BigUint64 => {
+            let v = if let Some(bi) = val.as_bigint() {
+                rt.heap.bigints.get(bi.0).to_u64_wrapping()
+            } else {
+                val.to_number_lossy() as u64
+            };
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 8]
+                .copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Int8 => {
+            let n = val.to_number_lossy();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos] = n as i64 as i8 as u8;
+        }
         TypedArrayKind::Uint8 => {
-            buf[pos] = n as i64 as u8;
+            let n = val.to_number_lossy();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos] = n as i64 as u8;
+        }
+        TypedArrayKind::Uint8Clamped => {
+            let n = val.to_number_lossy();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos] = clamp_u8(n);
+        }
+        TypedArrayKind::Int16 => {
+            let n = val.to_number_lossy();
+            let bytes = (n as i64 as i16).to_le_bytes();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 2].copy_from_slice(&bytes);
+        }
+        TypedArrayKind::Uint16 => {
+            let n = val.to_number_lossy();
+            let bytes = (n as i64 as u16).to_le_bytes();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 2].copy_from_slice(&bytes);
         }
         TypedArrayKind::Int32 => {
+            let n = val.to_number_lossy();
             let bytes = (n as i64 as i32).to_le_bytes();
-            buf[pos..pos + 4].copy_from_slice(&bytes);
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 4].copy_from_slice(&bytes);
+        }
+        TypedArrayKind::Uint32 => {
+            let n = val.to_number_lossy();
+            let bytes = (n as i64 as u32).to_le_bytes();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 4].copy_from_slice(&bytes);
+        }
+        TypedArrayKind::Float32 => {
+            let n = val.to_number_lossy() as f32;
+            let bytes = n.to_le_bytes();
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 4].copy_from_slice(&bytes);
         }
         TypedArrayKind::Float64 => {
+            let n = val.to_number_lossy();
             let bytes = n.to_le_bytes();
-            buf[pos..pos + 8].copy_from_slice(&bytes);
+            rt.heap.buffers.get_mut(rec.buffer_id.0)[pos..pos + 8].copy_from_slice(&bytes);
         }
     }
 }
@@ -167,6 +353,45 @@ fn alloc_buffer_obj(rt: &mut Runtime, realm: RealmId, byte_len: usize) -> (Objec
         PropertyFlags::NON_ENUM_CONST,
     );
     (obj, buf_id)
+}
+
+fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
+    let proto = rt.realms[realm.0 as usize].typed_array_proto;
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::TypedArray(rec));
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::LENGTH.into(),
+        JsValue::from_int32(rec.length as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BYTE_LENGTH.into(),
+        JsValue::from_int32((rec.length * rec.kind.elem_size()) as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BYTE_OFFSET.into(),
+        JsValue::from_int32(rec.byte_offset as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BUFFER.into(),
+        JsValue::from_object(rec.buffer_obj),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    let bpe_atom = rt.intern("BYTES_PER_ELEMENT");
+    rt.heap.set_own_property_with_flags(
+        obj,
+        bpe_atom.into(),
+        JsValue::from_int32(rec.kind.elem_size() as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    obj
 }
 
 fn ctor_array_buffer(
@@ -274,56 +499,53 @@ fn make_ta(
         byte_offset,
         length,
     };
-    let proto = rt.realms[realm.0 as usize].typed_array_proto;
-    let obj = rt
-        .heap
-        .alloc_object_with_exotic(Some(proto), ExoticData::TypedArray(rec));
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::LENGTH.into(),
-        JsValue::from_int32(length as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_LENGTH.into(),
-        JsValue::from_int32((length * kind.elem_size()) as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_OFFSET.into(),
-        JsValue::from_int32(byte_offset as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BUFFER.into(),
-        JsValue::from_object(buffer_obj),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    Ok(JsValue::from_object(obj))
+    Ok(JsValue::from_object(wrap_ta(rt, realm, rec)))
 }
 
-fn ctor_uint8(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    make_ta(rt, realm, TypedArrayKind::Uint8, args)
+fn ctor_int8(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Int8, a)
+}
+fn ctor_uint8(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Uint8, a)
+}
+fn ctor_uint8_clamped(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Uint8Clamped, a)
+}
+fn ctor_int16(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Int16, a)
+}
+fn ctor_uint16(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Uint16, a)
+}
+fn ctor_int32(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Int32, a)
+}
+fn ctor_uint32(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Uint32, a)
+}
+fn ctor_float32(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Float32, a)
+}
+fn ctor_float64(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::Float64, a)
+}
+fn ctor_bigint64(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::BigInt64, a)
+}
+fn ctor_biguint64(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
+    make_ta(rt, r, TypedArrayKind::BigUint64, a)
 }
 
-fn ctor_int32(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    make_ta(rt, realm, TypedArrayKind::Int32, args)
-}
-
-fn ctor_float64(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    make_ta(rt, realm, TypedArrayKind::Float64, args)
+fn require_ta(rt: &Runtime, this: JsValue, name: &str) -> Result<TypedArrayRecord, VmError> {
+    let obj_id = this
+        .as_object()
+        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} on non-TypedArray")))?;
+    get_typed_array(rt, obj_id)
+        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} on non-TypedArray")))
 }
 
 fn ta_set(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("TypedArray.set on non-TypedArray".into()));
-    };
-    let Some(rec) = get_typed_array(rt, obj_id) else {
-        return Err(VmError::TypeError("TypedArray.set on non-TypedArray".into()));
-    };
+    let rec = require_ta(rt, this, "set")?;
     let offset = args
         .get(1)
         .map(|v| v.to_number_lossy().max(0.0) as usize)
@@ -338,12 +560,7 @@ fn ta_set(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
 }
 
 fn ta_subarray(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
-    let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("TypedArray.subarray on non-TypedArray".into()));
-    };
-    let Some(rec) = get_typed_array(rt, obj_id) else {
-        return Err(VmError::TypeError("TypedArray.subarray on non-TypedArray".into()));
-    };
+    let rec = require_ta(rt, this, "subarray")?;
     let start = args
         .first()
         .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
@@ -362,35 +579,156 @@ fn ta_subarray(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]
         byte_offset: new_off,
         length: new_len,
     };
-    let proto = rt.realms[realm.0 as usize].typed_array_proto;
-    let obj = rt
-        .heap
-        .alloc_object_with_exotic(Some(proto), ExoticData::TypedArray(new_rec));
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::LENGTH.into(),
-        JsValue::from_int32(new_len as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_LENGTH.into(),
-        JsValue::from_int32((new_len * rec.kind.elem_size()) as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_OFFSET.into(),
-        JsValue::from_int32(new_off as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BUFFER.into(),
-        JsValue::from_object(rec.buffer_obj),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    Ok(JsValue::from_object(obj))
+    Ok(JsValue::from_object(wrap_ta(rt, realm, new_rec)))
+}
+
+fn ta_fill(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "fill")?;
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start = args
+        .get(1)
+        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .unwrap_or(0);
+    let end = args
+        .get(2)
+        .filter(|v| !v.is_undefined())
+        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .unwrap_or(rec.length);
+    for i in start..end {
+        write_ta_elem(rt, rec, i, val);
+    }
+    Ok(this)
+}
+
+fn ta_slice(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "slice")?;
+    let start = args
+        .first()
+        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .unwrap_or(0);
+    let end = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .unwrap_or(rec.length);
+    let new_len = end.saturating_sub(start);
+    let es = rec.kind.elem_size();
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, new_len * es);
+    let bytes = rt.heap.buffers.get(rec.buffer_id.0)
+        [rec.byte_offset + start * es..rec.byte_offset + (start + new_len) * es]
+        .to_vec();
+    *rt.heap.buffers.get_mut(new_buf.0) = bytes;
+    let new_rec = TypedArrayRecord {
+        kind: rec.kind,
+        buffer_obj: new_obj,
+        buffer_id: new_buf,
+        byte_offset: 0,
+        length: new_len,
+    };
+    Ok(JsValue::from_object(wrap_ta(rt, realm, new_rec)))
+}
+
+fn ta_map(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "map")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("TypedArray.map callback must be a function".into()));
+    }
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, rec.length * rec.kind.elem_size());
+    let new_rec = TypedArrayRecord {
+        kind: rec.kind,
+        buffer_obj: new_obj,
+        buffer_id: new_buf,
+        byte_offset: 0,
+        length: rec.length,
+    };
+    let out_obj = wrap_ta(rt, realm, new_rec);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(JsValue::from_object(out_obj));
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let mapped = rt.call_value(realm, cb, JsValue::UNDEFINED, &[el, JsValue::from_int32(i as i32), this])?;
+        write_ta_elem(rt, new_rec, i, mapped);
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::from_object(out_obj))
+}
+
+fn ta_for_each(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "forEach")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("TypedArray.forEach callback must be a function".into()));
+    }
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        rt.call_value(realm, cb, JsValue::UNDEFINED, &[el, JsValue::from_int32(i as i32), this])?;
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_index_of(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "indexOf")?;
+    let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        if rt.strict_eq(el, needle) {
+            return Ok(JsValue::from_int32(i as i32));
+        }
+    }
+    Ok(JsValue::from_int32(-1))
+}
+
+fn ta_includes(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "includes")?;
+    let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        if rt.strict_eq(el, needle)
+            || (el.as_number().is_some_and(|n| n.is_nan())
+                && needle.as_number().is_some_and(|n| n.is_nan()))
+        {
+            return Ok(JsValue::TRUE);
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn ta_join(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "join")?;
+    let sep = args
+        .first()
+        .filter(|v| !v.is_undefined())
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| ",".into());
+    let mut parts = Vec::with_capacity(rec.length);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        parts.push(rt.format_value(el));
+    }
+    Ok(rt.alloc_string_value(&parts.join(&sep)))
+}
+
+fn ta_reverse(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "reverse")?;
+    let es = rec.kind.elem_size();
+    let buf = rt.heap.buffers.get_mut(rec.buffer_id.0);
+    let mut lo = 0usize;
+    let mut hi = rec.length;
+    while lo + 1 < hi {
+        hi -= 1;
+        let p_lo = rec.byte_offset + lo * es;
+        let p_hi = rec.byte_offset + hi * es;
+        for b in 0..es {
+            buf.swap(p_lo + b, p_hi + b);
+        }
+        lo += 1;
+    }
+    Ok(this)
 }
 
 fn ta_iterator(
@@ -399,12 +737,7 @@ fn ta_iterator(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("TypedArray iterator called on non-object".into()));
-    };
-    if get_typed_array(rt, obj_id).is_none() {
-        return Err(VmError::TypeError("TypedArray iterator called on non-TypedArray".into()));
-    }
+    let _ = require_ta(rt, this, "iterator")?;
     let proto = rt.realms[realm.0 as usize].object_proto;
     let iter_obj = rt.heap.alloc_object(Some(proto));
     rt.heap.set_own_property(iter_obj, AtomId::VALUE, this);
@@ -432,7 +765,7 @@ fn ta_iter_next(
     if let Some(ta_obj) = ta_val.as_object() {
         if let Some(rec) = get_typed_array(rt, ta_obj) {
             if idx < rec.length {
-                let v = read_ta_elem(rt, rec, idx);
+                let v = read_ta_elem_mut(rt, rec, idx);
                 rt.heap
                     .set_own_property(iter_id, idx_atom, JsValue::from_int32((idx + 1) as i32));
                 rt.heap.set_own_property(res, AtomId::VALUE, v);
@@ -444,4 +777,264 @@ fn ta_iter_next(
     rt.heap.set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
     rt.heap.set_own_property(res, AtomId::DONE, JsValue::TRUE);
     Ok(JsValue::from_object(res))
+}
+
+// --- DataView ---
+
+fn ctor_data_view(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(buf_obj) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Err(VmError::TypeError("First argument to DataView must be an ArrayBuffer".into()));
+    };
+    let ex = rt.heap.objects.get(buf_obj.0).exotic;
+    let buffer_id = if ex != ObjectRecord::NO_EXOTIC {
+        match *rt.heap.exotics.get(ex) {
+            ExoticData::ArrayBuffer(b) => b,
+            _ => return Err(VmError::TypeError("First argument to DataView must be an ArrayBuffer".into())),
+        }
+    } else {
+        return Err(VmError::TypeError("First argument to DataView must be an ArrayBuffer".into()));
+    };
+    let total = rt.heap.buffers.get(buffer_id.0).len();
+    let byte_offset = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| v.to_number_lossy().max(0.0) as usize)
+        .unwrap_or(0);
+    if byte_offset > total {
+        return Err(VmError::RangeError("Start offset is outside the bounds of the buffer".into()));
+    }
+    let byte_length = match args.get(2).filter(|v| !v.is_undefined()) {
+        Some(v) => v.to_number_lossy().max(0.0) as usize,
+        None => total - byte_offset,
+    };
+    if byte_offset + byte_length > total {
+        return Err(VmError::RangeError("Invalid DataView length".into()));
+    }
+    let proto = rt.realms[realm.0 as usize].data_view_proto;
+    let obj = rt.heap.alloc_object_with_exotic(
+        Some(proto),
+        ExoticData::DataView {
+            buffer_obj: buf_obj,
+            buffer_id,
+            byte_offset,
+            byte_length,
+        },
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BUFFER.into(),
+        JsValue::from_object(buf_obj),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BYTE_LENGTH.into(),
+        JsValue::from_int32(byte_length as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::BYTE_OFFSET.into(),
+        JsValue::from_int32(byte_offset as i32),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    Ok(JsValue::from_object(obj))
+}
+
+fn dv_view(rt: &Runtime, this: JsValue, offset_arg: Option<&JsValue>, width: usize) -> Result<(BufferId, usize), VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError("DataView method called on non-DataView".into()));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    let (buf_id, base, len) = if ex != ObjectRecord::NO_EXOTIC {
+        match *rt.heap.exotics.get(ex) {
+            ExoticData::DataView {
+                buffer_id,
+                byte_offset,
+                byte_length,
+                ..
+            } => (buffer_id, byte_offset, byte_length),
+            _ => return Err(VmError::TypeError("DataView method called on non-DataView".into())),
+        }
+    } else {
+        return Err(VmError::TypeError("DataView method called on non-DataView".into()));
+    };
+    let rel_f = offset_arg.map(|v| v.to_number_lossy()).unwrap_or(0.0);
+    if !rel_f.is_finite() || rel_f < 0.0 {
+        return Err(VmError::RangeError("Offset is outside the bounds of the DataView".into()));
+    }
+    let rel = rel_f as usize;
+    if rel + width > len {
+        return Err(VmError::RangeError("Offset is outside the bounds of the DataView".into()));
+    }
+    Ok((buf_id, base + rel))
+}
+
+fn dv_get_i8(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 1)?;
+    Ok(JsValue::from_int32(rt.heap.buffers.get(b.0)[p] as i8 as i32))
+}
+fn dv_set_i8(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 1)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as i8 as u8;
+    rt.heap.buffers.get_mut(b.0)[p] = v;
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_u8(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 1)?;
+    Ok(JsValue::from_int32(rt.heap.buffers.get(b.0)[p] as i32))
+}
+fn dv_set_u8(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 1)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as u8;
+    rt.heap.buffers.get_mut(b.0)[p] = v;
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_i16(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 2)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [buf[p], buf[p + 1]];
+    let v = if le { i16::from_le_bytes(arr) } else { i16::from_be_bytes(arr) };
+    Ok(JsValue::from_int32(v as i32))
+}
+fn dv_set_i16(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 2)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as i16;
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 2].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_u16(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 2)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [buf[p], buf[p + 1]];
+    let v = if le { u16::from_le_bytes(arr) } else { u16::from_be_bytes(arr) };
+    Ok(JsValue::from_int32(v as i32))
+}
+fn dv_set_u16(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 2)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as u16;
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 2].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_i32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [buf[p], buf[p + 1], buf[p + 2], buf[p + 3]];
+    let v = if le { i32::from_le_bytes(arr) } else { i32::from_be_bytes(arr) };
+    Ok(JsValue::from_int32(v))
+}
+fn dv_set_i32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as i32;
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 4].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_u32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [buf[p], buf[p + 1], buf[p + 2], buf[p + 3]];
+    let v = if le { u32::from_le_bytes(arr) } else { u32::from_be_bytes(arr) };
+    Ok(JsValue::from_number(v as f64))
+}
+fn dv_set_u32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(0.0) as i64 as u32;
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 4].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_f32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [buf[p], buf[p + 1], buf[p + 2], buf[p + 3]];
+    let v = if le { f32::from_le_bytes(arr) } else { f32::from_be_bytes(arr) };
+    Ok(JsValue::from_number(v as f64))
+}
+fn dv_set_f32(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 4)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(f64::NAN) as f32;
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 4].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_f64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [
+        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
+        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+    ];
+    let v = if le { f64::from_le_bytes(arr) } else { f64::from_be_bytes(arr) };
+    Ok(JsValue::from_number(v))
+}
+fn dv_set_f64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let v = args.get(1).map(|x| x.to_number_lossy()).unwrap_or(f64::NAN);
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 8].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_bi64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [
+        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
+        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+    ];
+    let v = if le { i64::from_le_bytes(arr) } else { i64::from_be_bytes(arr) };
+    Ok(rt.alloc_bigint_value(JsBigInt::from_i64(v)))
+}
+fn dv_set_bi64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let v = match args.get(1).copied().and_then(|x| x.as_bigint()) {
+        Some(bi) => rt.heap.bigints.get(bi.0).to_i64_wrapping(),
+        None => return Err(VmError::TypeError("DataView.setBigInt64 requires a BigInt".into())),
+    };
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 8].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
+}
+fn dv_get_bu64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let le = args.get(1).is_some_and(|v| rt.is_truthy(*v));
+    let buf = rt.heap.buffers.get(b.0);
+    let arr = [
+        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
+        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+    ];
+    let v = if le { u64::from_le_bytes(arr) } else { u64::from_be_bytes(arr) };
+    Ok(rt.alloc_bigint_value(JsBigInt::from_u64(v)))
+}
+fn dv_set_bu64(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let (b, p) = dv_view(rt, this, args.first(), 8)?;
+    let v = match args.get(1).copied().and_then(|x| x.as_bigint()) {
+        Some(bi) => rt.heap.bigints.get(bi.0).to_u64_wrapping(),
+        None => return Err(VmError::TypeError("DataView.setBigUint64 requires a BigInt".into())),
+    };
+    let le = args.get(2).is_some_and(|x| rt.is_truthy(*x));
+    let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+    rt.heap.buffers.get_mut(b.0)[p..p + 8].copy_from_slice(&bytes);
+    Ok(JsValue::UNDEFINED)
 }

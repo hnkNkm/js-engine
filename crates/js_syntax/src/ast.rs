@@ -190,6 +190,7 @@ pub enum ExprKind {
     Bool(bool),
     Int(i32),
     Number(f64),
+    BigInt(AtomId),
     String(AtomId),
     RegExp {
         pattern: AtomId,

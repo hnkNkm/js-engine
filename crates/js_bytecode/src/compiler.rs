@@ -229,6 +229,7 @@ impl FnCompiler {
                 (Constant::Int(a), Constant::Int(b)) => *a == b,
                 (Constant::Float(a), Constant::Float(b)) => a.to_bits() == b.to_bits(),
                 (Constant::Atom(a), Constant::Atom(b)) => *a == b,
+                (Constant::BigInt(a), Constant::BigInt(b)) => *a == b,
                 _ => false,
             };
             if matched {
@@ -1928,6 +1929,10 @@ impl FnCompiler {
             }
             ExprKind::Number(n) => {
                 let c = self.add_const(Constant::Float(*n), span)?;
+                self.emit(Instruction::abx(OpCode::LoadConst, dst, c));
+            }
+            ExprKind::BigInt(atom) => {
+                let c = self.add_const(Constant::BigInt(*atom), span)?;
                 self.emit(Instruction::abx(OpCode::LoadConst, dst, c));
             }
             ExprKind::String(atom) => {

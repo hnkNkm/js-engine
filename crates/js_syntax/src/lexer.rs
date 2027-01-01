@@ -664,6 +664,17 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         }
 
         let raw = self.src[start as usize..self.pos].replace('_', "");
+        if self.peek() == Some(b'n') {
+            self.pos += 1;
+            if is_float {
+                return Err(LexError {
+                    message: "Invalid BigInt literal".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            }
+            let atom = self.atoms.intern(&raw);
+            return Ok(TokenKind::BigInt(atom));
+        }
         if !is_float {
             if let Ok(i) = raw.parse::<i32>() {
                 return Ok(TokenKind::Int(i));
@@ -699,6 +710,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             });
         }
         let raw = self.src[digits_start..self.pos].replace('_', "");
+        if self.peek() == Some(b'n') {
+            self.pos += 1;
+            let full = format!("{prefix}{raw}");
+            let atom = self.atoms.intern(&full);
+            return Ok(TokenKind::BigInt(atom));
+        }
         let val = u64::from_str_radix(&raw, radix).map_err(|_| LexError {
             message: "invalid radix literal".into(),
             span: Span::new(start, self.pos as u32),
