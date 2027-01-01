@@ -343,3 +343,92 @@ impl Instruction {
         (self.0 & 0xFFFF) as u16
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Instruction, OpCode};
+
+    #[test]
+    fn encodes_and_decodes_abc_abx_asbx_boundaries() {
+        let inst = Instruction::abc(OpCode::Call, 0, 0, 0);
+        assert_eq!(inst.op(), OpCode::Call);
+        assert_eq!((inst.a(), inst.b(), inst.c()), (0, 0, 0));
+        assert_eq!(inst.bx(), 0);
+        assert_eq!(inst.sbx(), 0);
+
+        let inst = Instruction::abc(OpCode::Call, 255, 128, 7);
+        assert_eq!(inst.op(), OpCode::Call);
+        assert_eq!((inst.a(), inst.b(), inst.c()), (255, 128, 7));
+        assert_eq!(inst.bx(), 0x8007);
+        assert_eq!(inst.sbx(), 0x8007u16 as i16);
+
+        let inst = Instruction::abc(OpCode::GetElem, 1, 2, 3);
+        assert_eq!(inst.op(), OpCode::GetElem);
+        assert_eq!(inst.bx(), 0x0203);
+        assert_eq!(inst.sbx(), 0x0203);
+
+        let inst = Instruction::abx(OpCode::LoadConst, 200, 0);
+        assert_eq!(inst.op(), OpCode::LoadConst);
+        assert_eq!(inst.a(), 200);
+        assert_eq!(inst.bx(), 0);
+        assert_eq!(inst.sbx(), 0);
+
+        let inst = Instruction::abx(OpCode::LoadConst, 17, u16::MAX);
+        assert_eq!(inst.op(), OpCode::LoadConst);
+        assert_eq!(inst.a(), 17);
+        assert_eq!(inst.bx(), u16::MAX);
+        assert_eq!(inst.sbx(), -1);
+
+        let inst = Instruction::asbx(OpCode::Jump, 3, i16::MIN);
+        assert_eq!(inst.op(), OpCode::Jump);
+        assert_eq!(inst.a(), 3);
+        assert_eq!(inst.sbx(), i16::MIN);
+        assert_eq!(inst.bx(), 0x8000);
+
+        let inst = Instruction::asbx(OpCode::Jump, 3, i16::MAX);
+        assert_eq!(inst.op(), OpCode::Jump);
+        assert_eq!(inst.a(), 3);
+        assert_eq!(inst.sbx(), i16::MAX);
+        assert_eq!(inst.bx(), 0x7FFF);
+
+        let inst = Instruction::asbx(OpCode::Jump, 3, -2);
+        assert_eq!(inst.sbx(), -2);
+        assert_eq!(inst.bx(), 0xFFFE);
+    }
+
+    #[test]
+    fn encodes_prop_extra_const_and_ic_slots() {
+        let extra = Instruction::prop_extra(0, 0);
+        assert_eq!(extra.prop_const_idx(), 0);
+        assert_eq!(extra.prop_ic_slot(), 0);
+
+        let extra = Instruction::prop_extra(u16::MAX, u16::MAX);
+        assert_eq!(extra.prop_const_idx(), u16::MAX);
+        assert_eq!(extra.prop_ic_slot(), u16::MAX);
+
+        let extra = Instruction::prop_extra(0x1234, 0xABCD);
+        assert_eq!(extra.prop_const_idx(), 0x1234);
+        assert_eq!(extra.prop_ic_slot(), 0xABCD);
+        assert_eq!(extra.0, 0x1234_ABCD);
+    }
+
+    #[test]
+    fn opcode_from_u8_and_name_cover_all_defined_values() {
+        assert_eq!(OpCode::from_u8(0), Some(OpCode::LoadUndefined));
+        assert_eq!(OpCode::from_u8(83), Some(OpCode::InitTemplateObject));
+        assert_eq!(OpCode::from_u8(84), None);
+        assert_eq!(OpCode::from_u8(255), None);
+
+        for v in 0..=83u8 {
+            let op = OpCode::from_u8(v).expect("opcode byte should decode");
+            assert_eq!(op as u8, v);
+            assert!(!op.name().is_empty());
+        }
+
+        assert_eq!(OpCode::LoadUndefined.name(), "LOAD_UNDEF");
+        assert_eq!(OpCode::GetProp.name(), "GET_PROP");
+        assert_eq!(OpCode::SetGlobal.name(), "SET_GLOBAL");
+        assert_eq!(OpCode::JumpIfNotUndef.name(), "JMP_IF_NOT_UNDEF");
+        assert_eq!(OpCode::InitTemplateObject.name(), "INIT_TEMPLATE_OBJ");
+    }
+}

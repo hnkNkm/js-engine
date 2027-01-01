@@ -3661,3 +3661,203 @@ fn kind_of_var(stmt_id: StmtId, arena: &AstArena) -> &VarKind {
         _ => unreachable!(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disasm::disassemble_chunk;
+    use js_common::AtomTable;
+    use js_syntax::parse_program;
+
+    fn parse(src: &str) -> (Program, AstArena, AtomTable) {
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        let program = parse_program(src, &mut atoms, &mut arena)
+            .unwrap_or_else(|e| panic!("parse failed for {src:?}: {} at {:?}", e.message, e.span));
+        (program, arena, atoms)
+    }
+
+    fn compile_script(src: &str) -> (BytecodeChunk, AtomTable) {
+        let (program, arena, atoms) = parse(src);
+        let chunk = compile_program(&program, &arena)
+            .unwrap_or_else(|e| panic!("compile failed for {src:?}: {}", e.message));
+        (chunk, atoms)
+    }
+
+    fn compile_module_chunk(src: &str) -> (BytecodeChunk, AtomTable) {
+        let (program, arena, atoms) = parse(src);
+        let chunk = compile_module(&program, &arena)
+            .unwrap_or_else(|e| panic!("compile failed for {src:?}: {}", e.message));
+        (chunk, atoms)
+    }
+
+    fn entry_proto(chunk: &BytecodeChunk) -> &FunctionProto {
+        &chunk.protos[chunk.entry_proto as usize]
+    }
+
+    fn opcodes(proto: &FunctionProto) -> Vec<OpCode> {
+        let mut out = Vec::new();
+        let mut pc = 0usize;
+        while pc < proto.code.len() {
+            let op = proto.code[pc].op();
+            out.push(op);
+            pc += match op {
+                OpCode::GetProp | OpCode::SetProp | OpCode::NewRegExp | OpCode::DefineAccessor => 2,
+                _ => 1,
+            };
+        }
+        out
+    }
+
+    fn const_atom<'a>(proto: &FunctionProto, atoms: &'a AtomTable, index: u16) -> &'a str {
+        match proto.constants.get(index as usize) {
+            Some(Constant::Atom(atom)) => atoms.get(*atom),
+            other => panic!("expected atom constant at index {index}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compiles_script_top_level_opcodes_and_constants() {
+        let (chunk, atoms) = compile_script("let x = 1; x;");
+        assert_eq!(chunk.protos.len(), 1);
+        assert_eq!(chunk.entry_proto, 0);
+        let proto = entry_proto(&chunk);
+        assert_eq!(
+            opcodes(proto),
+            vec![
+                OpCode::LoadUndefined,
+                OpCode::LoadSmi,
+                OpCode::SetGlobal,
+                OpCode::GetGlobal,
+                OpCode::Return,
+            ]
+        );
+        assert_eq!(proto.code[0].a(), 0);
+        assert_eq!(proto.code[1].a(), 1);
+        assert_eq!(proto.code[1].sbx(), 1);
+        assert_eq!(proto.code[2].a(), 1);
+        assert_eq!(proto.code[3].a(), 0);
+        assert_eq!(proto.code[4].a(), 0);
+        assert_eq!(proto.code[2].bx(), 0);
+        assert_eq!(proto.code[3].bx(), 0);
+        assert_eq!(proto.constants.len(), 1);
+        assert_eq!(const_atom(proto, &atoms, 0), "x");
+        assert_eq!(proto.param_count, 0);
+        assert_eq!(proto.max_regs, 2);
+        assert_eq!(proto.ic_count, 0);
+        assert!(proto.nested_protos.is_empty());
+    }
+
+    #[test]
+    fn compiles_nested_closures_and_upvalues() {
+        let (chunk, atoms) = compile_script("function outer(a) { return () => a; }");
+        assert_eq!(chunk.protos.len(), 3);
+        assert_eq!(chunk.entry_proto as usize, chunk.protos.len() - 1);
+        let entry = entry_proto(&chunk);
+        assert!(opcodes(entry).contains(&OpCode::Closure));
+        assert!(opcodes(entry).contains(&OpCode::SetGlobal));
+        assert_eq!(entry.nested_protos, vec![1]);
+
+        let outer = &chunk.protos[entry.nested_protos[0] as usize];
+        assert_eq!(outer.name.map(|a| atoms.get(a)), Some("outer"));
+        assert_eq!(outer.param_count, 1);
+        assert_eq!(outer.nested_protos, vec![0]);
+        assert!(opcodes(outer).contains(&OpCode::Closure));
+
+        let arrow = &chunk.protos[outer.nested_protos[0] as usize];
+        assert_eq!(arrow.name, None);
+        assert!(arrow.is_arrow);
+        assert_eq!(arrow.param_count, 0);
+        assert_eq!(
+            arrow.upvalues,
+            vec![UpvalueDesc {
+                is_local: true,
+                index: 0,
+            }]
+        );
+        let arrow_ops = opcodes(arrow);
+        assert!(arrow_ops.contains(&OpCode::GetUpval));
+        assert_eq!(arrow_ops.last(), Some(&OpCode::Return));
+    }
+
+    #[test]
+    fn compiles_module_imports_and_exports_without_set_global() {
+        let (chunk, atoms) =
+            compile_module_chunk(r#"import {x as y} from "m"; export const z = y;"#);
+        assert_eq!(chunk.protos.len(), 1);
+        assert_eq!(chunk.entry_proto, 0);
+        let proto = entry_proto(&chunk);
+        let ops = opcodes(proto);
+        assert!(ops.contains(&OpCode::ImportModule));
+        assert!(ops.contains(&OpCode::GetProp));
+        assert!(ops.contains(&OpCode::ExportBinding));
+        assert!(!ops.contains(&OpCode::SetGlobal));
+
+        let import_pc = proto
+            .code
+            .iter()
+            .position(|inst| inst.op() == OpCode::ImportModule)
+            .expect("missing ImportModule");
+        assert_eq!(const_atom(proto, &atoms, proto.code[import_pc].bx()), "m");
+
+        let get_pc = proto
+            .code
+            .iter()
+            .position(|inst| inst.op() == OpCode::GetProp)
+            .expect("missing GetProp");
+        let extra = proto.code[get_pc + 1];
+        assert_eq!(const_atom(proto, &atoms, extra.prop_const_idx()), "x");
+        assert_eq!(extra.prop_ic_slot(), 0);
+        assert_eq!(proto.ic_count, 1);
+
+        let export_pc = proto
+            .code
+            .iter()
+            .position(|inst| inst.op() == OpCode::ExportBinding)
+            .expect("missing ExportBinding");
+        assert_eq!(const_atom(proto, &atoms, proto.code[export_pc].bx()), "z");
+    }
+
+    #[test]
+    fn reports_compile_errors_for_unresolved_break_and_excess_params() {
+        let (program, arena, _) = parse("break;");
+        let err = compile_program(&program, &arena).expect_err("expected break error");
+        assert_eq!(err.message, "'break' target not found");
+        assert_eq!(err.span.start, 0);
+
+        let params: Vec<String> = (0..251).map(|i| format!("p{i}")).collect();
+        let src = format!("function f({}) {{}}", params.join(", "));
+        let (program, arena, _) = parse(&src);
+        let err = compile_program(&program, &arena).expect_err("expected parameter limit error");
+        assert_eq!(err.message, "function exceeded parameter limit");
+        assert_eq!(err.span.start, 0);
+    }
+
+    #[test]
+    fn disassembles_script_and_two_word_instructions() {
+        let (chunk, atoms) = compile_script("let x = 1; x;");
+        let text = disassemble_chunk(&chunk, &atoms);
+        assert!(text.contains("== proto #0 <script>"));
+        assert!(text.contains("LOAD_SMI"));
+        assert!(text.contains("SET_GLOBAL"));
+        assert!(text.contains("GET_GLOBAL"));
+        assert!(text.contains("\"x\""));
+        assert!(text.contains("RETURN"));
+
+        let (chunk, atoms) = compile_script("const r = /ab/g; r.source;");
+        let text = disassemble_chunk(&chunk, &atoms);
+        assert!(text.contains("NEW_REGEXP"));
+        assert!(text.contains("/\"ab\"/\"g\""));
+        assert!(text.contains("GET_PROP"));
+        assert!(text.contains("; ic#0"));
+        assert!(text.contains("ic_slots=1"));
+
+        let (chunk, atoms) = compile_module_chunk(r#"import {x} from "m"; export const y = x;"#);
+        let text = disassemble_chunk(&chunk, &atoms);
+        assert!(text.contains("IMPORT_MODULE"));
+        assert!(text.contains("EXPORT_BINDING"));
+        assert!(text.contains("GET_PROP"));
+        assert!(text.contains("; ic#0"));
+        assert!(!text.contains("SET_GLOBAL"));
+    }
+}
