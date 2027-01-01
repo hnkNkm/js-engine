@@ -126,3 +126,12 @@ cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json re
 | 型・値 | IEEE 754 `Number`, 任意精度 `BigInt` (`+ - * / % ** ~ & \| ^ << >>`, `asIntN`/`asUintN`), 3階層 `String` (6B SSO / Atom / Latin-1 & UTF-16), `Symbol` (`@@iterator`, `@@toStringTag`, `@@toPrimitive`, `@@hasInstance`, `@@isConcatSpreadable`) |
 | 標準組み込み | `Object` (`keys`/`values`/`entries`/`fromEntries`/`groupBy`/`assign`/`defineProperty`/`defineProperties`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`seal`/`freeze`/`preventExtensions`), `Array` (ES2023 非破壊 `toReversed`/`toSorted`/`toSpliced`/`with`・`flatMap`・`findLast`/`findLastIndex`・名前付きプロパティ/`freeze`), `String` (`raw`/`fromCodePoint`/`matchAll`/関数replacer), `Number` (`isSafeInteger`/`toExponential`/`toPrecision`/定数群), `Math`, `Date` (UTC/ISO/Local), `encodeURI`/`decodeURI` 系, `JSON`, `RegExp` (PikeVM・`.index`/`.input`), `Error` 系 (`TypeError`/`ReferenceError`/`SyntaxError`/`RangeError`/`URIError`/`EvalError`/`AggregateError`) |
 | コレクション・メタ・バイナリ・Web基盤 | `Map` (`groupBy` 含む)/`Set` (ES2025 `union`/`intersection`/`difference`/`symmetricDifference`/`isSubsetOf`/`isSupersetOf`/`isDisjointFrom`), `WeakMap`/`WeakSet`/`WeakRef` (Ephemeron GC), `Proxy` (`revocable` 含む) / `Reflect`, `ArrayBuffer`, 全11種 `TypedArray` (`Int8`〜`Float64`, `Uint8Clamped`, `BigInt64`/`BigUint64`), `DataView` (BE/LE), `structuredClone` (循環参照対応) |
+
+---
+
+## ライセンス
+
+本プロジェクトは MIT OR Apache-2.0 のデュアルライセンスです。いずれかを選択して利用できます。
+
+- [LICENSE-MIT](LICENSE-MIT) (MIT License)
+- [LICENSE-APACHE](LICENSE-APACHE) (Apache License 2.0)
