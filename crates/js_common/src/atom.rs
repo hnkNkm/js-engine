@@ -240,3 +240,50 @@ impl AtomTable {
         self.strings.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_table_contains_all_well_known_atoms() {
+        let table = AtomTable::new();
+        for &(id, s) in WellKnownAtoms::LIST {
+            assert_eq!(table.get(id), s);
+            assert_eq!(table.lookup(s), Some(id));
+        }
+        assert_eq!(table.lookup("length"), Some(AtomId::LENGTH));
+        assert_eq!(table.lookup("nope"), None);
+        assert_eq!(table.len(), WellKnownAtoms::LIST.len());
+    }
+
+    #[test]
+    fn intern_assigns_sequential_ids_and_deduplicates() {
+        let mut table = AtomTable::new();
+        let base = table.len();
+
+        let first = table.intern("hello");
+        assert_eq!(first, AtomId(base as u32));
+        assert_eq!(table.len(), base + 1);
+
+        let second = table.intern("world");
+        assert_eq!(second, AtomId((base + 1) as u32));
+        assert_eq!(table.len(), base + 2);
+
+        assert_eq!(table.intern("hello"), first);
+        assert_eq!(table.intern("world"), second);
+        assert_eq!(table.len(), base + 2);
+
+        assert_eq!(table.get(first), "hello");
+        assert_eq!(table.get(second), "world");
+        assert_eq!(table.lookup("hello"), Some(first));
+    }
+
+    #[test]
+    fn empty_string_maps_to_empty_atom() {
+        let mut table = AtomTable::new();
+        assert_eq!(table.intern(""), AtomId::EMPTY);
+        assert_eq!(table.get(AtomId::EMPTY), "");
+        assert_eq!(table.lookup(""), Some(AtomId::EMPTY));
+    }
+}

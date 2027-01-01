@@ -74,3 +74,50 @@ impl SourceFile {
         format!("{}:{}:{}: {}", self.name, lc.line, lc.col, message)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_takes_outer_bounds_in_both_orders() {
+        let a = Span::new(5, 10);
+        let b = Span::new(2, 7);
+        let expected = Span::new(2, 10);
+        assert_eq!(a.merge(b), expected);
+        assert_eq!(b.merge(a), expected);
+
+        let disjoint = Span::new(20, 30);
+        assert_eq!(a.merge(disjoint), Span::new(5, 30));
+        assert_eq!(disjoint.merge(a), Span::new(5, 30));
+
+        assert_eq!(Span::DUMMY.merge(Span::new(1, 2)), Span::new(0, 2));
+    }
+
+    #[test]
+    fn line_col_and_diagnostic_for_ascii() {
+        let file = SourceFile::new("test.js", "let x = 1;\nlet y = 2;\n");
+        assert_eq!(file.line_col(0), LineCol { line: 1, col: 1 });
+        assert_eq!(file.line_col(11), LineCol { line: 2, col: 1 });
+        assert_eq!(file.line_col(15), LineCol { line: 2, col: 5 });
+        assert_eq!(
+            file.format_diagnostic(Span::new(15, 16), "unexpected token"),
+            "test.js:2:5: unexpected token"
+        );
+    }
+
+    #[test]
+    fn line_col_and_diagnostic_for_utf8() {
+        // "const é = 1;\nconst 😀 = 2;"
+        // é occupies 2 bytes on line 1; line 2 starts at byte 14 and 😀 occupies 4 bytes.
+        let file = SourceFile::new("utf8.js", "const é = 1;\nconst 😀 = 2;");
+        assert_eq!(file.line_col(8), LineCol { line: 1, col: 8 });
+        assert_eq!(file.line_col(14), LineCol { line: 2, col: 1 });
+        assert_eq!(file.line_col(20), LineCol { line: 2, col: 7 });
+        assert_eq!(file.line_col(24), LineCol { line: 2, col: 8 });
+        assert_eq!(
+            file.format_diagnostic(Span::new(20, 24), "unexpected emoji"),
+            "utf8.js:2:7: unexpected emoji"
+        );
+    }
+}
