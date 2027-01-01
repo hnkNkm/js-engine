@@ -501,8 +501,8 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::New
                 | TokenKind::Await
                 | TokenKind::Yield
-                | TokenKind::TemplateHead(_)
-                | TokenKind::TemplateMiddle(_)
+                | TokenKind::TemplateHead { .. }
+                | TokenKind::TemplateMiddle { .. }
         );
 
         Ok(Token::new(kind, Span::new(start, self.pos as u32), had_newline))
@@ -822,25 +822,36 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
     }
 
     fn lex_template(&mut self, is_head: bool, start: u32) -> Result<TokenKind, LexError> {
+        let raw_start = self.pos;
         let mut buf = String::new();
         while let Some(b) = self.peek() {
             if b == b'`' {
+                let raw_end = self.pos;
                 self.pos += 1;
-                let atom = self.atoms.intern(&buf);
+                let raw_norm = self.src[raw_start..raw_end]
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let cooked = self.atoms.intern(&buf);
+                let raw = self.atoms.intern(&raw_norm);
                 return Ok(if is_head {
-                    TokenKind::TemplateNoSub(atom)
+                    TokenKind::TemplateNoSub { cooked, raw }
                 } else {
-                    TokenKind::TemplateTail(atom)
+                    TokenKind::TemplateTail { cooked, raw }
                 });
             }
             if b == b'$' && self.peek_at(1) == Some(b'{') {
+                let raw_end = self.pos;
                 self.pos += 2;
                 self.template_braces.push(0);
-                let atom = self.atoms.intern(&buf);
+                let raw_norm = self.src[raw_start..raw_end]
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                let cooked = self.atoms.intern(&buf);
+                let raw = self.atoms.intern(&raw_norm);
                 return Ok(if is_head {
-                    TokenKind::TemplateHead(atom)
+                    TokenKind::TemplateHead { cooked, raw }
                 } else {
-                    TokenKind::TemplateMiddle(atom)
+                    TokenKind::TemplateMiddle { cooked, raw }
                 });
             }
             if b == b'\\' {
@@ -857,6 +868,42 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     b'`' => buf.push('`'),
                     b'$' => buf.push('$'),
                     b'0' => buf.push('\0'),
+                    b'x' => {
+                        let ch = self.lex_hex_escape(2, start)?;
+                        buf.push(ch);
+                    }
+                    b'u' => {
+                        if self.peek() == Some(b'{') {
+                            self.pos += 1;
+                            let code_start = self.pos;
+                            while let Some(h) = self.peek() {
+                                if h == b'}' {
+                                    break;
+                                }
+                                self.pos += 1;
+                            }
+                            if self.peek() != Some(b'}') {
+                                return Err(LexError {
+                                    message: "unterminated unicode escape".into(),
+                                    span: Span::new(start, self.pos as u32),
+                                });
+                            }
+                            let hex = &self.src[code_start..self.pos];
+                            self.pos += 1;
+                            let code = u32::from_str_radix(hex, 16).map_err(|_| LexError {
+                                message: "invalid unicode escape".into(),
+                                span: Span::new(start, self.pos as u32),
+                            })?;
+                            let ch = char::from_u32(code).ok_or_else(|| LexError {
+                                message: "unicode code point out of range".into(),
+                                span: Span::new(start, self.pos as u32),
+                            })?;
+                            buf.push(ch);
+                        } else {
+                            let ch = self.lex_hex_escape(4, start)?;
+                            buf.push(ch);
+                        }
+                    }
                     other => buf.push(other as char),
                 }
             } else {

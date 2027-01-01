@@ -111,7 +111,8 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::SuperConstruct
             | OpCode::Await
             | OpCode::Yield
-            | OpCode::ImportAsync => {
+            | OpCode::ImportAsync
+            | OpCode::InitTemplateObject => {
                 let _ = writeln!(
                     out,
                     "  {pc:04}  {:<18} r{}, r{}",

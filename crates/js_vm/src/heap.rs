@@ -141,6 +141,8 @@ pub struct SymbolEntry {
 #[derive(Clone, Debug)]
 pub struct JsArray {
     pub elements: Vec<JsValue>,
+    pub props: Option<ObjectId>,
+    pub frozen: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -305,7 +307,20 @@ impl Heap {
 
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrayId {
         self.allocs_since_gc += 1;
-        ArrayId(self.arrays.alloc(JsArray { elements }))
+        ArrayId(self.arrays.alloc(JsArray {
+            elements,
+            props: None,
+            frozen: false,
+        }))
+    }
+
+    pub fn ensure_array_backing_object(&mut self, arr_id: ArrayId) -> ObjectId {
+        if let Some(existing) = self.arrays.get(arr_id.0).props {
+            return existing;
+        }
+        let obj = self.alloc_object(None);
+        self.arrays.get_mut(arr_id.0).props = Some(obj);
+        obj
     }
 
     pub fn alloc_function(

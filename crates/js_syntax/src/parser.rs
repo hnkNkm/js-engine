@@ -2,7 +2,8 @@ use js_common::{AtomId, AtomTable, Span};
 
 use crate::ast::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingArrayElem, BindingPattern, BindingProp,
-    CallArg, ClassData, ClassField, ClassMember, ExportSpecifier, ExprId, ExprKind, FunctionData,
+    CallArg, ClassData, ClassField, ClassMember, ClassStaticItem, ExportSpecifier, ExprId,
+    ExprKind, FunctionData,
     ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program, PropKeyKind, PropKind, StmtId,
     StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
@@ -152,6 +153,18 @@ impl<'a> Parser<'a> {
             return self.parse_function_decl(true, start);
         }
 
+        if let TokenKind::Ident(label) = self.cur().kind {
+            if self.peek_at(1).kind == TokenKind::Colon {
+                let start = self.advance().span;
+                self.advance(); // ':'
+                let body = self.parse_statement()?;
+                let end = self.arena.stmt(body).span;
+                return Ok(self
+                    .arena
+                    .alloc_stmt(StmtKind::Labeled { label, body }, start.merge(end)));
+            }
+        }
+
         match self.cur().kind {
             TokenKind::Semicolon => {
                 let tok = self.advance();
@@ -178,13 +191,33 @@ impl<'a> Parser<'a> {
             TokenKind::Return => self.parse_return(),
             TokenKind::Break => {
                 let tok = self.advance();
+                let label = if !self.cur().had_newline_before {
+                    if let TokenKind::Ident(lbl) = self.cur().kind {
+                        self.advance();
+                        Some(lbl)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.expect_semicolon_asi()?;
-                Ok(self.arena.alloc_stmt(StmtKind::Break, tok.span))
+                Ok(self.arena.alloc_stmt(StmtKind::Break(label), tok.span))
             }
             TokenKind::Continue => {
                 let tok = self.advance();
+                let label = if !self.cur().had_newline_before {
+                    if let TokenKind::Ident(lbl) = self.cur().kind {
+                        self.advance();
+                        Some(lbl)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 self.expect_semicolon_asi()?;
-                Ok(self.arena.alloc_stmt(StmtKind::Continue, tok.span))
+                Ok(self.arena.alloc_stmt(StmtKind::Continue(label), tok.span))
             }
             _ => {
                 let expr = self.parse_expression()?;
@@ -539,12 +572,20 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LBrace, "expected '{' in class body")?;
         let mut constructor = None;
         let mut fields = Vec::new();
+        let mut static_items = Vec::new();
         let mut members = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
             if self.eat(TokenKind::Semicolon) {
                 continue;
             }
             let m_start = self.cur().span;
+            if self.is_ident_text(self.cur(), "static") && self.peek_at(1).kind == TokenKind::LBrace
+            {
+                self.advance();
+                let block = self.parse_block()?;
+                static_items.push(ClassStaticItem::Block(block));
+                continue;
+            }
             let mut is_static = false;
             if self.is_ident_text(self.cur(), "static")
                 && !matches!(
@@ -608,12 +649,17 @@ impl<'a> Parser<'a> {
                 };
                 let end = self.prev().span;
                 self.expect_semicolon_asi()?;
-                fields.push(ClassField {
+                let field = ClassField {
                     key,
                     is_static,
                     init,
                     span: m_start.merge(end),
-                });
+                };
+                if is_static {
+                    static_items.push(ClassStaticItem::Field(field));
+                } else {
+                    fields.push(field);
+                }
                 continue;
             }
             let func =
@@ -641,6 +687,7 @@ impl<'a> Parser<'a> {
             super_class,
             constructor,
             fields,
+            static_items,
             members,
             span: start.merge(end),
         })
@@ -1097,6 +1144,8 @@ impl<'a> Parser<'a> {
         if let Some(op) = op {
             match self.arena.expr(left).kind {
                 ExprKind::Ident(_) | ExprKind::MemberProp { .. } | ExprKind::MemberElem { .. } => {}
+                ExprKind::ArrayLiteral(_) | ExprKind::ObjectLiteral(_)
+                    if op == AssignOp::Assign => {}
                 _ => {
                     return Err(ParseError {
                         message: "invalid assignment target".into(),
@@ -1395,6 +1444,19 @@ impl<'a> Parser<'a> {
                         span,
                     );
                 }
+                TokenKind::TemplateNoSub { .. } | TokenKind::TemplateHead { .. } => {
+                    let parts = self.parse_template_parts()?;
+                    let span = self.arena.expr(expr).span.merge(parts.end);
+                    expr = self.arena.alloc_expr(
+                        ExprKind::TaggedTemplate {
+                            tag: expr,
+                            quasis: parts.quasis,
+                            raw_quasis: parts.raw_quasis,
+                            exprs: parts.exprs,
+                        },
+                        span,
+                    );
+                }
                 TokenKind::PlusPlus if !self.cur().had_newline_before => {
                     let end = self.advance().span;
                     let span = self.arena.expr(expr).span.merge(end);
@@ -1553,37 +1615,19 @@ impl<'a> Parser<'a> {
                     .arena
                     .alloc_expr(ExprKind::RegExp { pattern, flags }, tok.span))
             }
-            TokenKind::TemplateNoSub(s) => {
+            TokenKind::TemplateNoSub { cooked, .. } => {
                 self.advance();
-                Ok(self.arena.alloc_expr(ExprKind::String(s), tok.span))
+                Ok(self.arena.alloc_expr(ExprKind::String(cooked), tok.span))
             }
-            TokenKind::TemplateHead(head) => {
-                let start = self.advance().span;
-                let mut quasis = vec![head];
-                let mut exprs = Vec::new();
-                loop {
-                    exprs.push(self.parse_expression()?);
-                    match self.cur().kind {
-                        TokenKind::TemplateMiddle(mid) => {
-                            self.advance();
-                            quasis.push(mid);
-                        }
-                        TokenKind::TemplateTail(tail) => {
-                            let end = self.advance().span;
-                            quasis.push(tail);
-                            return Ok(self.arena.alloc_expr(
-                                ExprKind::TemplateLiteral { quasis, exprs },
-                                start.merge(end),
-                            ));
-                        }
-                        _ => {
-                            return Err(ParseError {
-                                message: "expected template continuation".into(),
-                                span: self.cur().span,
-                            });
-                        }
-                    }
-                }
+            TokenKind::TemplateHead { .. } => {
+                let parts = self.parse_template_parts()?;
+                Ok(self.arena.alloc_expr(
+                    ExprKind::TemplateLiteral {
+                        quasis: parts.quasis,
+                        exprs: parts.exprs,
+                    },
+                    tok.span.merge(parts.end),
+                ))
             }
             TokenKind::This => {
                 self.advance();
@@ -1646,10 +1690,65 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_template_parts(&mut self) -> Result<TemplateParts, ParseError> {
+        match self.cur().kind {
+            TokenKind::TemplateNoSub { cooked, raw } => {
+                let end = self.advance().span;
+                Ok(TemplateParts {
+                    quasis: vec![cooked],
+                    raw_quasis: vec![raw],
+                    exprs: Vec::new(),
+                    end,
+                })
+            }
+            TokenKind::TemplateHead { cooked, raw } => {
+                self.advance();
+                let mut quasis = vec![cooked];
+                let mut raw_quasis = vec![raw];
+                let mut exprs = Vec::new();
+                loop {
+                    exprs.push(self.parse_expression()?);
+                    match self.cur().kind {
+                        TokenKind::TemplateMiddle { cooked, raw } => {
+                            self.advance();
+                            quasis.push(cooked);
+                            raw_quasis.push(raw);
+                        }
+                        TokenKind::TemplateTail { cooked, raw } => {
+                            let end = self.advance().span;
+                            quasis.push(cooked);
+                            raw_quasis.push(raw);
+                            return Ok(TemplateParts {
+                                quasis,
+                                raw_quasis,
+                                exprs,
+                                end,
+                            });
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                message: "expected template continuation".into(),
+                                span: self.cur().span,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => Err(ParseError {
+                message: "expected template literal".into(),
+                span: self.cur().span,
+            }),
+        }
+    }
+
     fn parse_array_literal(&mut self) -> Result<ExprId, ParseError> {
         let start = self.advance().span;
         let mut elements = Vec::new();
         while !self.check(TokenKind::RBracket) && !self.check(TokenKind::Eof) {
+            if self.eat(TokenKind::Comma) {
+                elements.push(ArrayElem::Hole);
+                continue;
+            }
             if self.eat(TokenKind::DotDotDot) {
                 elements.push(ArrayElem::Spread(self.parse_assignment()?));
             } else {
@@ -1747,7 +1846,21 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Colon) {
                 self.parse_assignment()?
             } else if let PropKeyKind::Atom(atom) = key {
-                self.arena.alloc_expr(ExprKind::Ident(atom), prop_start)
+                let ident_expr = self.arena.alloc_expr(ExprKind::Ident(atom), prop_start);
+                if self.eat(TokenKind::Assign) {
+                    let def_val = self.parse_assignment()?;
+                    let span = prop_start.merge(self.arena.expr(def_val).span);
+                    self.arena.alloc_expr(
+                        ExprKind::Assign {
+                            op: AssignOp::Assign,
+                            target: ident_expr,
+                            value: def_val,
+                        },
+                        span,
+                    )
+                } else {
+                    ident_expr
+                }
             } else {
                 return Err(ParseError {
                     message: "expected ':' for computed property".into(),
@@ -1770,6 +1883,13 @@ impl<'a> Parser<'a> {
             .arena
             .alloc_expr(ExprKind::ObjectLiteral(props), start.merge(end)))
     }
+}
+
+struct TemplateParts {
+    quasis: Vec<AtomId>,
+    raw_quasis: Vec<AtomId>,
+    exprs: Vec<ExprId>,
+    end: Span,
 }
 
 enum InfixOp {

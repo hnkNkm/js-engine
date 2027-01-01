@@ -13,10 +13,22 @@ pub enum TokenKind {
         pattern: AtomId,
         flags: AtomId,
     },
-    TemplateNoSub(AtomId),
-    TemplateHead(AtomId),
-    TemplateMiddle(AtomId),
-    TemplateTail(AtomId),
+    TemplateNoSub {
+        cooked: AtomId,
+        raw: AtomId,
+    },
+    TemplateHead {
+        cooked: AtomId,
+        raw: AtomId,
+    },
+    TemplateMiddle {
+        cooked: AtomId,
+        raw: AtomId,
+    },
+    TemplateTail {
+        cooked: AtomId,
+        raw: AtomId,
+    },
 
     // Keywords
     Let,

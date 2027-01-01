@@ -1255,6 +1255,9 @@ impl Runtime {
                 for &val in &arr.elements {
                     tracer.mark_value(val);
                 }
+                if let Some(p) = arr.props {
+                    tracer.mark_object(p);
+                }
             }
             GcNode::Function(id) => {
                 if !self.heap.functions.is_live(id.0)
@@ -2512,7 +2515,14 @@ impl Runtime {
                         self.pop_roots(root_mark);
                         proto_hit
                     } else if let Some(arr_id) = obj_val.as_array() {
-                        if let PropKey::Atom(atom) = key {
+                        let own_prop_hit = if let Some(p) = self.heap.arrays.get(arr_id.0).props {
+                            self.heap.has_property(p, key)
+                        } else {
+                            false
+                        };
+                        if own_prop_hit {
+                            true
+                        } else if let PropKey::Atom(atom) = key {
                             if atom == AtomId::LENGTH {
                                 true
                             } else if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
@@ -3100,6 +3110,23 @@ impl Runtime {
                     }
                     self.regs[reg_base + a] = JsValue::from_object(promise_obj);
                 }
+                OpCode::InitTemplateObject => {
+                    let tpl_val = self.regs[reg_base + a];
+                    let raw_val = self.regs[reg_base + inst.b() as usize];
+                    if let (Some(tpl_id), Some(raw_id)) = (tpl_val.as_array(), raw_val.as_array()) {
+                        self.heap.arrays.get_mut(raw_id.0).frozen = true;
+                        let backing = self.heap.ensure_array_backing_object(tpl_id);
+                        let raw_atom = self.atoms.intern("raw");
+                        self.heap.set_own_property_with_flags(
+                            backing,
+                            raw_atom.into(),
+                            raw_val,
+                            PropertyFlags::NON_ENUM_CONST,
+                        );
+                        self.heap.freeze_object(backing);
+                        self.heap.arrays.get_mut(tpl_id.0).frozen = true;
+                    }
+                }
                 OpCode::NewRegExp => {
                     let extra = self.heap.protos[proto_id as usize].code[pc + 1];
                     self.frames[frame_idx].pc = pc + 2;
@@ -3265,6 +3292,11 @@ impl Runtime {
                     self.heap.arrays.get(arr_id.0).elements.len() as i32,
                 ))
             } else {
+                if let Some(p) = self.heap.arrays.get(arr_id.0).props {
+                    if self.heap.has_property(p, pk) {
+                        return self.get_object_prop_with_receiver(realm, p, obj_val, pk);
+                    }
+                }
                 let arr_proto = self.realms[realm.0 as usize].array_proto;
                 self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk)
             }
@@ -3393,6 +3425,27 @@ impl Runtime {
                 }
             }
             Ok(())
+        } else if let Some(arr_id) = obj_val.as_array() {
+            if self.heap.arrays.get(arr_id.0).frozen {
+                return Err(VmError::TypeError(
+                    "Cannot assign to read only property of frozen array".into(),
+                ));
+            }
+            if key == AtomId::LENGTH {
+                let n = to_number_strict(self, val);
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                    return Err(VmError::RangeError("Invalid array length".into()));
+                }
+                self.heap
+                    .arrays
+                    .get_mut(arr_id.0)
+                    .elements
+                    .resize(n as usize, JsValue::UNDEFINED);
+                return Ok(());
+            }
+            let backing = self.heap.ensure_array_backing_object(arr_id);
+            self.heap.set_own_property_key(backing, pk, val);
+            Ok(())
         } else if let Some(fn_id) = obj_val.as_function() {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             if key == AtomId::PROTOTYPE {
@@ -3446,6 +3499,11 @@ impl Runtime {
                 return Ok(JsValue::from_int32(
                     self.heap.arrays.get(arr_id.0).elements.len() as i32,
                 ));
+            }
+            if let Some(p) = self.heap.arrays.get(arr_id.0).props {
+                if self.heap.has_property(p, key) {
+                    return self.get_object_prop_with_receiver(realm, p, obj_val, key);
+                }
             }
             let arr_proto = self.realms[realm.0 as usize].array_proto;
             return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, key);
@@ -3502,6 +3560,11 @@ impl Runtime {
         val: JsValue,
     ) -> Result<(), VmError> {
         if let Some(arr_id) = obj_val.as_array() {
+            if self.heap.arrays.get(arr_id.0).frozen {
+                return Err(VmError::TypeError(
+                    "Cannot assign to read only property of frozen array".into(),
+                ));
+            }
             if let Some(idx) = key_val.as_int32() {
                 if idx >= 0 {
                     let i = idx as usize;
@@ -3512,7 +3575,23 @@ impl Runtime {
                     }
                     arr.elements[i] = val;
                 }
+                return Ok(());
             }
+            let key = self.value_to_prop_key(key_val);
+            if key == PropKey::Atom(AtomId::LENGTH) {
+                let n = to_number_strict(self, val);
+                if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
+                    return Err(VmError::RangeError("Invalid array length".into()));
+                }
+                self.heap
+                    .arrays
+                    .get_mut(arr_id.0)
+                    .elements
+                    .resize(n as usize, JsValue::UNDEFINED);
+                return Ok(());
+            }
+            let backing = self.heap.ensure_array_backing_object(arr_id);
+            self.heap.set_own_property_key(backing, key, val);
             return Ok(());
         }
         if let Some(obj_id) = obj_val.as_object() {

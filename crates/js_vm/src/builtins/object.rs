@@ -274,6 +274,19 @@ fn object_keys(
             rt.push_root(k);
             keys.push(k);
         }
+        if let Some(p) = rt.heap.arrays.get(arr.0).props {
+            let atoms = rt.heap.own_enumerable_atoms(p);
+            for a in atoms {
+                let s = rt.atoms.get(a);
+                if s.starts_with('\0') {
+                    continue;
+                }
+                let s = s.to_string();
+                let k = rt.alloc_string_value(&s);
+                rt.push_root(k);
+                keys.push(k);
+            }
+        }
     }
     let _ = rt.gc_safepoint();
     let arr = JsValue::from_array(rt.heap.alloc_array(keys));
@@ -556,6 +569,11 @@ fn object_freeze(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
         rt.heap.freeze_object(obj);
+    } else if let Some(arr) = val.as_array() {
+        rt.heap.arrays.get_mut(arr.0).frozen = true;
+        if let Some(p) = rt.heap.arrays.get(arr.0).props {
+            rt.heap.freeze_object(p);
+        }
     }
     Ok(val)
 }
@@ -569,6 +587,9 @@ fn object_is_frozen(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
         return Ok(JsValue::from_bool(rt.heap.is_frozen(obj)));
+    }
+    if let Some(arr) = val.as_array() {
+        return Ok(JsValue::from_bool(rt.heap.arrays.get(arr.0).frozen));
     }
     Ok(JsValue::TRUE)
 }
@@ -690,6 +711,18 @@ fn object_get_own_property_names(
             names.push(k);
         }
         names.push(JsValue::try_from_inline_ascii("length").unwrap());
+        if let Some(p) = rt.heap.arrays.get(arr.0).props {
+            let atoms = rt.heap.own_all_atoms(p);
+            for a in atoms {
+                if rt.atoms.get(a).starts_with('\0') {
+                    continue;
+                }
+                let s = rt.atoms.get(a).to_string();
+                let k = rt.alloc_string_value(&s);
+                rt.push_root(k);
+                names.push(k);
+            }
+        }
     }
     let arr = JsValue::from_array(rt.heap.alloc_array(names));
     rt.pop_roots(root_mark);
@@ -721,6 +754,11 @@ fn object_seal(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
         rt.heap.seal_object(obj);
+    } else if let Some(arr) = val.as_array() {
+        rt.heap.arrays.get_mut(arr.0).frozen = true;
+        if let Some(p) = rt.heap.arrays.get(arr.0).props {
+            rt.heap.seal_object(p);
+        }
     }
     Ok(val)
 }
@@ -735,6 +773,9 @@ fn object_is_sealed(
     if let Some(obj) = val.as_object() {
         return Ok(JsValue::from_bool(rt.heap.is_sealed(obj)));
     }
+    if let Some(arr) = val.as_array() {
+        return Ok(JsValue::from_bool(rt.heap.arrays.get(arr.0).frozen));
+    }
     Ok(JsValue::TRUE)
 }
 
@@ -747,6 +788,11 @@ fn object_prevent_extensions(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
         rt.heap.prevent_extensions(obj);
+    } else if let Some(arr) = val.as_array() {
+        rt.heap.arrays.get_mut(arr.0).frozen = true;
+        if let Some(p) = rt.heap.arrays.get(arr.0).props {
+            rt.heap.prevent_extensions(p);
+        }
     }
     Ok(val)
 }
@@ -760,6 +806,9 @@ fn object_is_extensible(
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
         return Ok(JsValue::from_bool(rt.heap.is_extensible(obj)));
+    }
+    if let Some(arr) = val.as_array() {
+        return Ok(JsValue::from_bool(!rt.heap.arrays.get(arr.0).frozen));
     }
     Ok(JsValue::FALSE)
 }

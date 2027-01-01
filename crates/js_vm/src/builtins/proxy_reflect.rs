@@ -396,6 +396,18 @@ fn collect_own_keys(rt: &mut Runtime, target: JsValue) -> Result<Vec<JsValue>, V
             keys.push(k);
         }
         keys.push(JsValue::try_from_inline_ascii("length").unwrap());
+        if let Some(p) = rt.heap.arrays.get(arr_id.0).props {
+            let atoms = rt.heap.own_all_atoms(p);
+            for a in atoms {
+                if rt.atoms.get(a).starts_with('\0') {
+                    continue;
+                }
+                let s = rt.atoms.get(a).to_string();
+                let k = rt.alloc_string_value(&s);
+                rt.push_root(k);
+                keys.push(k);
+            }
+        }
     }
     rt.pop_roots(root_mark);
     Ok(keys)

@@ -92,6 +92,7 @@ pub enum OpCode {
     LoadArguments = 80,
     Yield = 81,
     ImportAsync = 82,
+    InitTemplateObject = 83,
 }
 
 impl OpCode {
@@ -181,6 +182,7 @@ impl OpCode {
             80 => Self::LoadArguments,
             81 => Self::Yield,
             82 => Self::ImportAsync,
+            83 => Self::InitTemplateObject,
             _ => return None,
         })
     }
@@ -271,6 +273,7 @@ impl OpCode {
             Self::LoadArguments => "LOAD_ARGUMENTS",
             Self::Yield => "YIELD",
             Self::ImportAsync => "IMPORT_ASYNC",
+            Self::InitTemplateObject => "INIT_TEMPLATE_OBJ",
         }
     }
 }

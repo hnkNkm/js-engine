@@ -1,8 +1,8 @@
 use js_common::{AtomId, Span};
 use js_syntax::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingPattern, CallArg, ClassData, ClassField,
-    ExprId, ExprKind, FunctionData, ImportSpecifier, LogicalOp, Program, PropKeyKind, PropKind,
-    StmtId, StmtKind, UnaryOp, UpdateOp, VarKind,
+    ClassStaticItem, ExprId, ExprKind, FunctionData, ImportSpecifier, LogicalOp, Program,
+    PropKeyKind, PropKind, StmtId, StmtKind, UnaryOp, UpdateOp, VarKind,
 };
 
 use crate::chunk::{BytecodeChunk, Constant, ExceptionHandler, FunctionProto, UpvalueDesc};
@@ -81,8 +81,10 @@ struct Local {
 }
 
 struct LoopCtx {
+    labels: Vec<AtomId>,
     scope_depth: u32,
-    is_switch: bool,
+    is_loop: bool,
+    allow_unlabeled_break: bool,
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
 }
@@ -94,6 +96,7 @@ struct FnCompiler {
     is_generator: bool,
     is_arrow: bool,
     pending_super_fields: Vec<ClassField>,
+    pending_labels: Vec<AtomId>,
     code: Vec<Instruction>,
     constants: Vec<Constant>,
     locals: Vec<Local>,
@@ -105,7 +108,7 @@ struct FnCompiler {
     max_regs: u8,
     ic_count: u16,
     loops: Vec<LoopCtx>,
-    finally_stack: Vec<StmtId>,
+    finally_stack: Vec<(StmtId, usize)>,
     enclosing: Option<Box<FnCompiler>>,
     last_script_value_reg: Option<u8>,
 }
@@ -154,6 +157,7 @@ impl FnCompiler {
             is_generator,
             is_arrow,
             pending_super_fields: Vec::new(),
+            pending_labels: Vec::new(),
             code: Vec::new(),
             constants: Vec::new(),
             locals: Vec::new(),
@@ -652,6 +656,9 @@ impl FnCompiler {
                     self.hoist_vars_in_stmt(*fb, arena, is_script)?;
                 }
             }
+            StmtKind::Labeled { body, .. } => {
+                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+            }
             StmtKind::ExportNamed {
                 decl: Some(inner), ..
             } => {
@@ -1085,12 +1092,6 @@ impl FnCompiler {
             .filter(|f| !f.is_static)
             .cloned()
             .collect();
-        let static_fields: Vec<ClassField> = data
-            .fields
-            .iter()
-            .filter(|f| f.is_static)
-            .cloned()
-            .collect();
 
         // Compile constructor (or default empty constructor calling super(...args) if subclass).
         if let Some(ctor) = &data.constructor {
@@ -1205,7 +1206,57 @@ impl FnCompiler {
             }
         }
 
-        self.emit_class_fields(&static_fields, ctor_reg, arena, builder)?;
+        if !data.static_items.is_empty() {
+            let parent =
+                std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
+            let mut static_init =
+                FnCompiler::new(None, 0, false, false, false, Some(parent));
+            let res = (|| -> Result<(), CompileError> {
+                let this_reg = static_init.alloc_temp(data.span)?;
+                static_init.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
+                for item in &data.static_items {
+                    match item {
+                        ClassStaticItem::Field(field) => {
+                            static_init.emit_class_fields(
+                                std::slice::from_ref(field),
+                                this_reg,
+                                arena,
+                                builder,
+                            )?;
+                        }
+                        ClassStaticItem::Block(block_id) => {
+                            let block_stmt = arena.stmt(*block_id);
+                            if let StmtKind::Block(stmts) = &block_stmt.kind {
+                                static_init.begin_scope();
+                                static_init.hoist_lexical_only(stmts, arena, builder)?;
+                                for &s in stmts {
+                                    static_init.compile_stmt(s, arena, builder, false)?;
+                                }
+                                static_init.end_scope();
+                            } else {
+                                static_init.compile_stmt(*block_id, arena, builder, false)?;
+                            }
+                        }
+                    }
+                }
+                let ret_reg = static_init.alloc_temp(data.span)?;
+                static_init.emit(Instruction::abx(OpCode::LoadUndefined, ret_reg, 0));
+                static_init.emit(Instruction::abx(OpCode::Return, ret_reg, 0));
+                Ok(())
+            })();
+            let parent = *static_init.enclosing.take().unwrap();
+            *self = parent;
+            res?;
+            let pid = builder.push_proto(static_init.finish());
+            let idx = self.add_nested_proto(pid, data.span)?;
+            let call_saved = self.next_reg;
+            let call_base = self.alloc_temp_block(2, data.span)?;
+            let call_dst = self.alloc_temp(data.span)?;
+            self.emit(Instruction::abc(OpCode::Move, call_base, ctor_reg, 0));
+            self.emit(Instruction::abx(OpCode::Closure, call_base + 1, idx));
+            self.emit(Instruction::abc(OpCode::CallMethod, call_dst, call_base + 1, 0));
+            self.next_reg = call_saved;
+        }
 
         if ctor_reg != dst {
             self.emit(Instruction::abc(OpCode::Move, dst, ctor_reg, 0));
@@ -1237,9 +1288,34 @@ impl FnCompiler {
         builder: &mut ChunkBuilder,
         is_script: bool,
     ) -> Result<(), CompileError> {
-        let finallies: Vec<StmtId> = self.finally_stack.iter().rev().copied().collect();
+        let finallies: Vec<(StmtId, usize)> = self.finally_stack.iter().rev().copied().collect();
         let saved_stack = std::mem::take(&mut self.finally_stack);
-        for fb in finallies {
+        for (fb, _) in finallies {
+            self.compile_stmt(fb, arena, builder, is_script)?;
+        }
+        self.finally_stack = saved_stack;
+        Ok(())
+    }
+
+    fn emit_finallies_above_loop(
+        &mut self,
+        target_loop_idx: usize,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
+        let to_run: Vec<StmtId> = self
+            .finally_stack
+            .iter()
+            .rev()
+            .take_while(|&&(_, loop_len)| loop_len > target_loop_idx)
+            .map(|&(fb, _)| fb)
+            .collect();
+        if to_run.is_empty() {
+            return Ok(());
+        }
+        let saved_stack = std::mem::take(&mut self.finally_stack);
+        for fb in to_run {
             self.compile_stmt(fb, arena, builder, is_script)?;
         }
         self.finally_stack = saved_stack;
@@ -1516,10 +1592,13 @@ impl FnCompiler {
                 Ok(())
             }
             StmtKind::While { test, body } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.code.len();
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: false,
+                    is_loop: true,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1546,10 +1625,13 @@ impl FnCompiler {
                 Ok(())
             }
             StmtKind::DoWhile { body, test } => {
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.code.len();
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: false,
+                    is_loop: true,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1628,10 +1710,13 @@ impl FnCompiler {
                     }
                 }
 
+                let labels = std::mem::take(&mut self.pending_labels);
                 let cond_pc = self.code.len();
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: false,
+                    is_loop: true,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1713,10 +1798,13 @@ impl FnCompiler {
                 self.emit(Instruction::prop_extra(len_atom, len_ic));
                 self.next_reg = obj_reg;
 
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.code.len();
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: false,
+                    is_loop: true,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1782,10 +1870,13 @@ impl FnCompiler {
                 self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
                 self.next_reg = obj_reg;
 
+                let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.code.len();
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: false,
+                    is_loop: true,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1853,9 +1944,12 @@ impl FnCompiler {
                 }
                 let default_jump = self.emit_jump(OpCode::Jump, 0);
 
+                let labels = std::mem::take(&mut self.pending_labels);
                 self.loops.push(LoopCtx {
+                    labels,
                     scope_depth: self.scope_depth,
-                    is_switch: true,
+                    is_loop: false,
+                    allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
                 });
@@ -1898,8 +1992,9 @@ impl FnCompiler {
                 finally_body,
             } => {
                 let scope_close_reg = self.next_reg;
+                let loop_len = self.loops.len();
                 if let Some(fb) = finally_body {
-                    self.finally_stack.push(*fb);
+                    self.finally_stack.push((*fb, loop_len));
                 }
 
                 let try_start = self.code.len() as u32;
@@ -1927,7 +2022,7 @@ impl FnCompiler {
 
                     let catch_try_start = self.code.len() as u32;
                     if let Some(fb) = finally_body {
-                        self.finally_stack.push(*fb);
+                        self.finally_stack.push((*fb, loop_len));
                     }
                     self.begin_scope();
                     if let Some(param) = catch_param {
@@ -1992,26 +2087,78 @@ impl FnCompiler {
                 self.next_reg = saved;
                 Ok(())
             }
-            StmtKind::Break => {
-                let Some(depth) = self.loops.last().map(|l| l.scope_depth) else {
-                    return Err(CompileError {
-                        message: "'break' outside of loop or switch".into(),
-                        span: stmt.span,
+            StmtKind::Labeled { label, body } => {
+                let inner_kind = &arena.stmt(*body).kind;
+                let attaches_to_inner = matches!(
+                    inner_kind,
+                    StmtKind::While { .. }
+                        | StmtKind::DoWhile { .. }
+                        | StmtKind::For { .. }
+                        | StmtKind::ForIn { .. }
+                        | StmtKind::ForOf { .. }
+                        | StmtKind::Switch { .. }
+                        | StmtKind::Labeled { .. }
+                );
+                if attaches_to_inner {
+                    self.pending_labels.push(*label);
+                    self.compile_stmt(*body, arena, builder, is_script)?;
+                } else {
+                    let mut labels = std::mem::take(&mut self.pending_labels);
+                    labels.push(*label);
+                    self.loops.push(LoopCtx {
+                        labels,
+                        scope_depth: self.scope_depth,
+                        is_loop: false,
+                        allow_unlabeled_break: false,
+                        break_jumps: Vec::new(),
+                        continue_jumps: Vec::new(),
                     });
-                };
-                self.emit_close_to_depth(depth);
-                let jmp = self.emit_jump(OpCode::Jump, 0);
-                self.loops.last_mut().unwrap().break_jumps.push(jmp);
+                    self.compile_stmt(*body, arena, builder, is_script)?;
+                    let end_pc = self.code.len();
+                    let ctx = self.loops.pop().unwrap();
+                    for j in ctx.break_jumps {
+                        self.patch_jump(j, end_pc, stmt.span)?;
+                    }
+                }
                 Ok(())
             }
-            StmtKind::Continue => {
-                let Some(idx) = self.loops.iter().rposition(|l| !l.is_switch) else {
+            StmtKind::Break(label_opt) => {
+                let idx_opt = if let Some(lbl) = label_opt {
+                    self.loops
+                        .iter()
+                        .rposition(|l| l.labels.contains(lbl))
+                } else {
+                    self.loops.iter().rposition(|l| l.allow_unlabeled_break)
+                };
+                let Some(idx) = idx_opt else {
                     return Err(CompileError {
-                        message: "'continue' outside of loop".into(),
+                        message: "'break' target not found".into(),
                         span: stmt.span,
                     });
                 };
                 let depth = self.loops[idx].scope_depth;
+                self.emit_finallies_above_loop(idx, arena, builder, is_script)?;
+                self.emit_close_to_depth(depth);
+                let jmp = self.emit_jump(OpCode::Jump, 0);
+                self.loops[idx].break_jumps.push(jmp);
+                Ok(())
+            }
+            StmtKind::Continue(label_opt) => {
+                let idx_opt = if let Some(lbl) = label_opt {
+                    self.loops
+                        .iter()
+                        .rposition(|l| l.is_loop && l.labels.contains(lbl))
+                } else {
+                    self.loops.iter().rposition(|l| l.is_loop)
+                };
+                let Some(idx) = idx_opt else {
+                    return Err(CompileError {
+                        message: "'continue' target not found".into(),
+                        span: stmt.span,
+                    });
+                };
+                let depth = self.loops[idx].scope_depth;
+                self.emit_finallies_above_loop(idx, arena, builder, is_script)?;
                 self.emit_close_to_depth(depth);
                 let jmp = self.emit_jump(OpCode::Jump, 0);
                 self.loops[idx].continue_jumps.push(jmp);
@@ -2077,6 +2224,71 @@ impl FnCompiler {
                     let ci = self.add_const(Constant::Atom(quasis[i + 1]), span)?;
                     self.emit(Instruction::abx(OpCode::LoadConst, tmp, ci));
                     self.emit(Instruction::abc(OpCode::Add, dst, dst, tmp));
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::TaggedTemplate {
+                tag,
+                quasis,
+                raw_quasis,
+                exprs,
+            } => {
+                let saved = self.next_reg;
+                let tpl_arr = self.alloc_temp(span)?;
+                let raw_arr = self.alloc_temp(span)?;
+                let tmp = self.alloc_temp(span)?;
+                self.emit(Instruction::abc(OpCode::NewArray, tpl_arr, 0, 0));
+                for &q in quasis {
+                    let c = self.add_const(Constant::Atom(q), span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, tmp, c));
+                    self.emit(Instruction::abc(OpCode::SpreadPush, tpl_arr, tmp, 1));
+                }
+                self.emit(Instruction::abc(OpCode::NewArray, raw_arr, 0, 0));
+                for &rq in raw_quasis {
+                    let c = self.add_const(Constant::Atom(rq), span)?;
+                    self.emit(Instruction::abx(OpCode::LoadConst, tmp, c));
+                    self.emit(Instruction::abc(OpCode::SpreadPush, raw_arr, tmp, 1));
+                }
+                self.emit(Instruction::abc(
+                    OpCode::InitTemplateObject,
+                    tpl_arr,
+                    raw_arr,
+                    0,
+                ));
+                let args_arr = self.alloc_temp(span)?;
+                self.emit(Instruction::abc(OpCode::NewArray, args_arr, 0, 0));
+                self.emit(Instruction::abc(OpCode::SpreadPush, args_arr, tpl_arr, 1));
+                for &e in exprs {
+                    self.compile_expr(e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SpreadPush, args_arr, tmp, 1));
+                }
+                if let ExprKind::MemberProp {
+                    object,
+                    property,
+                    optional: false,
+                } = arena.expr(*tag).kind
+                {
+                    let base = self.alloc_temp_block(2, span)?;
+                    self.compile_expr(object, base, arena, builder)?;
+                    let c = self.add_const(Constant::Atom(property), span)?;
+                    let ic = self.alloc_ic_slot(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, base + 1, base, 0));
+                    self.emit(Instruction::prop_extra(c, ic));
+                    self.emit(Instruction::abc(
+                        OpCode::CallMethodSpread,
+                        dst,
+                        base + 1,
+                        args_arr,
+                    ));
+                } else {
+                    let callee_reg = self.alloc_temp(span)?;
+                    self.compile_expr(*tag, callee_reg, arena, builder)?;
+                    self.emit(Instruction::abc(
+                        OpCode::CallSpread,
+                        dst,
+                        callee_reg,
+                        args_arr,
+                    ));
                 }
                 self.next_reg = saved;
             }
@@ -2707,8 +2919,18 @@ impl FnCompiler {
                 if !has_spread && elems.len() <= 240 {
                     let start_reg = self.alloc_temp_block(elems.len() as u8, span)?;
                     for (i, el) in elems.iter().enumerate() {
-                        if let ArrayElem::Expr(e) = el {
-                            self.compile_expr(*e, start_reg + i as u8, arena, builder)?;
+                        match el {
+                            ArrayElem::Hole => {
+                                self.emit(Instruction::abx(
+                                    OpCode::LoadUndefined,
+                                    start_reg + i as u8,
+                                    0,
+                                ));
+                            }
+                            ArrayElem::Expr(e) => {
+                                self.compile_expr(*e, start_reg + i as u8, arena, builder)?;
+                            }
+                            ArrayElem::Spread(_) => unreachable!(),
                         }
                     }
                     self.emit(Instruction::abc(
@@ -2733,6 +2955,10 @@ impl FnCompiler {
                     self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
                     for el in elems {
                         match el {
+                            ArrayElem::Hole => {
+                                self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
+                            }
                             ArrayElem::Expr(e) => {
                                 self.compile_expr(*e, tmp, arena, builder)?;
                                 self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
@@ -2890,6 +3116,22 @@ impl FnCompiler {
         };
 
         let target_kind = arena.expr(target).kind.clone();
+        if op == AssignOp::Assign
+            && matches!(
+                target_kind,
+                ExprKind::ArrayLiteral(_) | ExprKind::ObjectLiteral(_)
+            )
+        {
+            let saved = self.next_reg;
+            let rhs_reg = self.alloc_temp(span)?;
+            self.compile_expr(value, rhs_reg, arena, builder)?;
+            self.compile_destructure_assign_target(target, rhs_reg, arena, builder)?;
+            if dst != rhs_reg {
+                self.emit(Instruction::abc(OpCode::Move, dst, rhs_reg, 0));
+            }
+            self.next_reg = saved;
+            return Ok(());
+        }
         match target_kind {
             ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
                 ResolvedVar::Local { reg, is_const } => {
@@ -3138,6 +3380,201 @@ impl FnCompiler {
             _ => {
                 return Err(CompileError {
                     message: "invalid update target".into(),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_assign_from_reg(
+        &mut self,
+        target: ExprId,
+        src_reg: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(target).span;
+        let kind = arena.expr(target).kind.clone();
+        match kind {
+            ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
+                ResolvedVar::Local { reg, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "assignment to constant variable".into(),
+                            span,
+                        });
+                    }
+                    if reg != src_reg {
+                        self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
+                    }
+                }
+                ResolvedVar::Upvalue { index, is_const } => {
+                    if is_const {
+                        return Err(CompileError {
+                            message: "assignment to constant variable".into(),
+                            span,
+                        });
+                    }
+                    self.emit(Instruction::abc(OpCode::SetUpval, src_reg, index, 0));
+                }
+                ResolvedVar::Global => {
+                    let atom_idx = self.add_const(Constant::Atom(atom), span)?;
+                    self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
+                }
+            },
+            ExprKind::MemberProp {
+                object, property, ..
+            } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                let ic = self.alloc_ic_slot(span)?;
+                self.emit(Instruction::abc(OpCode::SetProp, obj_reg, src_reg, 0));
+                self.emit(Instruction::prop_extra(atom_idx, ic));
+                self.next_reg = saved;
+            }
+            ExprKind::MemberElem { object, index, .. } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                self.compile_expr(object, obj_reg, arena, builder)?;
+                self.compile_expr(index, key_reg, arena, builder)?;
+                self.emit(Instruction::abc(OpCode::SetElem, obj_reg, key_reg, src_reg));
+                self.next_reg = saved;
+            }
+            _ => {
+                return Err(CompileError {
+                    message: "invalid destructuring assignment target".into(),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_destructure_assign_target(
+        &mut self,
+        target: ExprId,
+        src_reg: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(target).span;
+        let kind = arena.expr(target).kind.clone();
+        match kind {
+            ExprKind::Ident(_) | ExprKind::MemberProp { .. } | ExprKind::MemberElem { .. } => {
+                self.compile_assign_from_reg(target, src_reg, arena, builder)?;
+            }
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                target: inner_target,
+                value: default_expr,
+            } => {
+                let saved = self.next_reg;
+                let tmp = self.alloc_temp(span)?;
+                self.emit(Instruction::abc(OpCode::Move, tmp, src_reg, 0));
+                let skip = self.emit_jump(OpCode::JumpIfNotUndef, tmp);
+                self.compile_expr(default_expr, tmp, arena, builder)?;
+                let end = self.code.len();
+                self.patch_jump(skip, end, span)?;
+                self.compile_destructure_assign_target(inner_target, tmp, arena, builder)?;
+                self.next_reg = saved;
+            }
+            ExprKind::ArrayLiteral(elems) => {
+                let saved = self.next_reg;
+                let iter_reg = self.alloc_temp(span)?;
+                let val_reg = self.alloc_temp(span)?;
+                let done_reg = self.alloc_temp(span)?;
+                self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, src_reg, 0));
+                for el in &elems {
+                    match el {
+                        ArrayElem::Hole => {
+                            self.emit(Instruction::abc(
+                                OpCode::IteratorNext,
+                                val_reg,
+                                done_reg,
+                                iter_reg,
+                            ));
+                        }
+                        ArrayElem::Expr(elem_expr) => {
+                            self.emit(Instruction::abc(
+                                OpCode::IteratorNext,
+                                val_reg,
+                                done_reg,
+                                iter_reg,
+                            ));
+                            self.compile_destructure_assign_target(
+                                *elem_expr, val_reg, arena, builder,
+                            )?;
+                        }
+                        ArrayElem::Spread(rest_expr) => {
+                            let rest_arr = self.alloc_temp(span)?;
+                            self.emit(Instruction::abc(OpCode::NewArray, rest_arr, 0, 0));
+                            let loop_start = self.code.len();
+                            self.emit(Instruction::abc(
+                                OpCode::IteratorNext,
+                                val_reg,
+                                done_reg,
+                                iter_reg,
+                            ));
+                            let exit = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                            self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, val_reg, 1));
+                            let back = self.emit_jump(OpCode::Jump, 0);
+                            self.patch_jump(back, loop_start, span)?;
+                            let end = self.code.len();
+                            self.patch_jump(exit, end, span)?;
+                            self.compile_destructure_assign_target(
+                                *rest_expr, rest_arr, arena, builder,
+                            )?;
+                        }
+                    }
+                }
+                self.next_reg = saved;
+            }
+            ExprKind::ObjectLiteral(props) => {
+                let saved = self.next_reg;
+                let val_reg = self.alloc_temp(span)?;
+                let key_reg = self.alloc_temp(span)?;
+                let mut excluded_atoms = Vec::new();
+                for prop in &props {
+                    if prop.kind == PropKind::Spread {
+                        let rest_obj = self.alloc_temp(span)?;
+                        self.emit(Instruction::abx(OpCode::NewObject, rest_obj, 0));
+                        self.emit(Instruction::abc(OpCode::CopyProps, rest_obj, src_reg, 0));
+                        for &atom in &excluded_atoms {
+                            let c = self.add_const(Constant::Atom(atom), prop.span)?;
+                            let tmp = self.alloc_temp(prop.span)?;
+                            self.emit(Instruction::abc(OpCode::Move, tmp, rest_obj, 0));
+                            self.emit(Instruction::abx(OpCode::DeleteProp, tmp, c));
+                            self.next_reg = tmp;
+                        }
+                        self.compile_destructure_assign_target(
+                            prop.value, rest_obj, arena, builder,
+                        )?;
+                        continue;
+                    }
+                    match &prop.key {
+                        PropKeyKind::Atom(atom) => {
+                            excluded_atoms.push(*atom);
+                            let c = self.add_const(Constant::Atom(*atom), prop.span)?;
+                            let ic = self.alloc_ic_slot(prop.span)?;
+                            self.emit(Instruction::abc(OpCode::GetProp, val_reg, src_reg, 0));
+                            self.emit(Instruction::prop_extra(c, ic));
+                        }
+                        PropKeyKind::Computed(k_expr) => {
+                            self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                            self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, key_reg));
+                        }
+                    }
+                    self.compile_destructure_assign_target(prop.value, val_reg, arena, builder)?;
+                }
+                self.next_reg = saved;
+            }
+            _ => {
+                return Err(CompileError {
+                    message: "invalid destructuring assignment target".into(),
                     span,
                 });
             }

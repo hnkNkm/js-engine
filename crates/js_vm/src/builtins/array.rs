@@ -158,6 +158,14 @@ fn require_array(this: JsValue) -> Result<crate::arena::ArrayId, VmError> {
         .ok_or_else(|| VmError::TypeError("Array method called on non-array".into()))
 }
 
+fn ensure_mutable_array(rt: &Runtime, id: crate::arena::ArrayId) -> Result<(), VmError> {
+    if rt.heap.arrays.get(id.0).frozen {
+        Err(VmError::TypeError("Cannot modify frozen array".into()))
+    } else {
+        Ok(())
+    }
+}
+
 fn normalize_index(idx: i64, len: usize) -> usize {
     if idx < 0 {
         (len as i64 + idx).max(0) as usize
@@ -168,6 +176,7 @@ fn normalize_index(idx: i64, len: usize) -> usize {
 
 fn proto_push(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     for &arg in args {
         rt.heap.write_barrier(arg);
     }
@@ -178,11 +187,13 @@ fn proto_push(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) ->
 
 fn proto_pop(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     Ok(rt.heap.arrays.get_mut(id.0).elements.pop().unwrap_or(JsValue::UNDEFINED))
 }
 
 fn proto_shift(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     let els = &mut rt.heap.arrays.get_mut(id.0).elements;
     if els.is_empty() {
         Ok(JsValue::UNDEFINED)
@@ -193,6 +204,7 @@ fn proto_shift(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) 
 
 fn proto_unshift(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     for &arg in args {
         rt.heap.write_barrier(arg);
     }
@@ -227,6 +239,7 @@ fn proto_slice(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -
 
 fn proto_splice(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     let insert = if args.len() > 2 { &args[2..] } else { &[] };
     for &arg in insert {
         rt.heap.write_barrier(arg);
@@ -338,12 +351,14 @@ fn proto_to_string(rt: &mut Runtime, realm: RealmId, this: JsValue, _args: &[JsV
 
 fn proto_reverse(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     rt.heap.arrays.get_mut(id.0).elements.reverse();
     Ok(this)
 }
 
 fn proto_sort(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
     let mut els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
@@ -390,6 +405,7 @@ fn proto_sort(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue])
 
 fn proto_fill(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let id = require_array(this)?;
+    ensure_mutable_array(rt, id)?;
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     rt.heap.write_barrier(val);
     let els = &mut rt.heap.arrays.get_mut(id.0).elements;

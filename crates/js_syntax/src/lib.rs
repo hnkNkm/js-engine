@@ -7,8 +7,8 @@ pub mod token;
 
 pub use ast::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingArrayElem, BindingPattern, BindingProp,
-    CallArg, ClassData, ClassField, ClassMember, ExportSpecifier, Expr, ExprId, ExprKind,
-    FunctionData,
+    CallArg, ClassData, ClassField, ClassMember, ClassStaticItem, ExportSpecifier, Expr, ExprId,
+    ExprKind, FunctionData,
     ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program, PropKeyKind, PropKind, Stmt,
     StmtId, StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };

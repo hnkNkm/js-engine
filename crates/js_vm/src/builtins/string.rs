@@ -65,6 +65,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         PropertyFlags::BUILTIN_METHOD,
     );
     define_method(rt, backing, "fromCharCode", static_from_char_code);
+    define_method(rt, backing, "raw", static_raw);
 
     let name = rt.atoms.intern("String");
     rt.set_global(realm, name, ctor_val);
@@ -96,6 +97,73 @@ fn static_from_char_code(
     }
     let s = String::from_utf16_lossy(&units);
     Ok(rt.alloc_string_value(&s))
+}
+
+fn static_raw(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let tpl = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if tpl.is_nullish() {
+        return Err(VmError::TypeError("Cannot convert undefined or null to object".into()));
+    }
+    let raw_atom = rt.atoms.intern("raw");
+    let raw_val = if let Some(arr_id) = tpl.as_array() {
+        if let Some(p) = rt.heap.arrays.get(arr_id.0).props {
+            rt.get_object_prop_with_getter(realm, p, raw_atom.into())?
+        } else {
+            JsValue::UNDEFINED
+        }
+    } else if let Some(obj_id) = tpl.as_object() {
+        rt.get_object_prop_with_getter(realm, obj_id, raw_atom.into())?
+    } else {
+        JsValue::UNDEFINED
+    };
+    if raw_val.is_nullish() {
+        return Err(VmError::TypeError("Cannot convert undefined or null to object".into()));
+    }
+    let mut out = String::new();
+    let subs = if args.len() > 1 { &args[1..] } else { &[] };
+    if let Some(raw_arr) = raw_val.as_array() {
+        let elems = rt.heap.arrays.get(raw_arr.0).elements.clone();
+        let len = elems.len();
+        for (i, el) in elems.into_iter().enumerate() {
+            out.push_str(&rt.format_value(el));
+            if i + 1 < len {
+                if let Some(&sub) = subs.get(i) {
+                    out.push_str(&rt.format_value(sub));
+                }
+            }
+        }
+    } else if let Some(raw_obj) = raw_val.as_object() {
+        let len_val = rt.get_object_prop_with_getter(realm, raw_obj, AtomId::LENGTH.into())?;
+        let len = len_val.to_number_lossy().max(0.0) as usize;
+        for i in 0..len {
+            let k_atom = rt.atoms.intern(&i.to_string());
+            let el = rt.get_object_prop_with_getter(realm, raw_obj, k_atom.into())?;
+            out.push_str(&rt.format_value(el));
+            if i + 1 < len {
+                if let Some(&sub) = subs.get(i) {
+                    out.push_str(&rt.format_value(sub));
+                }
+            }
+        }
+    } else if raw_val.is_string() {
+        let s = rt.format_value(raw_val);
+        let chars: Vec<char> = s.chars().collect();
+        let len = chars.len();
+        for (i, ch) in chars.into_iter().enumerate() {
+            out.push(ch);
+            if i + 1 < len {
+                if let Some(&sub) = subs.get(i) {
+                    out.push_str(&rt.format_value(sub));
+                }
+            }
+        }
+    }
+    Ok(rt.alloc_string_value(&out))
 }
 
 fn proto_to_string(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
@@ -507,15 +575,34 @@ fn proto_match(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -
     }
     match re.exec(&s, 0) {
         Some(groups) => {
+            let root = rt.push_root(this);
             let mut vals = Vec::with_capacity(groups.len());
             for g in &groups {
                 match g {
-                    Some((sb, eb)) => vals.push(rt.alloc_string_value(&s[*sb..*eb])),
+                    Some((sb, eb)) => {
+                        let v = rt.alloc_string_value(&s[*sb..*eb]);
+                        rt.push_root(v);
+                        vals.push(v);
+                    }
                     None => vals.push(JsValue::UNDEFINED),
                 }
             }
             let _ = rt.gc_safepoint();
-            Ok(JsValue::from_array(rt.heap.alloc_array(vals)))
+            let arr_id = rt.heap.alloc_array(vals);
+            let arr_val = JsValue::from_array(arr_id);
+            rt.push_root(arr_val);
+            let idx_u16 = groups[0]
+                .map(|(sb, _)| s[..sb].encode_utf16().count() as i32)
+                .unwrap_or(0);
+            let input_val = rt.alloc_string_value(&s);
+            let backing = rt.heap.ensure_array_backing_object(arr_id);
+            let idx_atom = rt.atoms.intern("index");
+            let input_atom = rt.atoms.intern("input");
+            rt.heap
+                .set_own_property(backing, idx_atom, JsValue::from_int32(idx_u16));
+            rt.heap.set_own_property(backing, input_atom, input_val);
+            rt.pop_roots(root);
+            Ok(arr_val)
         }
         None => Ok(JsValue::NULL),
     }

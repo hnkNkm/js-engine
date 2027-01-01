@@ -162,10 +162,15 @@ fn proto_exec(
     };
     match re.exec(&input, start) {
         Some(groups) => {
+            let root = rt.push_root(this);
             let mut vals = Vec::with_capacity(groups.len());
             for g in &groups {
                 match g {
-                    Some((sb, eb)) => vals.push(rt.alloc_string_value(&input[*sb..*eb])),
+                    Some((sb, eb)) => {
+                        let v = rt.alloc_string_value(&input[*sb..*eb]);
+                        rt.push_root(v);
+                        vals.push(v);
+                    }
                     None => vals.push(JsValue::UNDEFINED),
                 }
             }
@@ -179,7 +184,21 @@ fn proto_exec(
                     );
                 }
             }
-            Ok(JsValue::from_array(rt.heap.alloc_array(vals)))
+            let arr_id = rt.heap.alloc_array(vals);
+            let arr_val = JsValue::from_array(arr_id);
+            rt.push_root(arr_val);
+            let idx_u16 = groups[0]
+                .map(|(sb, _)| input[..sb].encode_utf16().count() as i32)
+                .unwrap_or(0);
+            let input_val = rt.alloc_string_value(&input);
+            let backing = rt.heap.ensure_array_backing_object(arr_id);
+            let idx_atom = rt.atoms.intern("index");
+            let input_atom = rt.atoms.intern("input");
+            rt.heap
+                .set_own_property(backing, idx_atom, JsValue::from_int32(idx_u16));
+            rt.heap.set_own_property(backing, input_atom, input_val);
+            rt.pop_roots(root);
+            Ok(arr_val)
         }
         None => {
             if re.global || re.sticky {

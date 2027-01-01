@@ -108,6 +108,7 @@ pub struct ObjectProp {
 
 #[derive(Clone, Debug)]
 pub enum ArrayElem {
+    Hole,
     Expr(ExprId),
     Spread(ExprId),
 }
@@ -182,11 +183,18 @@ pub struct ClassMember {
 }
 
 #[derive(Clone, Debug)]
+pub enum ClassStaticItem {
+    Field(ClassField),
+    Block(StmtId),
+}
+
+#[derive(Clone, Debug)]
 pub struct ClassData {
     pub name: Option<AtomId>,
     pub super_class: Option<ExprId>,
     pub constructor: Option<FunctionData>,
     pub fields: Vec<ClassField>,
+    pub static_items: Vec<ClassStaticItem>,
     pub members: Vec<ClassMember>,
     pub span: Span,
 }
@@ -212,6 +220,12 @@ pub enum ExprKind {
     },
     TemplateLiteral {
         quasis: Vec<AtomId>,
+        exprs: Vec<ExprId>,
+    },
+    TaggedTemplate {
+        tag: ExprId,
+        quasis: Vec<AtomId>,
+        raw_quasis: Vec<AtomId>,
         exprs: Vec<ExprId>,
     },
     This,
@@ -362,8 +376,12 @@ pub enum StmtKind {
         finally_body: Option<StmtId>,
     },
     Return(Option<ExprId>),
-    Break,
-    Continue,
+    Break(Option<AtomId>),
+    Continue(Option<AtomId>),
+    Labeled {
+        label: AtomId,
+        body: StmtId,
+    },
     FunctionDecl(FunctionData),
     ClassDecl(ClassData),
     Import {

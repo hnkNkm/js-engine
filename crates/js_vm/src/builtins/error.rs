@@ -142,7 +142,9 @@ pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str)
     let saved = rt.push_root(JsValue::from_object(obj));
     let kind_name = rt.atoms.get(kind).to_string();
     let name_val = rt.alloc_string_value(&kind_name);
+    rt.push_root(name_val);
     let msg_val = rt.alloc_string_value(message);
+    rt.push_root(msg_val);
     rt.heap.set_own_property_with_flags(
         obj,
         AtomId::NAME.into(),
