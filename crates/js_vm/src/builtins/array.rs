@@ -30,6 +30,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, arr_proto, "sort", proto_sort);
     define_method(rt, arr_proto, "fill", proto_fill);
     define_method(rt, arr_proto, "flat", proto_flat);
+    define_method(rt, arr_proto, "flatMap", proto_flat_map);
     define_method(rt, arr_proto, "forEach", proto_for_each);
     define_method(rt, arr_proto, "map", proto_map);
     define_method(rt, arr_proto, "filter", proto_filter);
@@ -37,6 +38,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, arr_proto, "reduceRight", proto_reduce_right);
     define_method(rt, arr_proto, "find", proto_find);
     define_method(rt, arr_proto, "findIndex", proto_find_index);
+    define_method(rt, arr_proto, "findLast", proto_find_last);
+    define_method(rt, arr_proto, "findLastIndex", proto_find_last_index);
+    define_method(rt, arr_proto, "toReversed", proto_to_reversed);
+    define_method(rt, arr_proto, "toSorted", proto_to_sorted);
+    define_method(rt, arr_proto, "toSpliced", proto_to_spliced);
+    define_method(rt, arr_proto, "with", proto_with);
     define_method(rt, arr_proto, "every", proto_every);
     define_method(rt, arr_proto, "some", proto_some);
     define_method(rt, arr_proto, "at", proto_at);
@@ -122,6 +129,13 @@ fn static_from(
 ) -> Result<JsValue, VmError> {
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().filter(|v| v.is_function());
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let root_start = rt.roots.len();
+    rt.push_root(src);
+    if let Some(cb) = map_fn {
+        rt.push_root(cb);
+    }
+    rt.push_root(this_arg);
     let mut items = if let Some(arr_id) = src.as_array() {
         rt.heap.arrays.get(arr_id.0).elements.clone()
     } else if src.is_string() {
@@ -130,27 +144,46 @@ fn static_from(
         for ch in s.chars() {
             let mut buf = [0u8; 4];
             let part = ch.encode_utf8(&mut buf);
-            out.push(rt.alloc_string_value(part));
+            let v = rt.alloc_string_value(part);
+            rt.push_root(v);
+            out.push(v);
+        }
+        out
+    } else if let Ok(collected) = rt.collect_iterable(realm, src) {
+        collected
+    } else if let Some(obj_id) = src.as_object() {
+        let len_val = rt.get_object_prop_with_getter(realm, obj_id, AtomId::LENGTH.into())?;
+        let len = len_val.to_number_lossy().max(0.0) as usize;
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let k_atom = rt.atoms.intern(&i.to_string());
+            let v = rt.get_object_prop_with_getter(realm, obj_id, k_atom.into())?;
+            rt.push_root(v);
+            out.push(v);
         }
         out
     } else {
         Vec::new()
     };
+    for &it in &items {
+        rt.push_root(it);
+    }
     if let Some(cb) = map_fn {
-        let saved = rt.push_root(cb);
         let mut mapped = Vec::with_capacity(items.len());
         for (i, item) in items.drain(..).enumerate() {
-            let res = rt.call_value(realm, cb, JsValue::UNDEFINED, &[item, JsValue::from_int32(i as i32)])?;
+            let res = rt.call_value(realm, cb, this_arg, &[item, JsValue::from_int32(i as i32)])?;
             rt.push_root(res);
             mapped.push(res);
         }
         rt.gc_safepoint()?;
         let out_arr = JsValue::from_array(rt.heap.alloc_array(mapped));
-        rt.pop_roots(saved);
+        rt.pop_roots(root_start);
         return Ok(out_arr);
     }
     rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(items)))
+    let out_arr = JsValue::from_array(rt.heap.alloc_array(items));
+    rt.pop_roots(root_start);
+    Ok(out_arr)
 }
 
 fn require_array(this: JsValue) -> Result<crate::arena::ArrayId, VmError> {
@@ -641,6 +674,221 @@ fn proto_find_index(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsV
     }
     rt.pop_roots(root_mark);
     Ok(JsValue::from_int32(-1))
+}
+
+fn proto_flat_map(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("flatMap callback must be a function".into()));
+    }
+    let els = rt.heap.arrays.get(id.0).elements.clone();
+    let root_mark = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    let mut out = Vec::new();
+    for (i, el) in els.into_iter().enumerate() {
+        let mapped = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
+        };
+        if let Some(sub) = mapped.as_array() {
+            let sub_els = rt.heap.arrays.get(sub.0).elements.clone();
+            for v in sub_els {
+                rt.push_root(v);
+                out.push(v);
+            }
+        } else {
+            rt.push_root(mapped);
+            out.push(mapped);
+        }
+    }
+    rt.gc_safepoint()?;
+    let out_arr = JsValue::from_array(rt.heap.alloc_array(out));
+    rt.pop_roots(root_mark);
+    Ok(out_arr)
+}
+
+fn proto_find_last(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("findLast callback must be a function".into()));
+    }
+    let els = rt.heap.arrays.get(id.0).elements.clone();
+    let root_mark = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for (i, el) in els.into_iter().enumerate().rev() {
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
+        };
+        if rt.is_truthy(found) {
+            rt.pop_roots(root_mark);
+            return Ok(el);
+        }
+    }
+    rt.pop_roots(root_mark);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn proto_find_last_index(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "findLastIndex callback must be a function".into(),
+        ));
+    }
+    let els = rt.heap.arrays.get(id.0).elements.clone();
+    let root_mark = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for (i, el) in els.into_iter().enumerate().rev() {
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
+        };
+        if rt.is_truthy(found) {
+            rt.pop_roots(root_mark);
+            return Ok(JsValue::from_int32(i as i32));
+        }
+    }
+    rt.pop_roots(root_mark);
+    Ok(JsValue::from_int32(-1))
+}
+
+fn proto_to_reversed(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let mut els = rt.heap.arrays.get(id.0).elements.clone();
+    els.reverse();
+    let root = rt.push_root(this);
+    for &v in &els {
+        rt.push_root(v);
+    }
+    rt.gc_safepoint()?;
+    let arr = JsValue::from_array(rt.heap.alloc_array(els));
+    rt.pop_roots(root);
+    Ok(arr)
+}
+
+fn proto_to_sorted(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let els = rt.heap.arrays.get(id.0).elements.clone();
+    let copy = JsValue::from_array(rt.heap.alloc_array(els));
+    let root = rt.push_root(copy);
+    let res = proto_sort(rt, realm, copy, args);
+    rt.pop_roots(root);
+    res
+}
+
+fn proto_to_spliced(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let mut els = rt.heap.arrays.get(id.0).elements.clone();
+    let len = els.len();
+    let start = args
+        .first()
+        .map(|v| normalize_index(v.to_number_lossy() as i64, len))
+        .unwrap_or(0);
+    let delete_count = match args.get(1) {
+        None if args.is_empty() => 0,
+        None => len.saturating_sub(start),
+        Some(v) => (v.to_number_lossy().max(0.0) as usize).min(len.saturating_sub(start)),
+    };
+    let insert = if args.len() > 2 { &args[2..] } else { &[] };
+    els.splice(start..start + delete_count, insert.iter().copied());
+    let root = rt.push_root(this);
+    for &v in &els {
+        rt.push_root(v);
+    }
+    rt.gc_safepoint()?;
+    let arr = JsValue::from_array(rt.heap.alloc_array(els));
+    rt.pop_roots(root);
+    Ok(arr)
+}
+
+fn proto_with(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let id = require_array(this)?;
+    let mut els = rt.heap.arrays.get(id.0).elements.clone();
+    let len = els.len() as i64;
+    let raw = args.first().map(|v| v.to_number_lossy() as i64).unwrap_or(0);
+    let idx = if raw < 0 { len + raw } else { raw };
+    if idx < 0 || idx >= len {
+        return Err(VmError::RangeError("Invalid index for Array.prototype.with".into()));
+    }
+    let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    els[idx as usize] = val;
+    let root = rt.push_root(this);
+    for &v in &els {
+        rt.push_root(v);
+    }
+    rt.gc_safepoint()?;
+    let arr = JsValue::from_array(rt.heap.alloc_array(els));
+    rt.pop_roots(root);
+    Ok(arr)
 }
 
 fn proto_every(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {

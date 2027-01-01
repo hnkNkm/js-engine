@@ -17,6 +17,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     let range_proto = r.range_error_proto;
     let uri_proto = r.uri_error_proto;
     let eval_proto = r.eval_error_proto;
+    let agg_proto = r.aggregate_error_proto;
     let obj_proto = r.object_proto;
 
     define_method_atom(rt, error_proto, AtomId::TO_STRING, error_to_string);
@@ -88,6 +89,16 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         eval_proto,
         "EvalError",
         ctor_eval_error,
+    );
+    let agg_atom = rt.atoms.intern("AggregateError");
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        agg_atom,
+        agg_proto,
+        "AggregateError",
+        ctor_aggregate_error,
     );
 }
 
@@ -196,6 +207,69 @@ fn ctor_uri_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue
 
 fn ctor_eval_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::EVAL_ERROR, args))
+}
+
+pub fn make_aggregate_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    errors: Vec<JsValue>,
+    message: &str,
+) -> JsValue {
+    let agg_atom = rt.atoms.intern("AggregateError");
+    let proto = rt.realms[realm.0 as usize].aggregate_error_proto;
+    let root_start = rt.roots.len();
+    for &e in &errors {
+        rt.push_root(e);
+    }
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::Error { name: agg_atom });
+    let obj_val = JsValue::from_object(obj);
+    rt.push_root(obj_val);
+    let err_arr = rt.heap.alloc_array(errors);
+    let err_arr_val = JsValue::from_array(err_arr);
+    rt.push_root(err_arr_val);
+    let name_val = rt.alloc_string_value("AggregateError");
+    rt.push_root(name_val);
+    let msg_val = rt.alloc_string_value(message);
+    rt.push_root(msg_val);
+    let errors_atom = rt.atoms.intern("errors");
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::NAME.into(),
+        name_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::MESSAGE.into(),
+        msg_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        errors_atom.into(),
+        err_arr_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.pop_roots(root_start);
+    obj_val
+}
+
+fn ctor_aggregate_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let errors_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let errors = rt.collect_iterable(realm, errors_arg)?;
+    let msg = match args.get(1).copied() {
+        None => String::new(),
+        Some(v) if v.is_undefined() => String::new(),
+        Some(v) => rt.format_value(v),
+    };
+    Ok(make_aggregate_error(rt, realm, errors, &msg))
 }
 
 fn error_to_string(

@@ -16,6 +16,8 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     // Number
     define_method(rt, num_proto, "toString", num_to_string);
     define_method(rt, num_proto, "toFixed", num_to_fixed);
+    define_method(rt, num_proto, "toExponential", num_to_exponential);
+    define_method(rt, num_proto, "toPrecision", num_to_precision);
     let num_ctor = rt.heap.register_native_ctor(AtomId::NUMBER, ctor_number);
     let num_val = JsValue::from_native_fn(num_ctor);
     let num_backing = rt.heap.ensure_native_backing_object(num_ctor, obj_proto);
@@ -28,27 +30,31 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, num_backing, "isNaN", num_is_nan);
     define_method(rt, num_backing, "isFinite", num_is_finite);
     define_method(rt, num_backing, "isInteger", num_is_integer);
+    define_method(rt, num_backing, "isSafeInteger", num_is_safe_integer);
     define_method(rt, num_backing, "parseInt", global_parse_int);
     define_method(rt, num_backing, "parseFloat", global_parse_float);
-    let max_safe = rt.atoms.intern("MAX_SAFE_INTEGER");
-    let min_safe = rt.atoms.intern("MIN_SAFE_INTEGER");
-    let eps = rt.atoms.intern("EPSILON");
+    for (cname, cval) in [
+        ("MAX_SAFE_INTEGER", 9_007_199_254_740_991.0),
+        ("MIN_SAFE_INTEGER", -9_007_199_254_740_991.0),
+        ("MAX_VALUE", f64::MAX),
+        ("MIN_VALUE", 5e-324),
+        ("POSITIVE_INFINITY", f64::INFINITY),
+        ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
+        ("EPSILON", f64::EPSILON),
+    ] {
+        let atom = rt.atoms.intern(cname);
+        rt.heap.set_own_property_with_flags(
+            num_backing,
+            atom.into(),
+            JsValue::from_f64(cval),
+            PropertyFlags::NON_ENUM_CONST,
+        );
+    }
+    let nan_atom = rt.atoms.intern("NaN");
     rt.heap.set_own_property_with_flags(
         num_backing,
-        max_safe.into(),
-        JsValue::from_f64(9_007_199_254_740_991.0),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        num_backing,
-        min_safe.into(),
-        JsValue::from_f64(-9_007_199_254_740_991.0),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        num_backing,
-        eps.into(),
-        JsValue::from_f64(f64::EPSILON),
+        nan_atom.into(),
+        JsValue::NAN,
         PropertyFlags::NON_ENUM_CONST,
     );
     let number_name = rt.atoms.intern("Number");
@@ -206,6 +212,95 @@ fn num_to_fixed(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) 
     }
     let s = format!("{:.*}", digits as usize, n);
     Ok(rt.alloc_string_value(&s))
+}
+
+fn format_exp(n: f64, digits: Option<usize>) -> String {
+    if !n.is_finite() {
+        return if n.is_nan() {
+            "NaN".into()
+        } else if n.is_sign_positive() {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    let raw = match digits {
+        Some(d) => format!("{n:.d$e}"),
+        None => format!("{n:e}"),
+    };
+    if let Some((mant, exp_str)) = raw.split_once('e') {
+        let exp: i32 = exp_str.parse().unwrap_or(0);
+        if exp >= 0 {
+            format!("{mant}e+{exp}")
+        } else {
+            format!("{mant}e{exp}")
+        }
+    } else {
+        raw
+    }
+}
+
+fn num_to_exponential(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = to_number_strict(rt, this);
+    let digits = match args.first().copied() {
+        None => None,
+        Some(v) if v.is_undefined() => None,
+        Some(v) => {
+            let d = v.to_number_lossy() as i32;
+            if !(0..=100).contains(&d) {
+                return Err(VmError::RangeError(
+                    "toExponential() argument must be between 0 and 100".into(),
+                ));
+            }
+            Some(d as usize)
+        }
+    };
+    let s = format_exp(n, digits);
+    Ok(rt.alloc_string_value(&s))
+}
+
+fn num_to_precision(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let n = to_number_strict(rt, this);
+    let Some(first) = args.first().copied().filter(|v| !v.is_undefined()) else {
+        let s = rt.format_value(JsValue::from_number(n));
+        return Ok(rt.alloc_string_value(&s));
+    };
+    if !n.is_finite() {
+        return Ok(rt.alloc_string_value(&format_exp(n, None)));
+    }
+    let p = first.to_number_lossy() as i32;
+    if !(1..=100).contains(&p) {
+        return Err(VmError::RangeError(
+            "toPrecision() argument must be between 1 and 100".into(),
+        ));
+    }
+    let p_usize = p as usize;
+    let abs = n.abs();
+    let s = if abs == 0.0 {
+        if p_usize == 1 {
+            "0".into()
+        } else {
+            format!("0.{}", "0".repeat(p_usize - 1))
+        }
+    } else {
+        let exp = abs.log10().floor() as i32;
+        if exp < -6 || exp >= p {
+            format_exp(n, Some(p_usize - 1))
+        } else {
+            let decimals = (p - 1 - exp).max(0) as usize;
+            format!("{n:.decimals$}")
+        }
+    };
+    Ok(rt.alloc_string_value(&s))
+}
+
+fn num_is_safe_integer(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let v = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::from_bool(
+        v.as_number()
+            .map(|n| n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0)
+            .unwrap_or(false),
+    ))
 }
 
 fn num_is_nan(_rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {

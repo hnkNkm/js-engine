@@ -87,15 +87,27 @@ fn ctor_weak_map(
         .alloc_object_with_exotic(Some(proto), ExoticData::WeakMap(Vec::new()));
     let wm_val = JsValue::from_object(obj);
     if let Some(&init) = args.first() {
-        if let Some(arr_id) = init.as_array() {
-            let items = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if !init.is_nullish() {
             let root = rt.push_root(wm_val);
+            let items = match rt.collect_iterable(realm, init) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
+            };
+            for &it in &items {
+                rt.push_root(it);
+            }
             for item in items {
                 if let Some(pair) = item.as_array() {
                     let els = rt.heap.arrays.get(pair.0).elements.clone();
                     let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
                     let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                    wm_set(rt, realm, wm_val, &[k, v])?;
+                    if let Err(e) = wm_set(rt, realm, wm_val, &[k, v]) {
+                        rt.pop_roots(root);
+                        return Err(e);
+                    }
                 }
             }
             rt.pop_roots(root);
@@ -177,11 +189,23 @@ fn ctor_weak_set(
         .alloc_object_with_exotic(Some(proto), ExoticData::WeakSet(Vec::new()));
     let ws_val = JsValue::from_object(obj);
     if let Some(&init) = args.first() {
-        if let Some(arr_id) = init.as_array() {
-            let items = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if !init.is_nullish() {
             let root = rt.push_root(ws_val);
+            let items = match rt.collect_iterable(realm, init) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
+            };
+            for &it in &items {
+                rt.push_root(it);
+            }
             for item in items {
-                ws_add(rt, realm, ws_val, &[item])?;
+                if let Err(e) = ws_add(rt, realm, ws_val, &[item]) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
             }
             rt.pop_roots(root);
         }

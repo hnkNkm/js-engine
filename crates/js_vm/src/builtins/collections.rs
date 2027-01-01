@@ -57,6 +57,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_object(map_proto),
         PropertyFlags::NON_ENUM_CONST,
     );
+    define_method(rt, map_backing, "groupBy", map_group_by);
     rt.set_global(realm, AtomId::MAP, map_ctor_val);
 
     // Set
@@ -68,6 +69,13 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, set_proto, "keys", set_values);
     define_method(rt, set_proto, "entries", set_entries);
     define_method(rt, set_proto, "forEach", set_for_each);
+    define_method(rt, set_proto, "union", set_union);
+    define_method(rt, set_proto, "intersection", set_intersection);
+    define_method(rt, set_proto, "difference", set_difference);
+    define_method(rt, set_proto, "symmetricDifference", set_symmetric_difference);
+    define_method(rt, set_proto, "isSubsetOf", set_is_subset_of);
+    define_method(rt, set_proto, "isSupersetOf", set_is_superset_of);
+    define_method(rt, set_proto, "isDisjointFrom", set_is_disjoint_from);
     let set_size_get = rt.heap.register_native_fn(AtomId::SIZE, set_size);
     rt.heap.define_accessor(
         set_proto,
@@ -134,15 +142,27 @@ fn ctor_map(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> 
         .alloc_object_with_exotic(Some(proto), ExoticData::Map(MapRecord::default()));
     let map_val = JsValue::from_object(obj);
     if let Some(&init) = args.first() {
-        if let Some(arr_id) = init.as_array() {
-            let pairs = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if !init.is_nullish() {
             let root = rt.push_root(map_val);
+            let pairs = match rt.collect_iterable(realm, init) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
+            };
+            for &p in &pairs {
+                rt.push_root(p);
+            }
             for p in pairs {
                 if let Some(pair_arr) = p.as_array() {
                     let els = rt.heap.arrays.get(pair_arr.0).elements.clone();
                     let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
                     let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                    map_set(rt, realm, map_val, &[k, v])?;
+                    if let Err(e) = map_set(rt, realm, map_val, &[k, v]) {
+                        rt.pop_roots(root);
+                        return Err(e);
+                    }
                 }
             }
             rt.pop_roots(root);
@@ -329,6 +349,248 @@ fn map_for_each(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue
     Ok(JsValue::UNDEFINED)
 }
 
+fn map_group_by(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let iterable = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("Map.groupBy callback must be a function".into()));
+    }
+    let root = rt.push_root(cb);
+    let items = match rt.collect_iterable(realm, iterable) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    for &it in &items {
+        rt.push_root(it);
+    }
+    let proto = rt.realms[realm.0 as usize].map_proto;
+    let map_obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::Map(MapRecord::default()));
+    let map_val = JsValue::from_object(map_obj);
+    rt.push_root(map_val);
+    let ex = rt.heap.objects.get(map_obj.0).exotic;
+    for (i, item) in items.into_iter().enumerate() {
+        let key = match rt.call_value(realm, cb, JsValue::UNDEFINED, &[item, JsValue::from_int32(i as i32)]) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.push_root(key);
+        let existing = match rt.heap.exotics.get(ex) {
+            ExoticData::Map(m) => m
+                .entries
+                .iter()
+                .find(|(ek, _)| same_value_zero(rt, *ek, key))
+                .map(|(_, ev)| *ev),
+            _ => None,
+        };
+        if let Some(arr_val) = existing {
+            if let Some(arr_id) = arr_val.as_array() {
+                rt.heap.write_barrier(item);
+                rt.heap.arrays.get_mut(arr_id.0).elements.push(item);
+            }
+        } else {
+            let arr = rt.heap.alloc_array(vec![item]);
+            let arr_val = JsValue::from_array(arr);
+            rt.push_root(arr_val);
+            if let ExoticData::Map(m) = rt.heap.exotics.get_mut(ex) {
+                m.entries.push((key, arr_val));
+            }
+        }
+    }
+    rt.pop_roots(root);
+    Ok(map_val)
+}
+
+fn read_other_set_values(rt: &mut Runtime, realm: RealmId, other: JsValue) -> Result<Vec<JsValue>, VmError> {
+    if let Some(ex) = set_exotic_id(rt, other) {
+        return Ok(match rt.heap.exotics.get(ex) {
+            ExoticData::Set(s) => s.values.clone(),
+            _ => Vec::new(),
+        });
+    }
+    rt.collect_iterable(realm, other)
+}
+
+fn alloc_set_with_values(rt: &mut Runtime, realm: RealmId, vals: Vec<JsValue>) -> JsValue {
+    let proto = rt.realms[realm.0 as usize].set_proto;
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::Set(SetRecord { values: vals }));
+    JsValue::from_object(obj)
+}
+
+fn set_union(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this).ok_or_else(|| VmError::TypeError("Set.union called on non-Set".into()))?;
+    let mut out = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    let other_vals = match read_other_set_values(rt, realm, other) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    for v in other_vals {
+        if !out.iter().any(|ev| same_value_zero(rt, *ev, v)) {
+            rt.push_root(v);
+            out.push(v);
+        }
+    }
+    let res = alloc_set_with_values(rt, realm, out);
+    rt.pop_roots(root);
+    Ok(res)
+}
+
+fn set_intersection(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.intersection called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    let other_vals = match read_other_set_values(rt, realm, other) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    let out: Vec<JsValue> = self_vals
+        .into_iter()
+        .filter(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)))
+        .collect();
+    let res = alloc_set_with_values(rt, realm, out);
+    rt.pop_roots(root);
+    Ok(res)
+}
+
+fn set_difference(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.difference called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    let other_vals = match read_other_set_values(rt, realm, other) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    let out: Vec<JsValue> = self_vals
+        .into_iter()
+        .filter(|v| !other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)))
+        .collect();
+    let res = alloc_set_with_values(rt, realm, out);
+    rt.pop_roots(root);
+    Ok(res)
+}
+
+fn set_symmetric_difference(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.symmetricDifference called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    let other_vals = match read_other_set_values(rt, realm, other) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    let mut out = Vec::new();
+    for v in &self_vals {
+        if !other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)) {
+            out.push(*v);
+        }
+    }
+    for ov in &other_vals {
+        if !self_vals.iter().any(|v| same_value_zero(rt, *v, *ov))
+            && !out.iter().any(|ev| same_value_zero(rt, *ev, *ov))
+        {
+            out.push(*ov);
+        }
+    }
+    let res = alloc_set_with_values(rt, realm, out);
+    rt.pop_roots(root);
+    Ok(res)
+}
+
+fn set_is_subset_of(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.isSubsetOf called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = read_other_set_values(rt, realm, other)?;
+    let ok = self_vals
+        .iter()
+        .all(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)));
+    Ok(JsValue::from_bool(ok))
+}
+
+fn set_is_superset_of(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.isSupersetOf called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = read_other_set_values(rt, realm, other)?;
+    let ok = other_vals
+        .iter()
+        .all(|ov| self_vals.iter().any(|v| same_value_zero(rt, *v, *ov)));
+    Ok(JsValue::from_bool(ok))
+}
+
+fn set_is_disjoint_from(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+    let ex = set_exotic_id(rt, this)
+        .ok_or_else(|| VmError::TypeError("Set.isDisjointFrom called on non-Set".into()))?;
+    let self_vals = match rt.heap.exotics.get(ex) {
+        ExoticData::Set(s) => s.values.clone(),
+        _ => Vec::new(),
+    };
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = read_other_set_values(rt, realm, other)?;
+    let ok = !self_vals
+        .iter()
+        .any(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)));
+    Ok(JsValue::from_bool(ok))
+}
+
 fn ctor_set(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
     let proto = rt.realms[realm.0 as usize].set_proto;
     let obj = rt
@@ -336,11 +598,23 @@ fn ctor_set(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> 
         .alloc_object_with_exotic(Some(proto), ExoticData::Set(SetRecord::default()));
     let set_val = JsValue::from_object(obj);
     if let Some(&init) = args.first() {
-        if let Some(arr_id) = init.as_array() {
-            let vals = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if !init.is_nullish() {
             let root = rt.push_root(set_val);
+            let vals = match rt.collect_iterable(realm, init) {
+                Ok(v) => v,
+                Err(e) => {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
+            };
+            for &v in &vals {
+                rt.push_root(v);
+            }
             for v in vals {
-                set_add(rt, realm, set_val, &[v])?;
+                if let Err(e) = set_add(rt, realm, set_val, &[v]) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
             }
             rt.pop_roots(root);
         }

@@ -164,6 +164,7 @@ pub struct RealmData {
     pub range_error_proto: ObjectId,
     pub uri_error_proto: ObjectId,
     pub eval_error_proto: ObjectId,
+    pub aggregate_error_proto: ObjectId,
     pub global_object: ObjectId,
     pub globals: HashMap<AtomId, JsValue>,
     pub module_cache: HashMap<String, ObjectId>,

@@ -36,6 +36,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "values", object_values);
     define_method(rt, backing, "entries", object_entries);
     define_method(rt, backing, "fromEntries", object_from_entries);
+    define_method(rt, backing, "groupBy", object_group_by);
     define_method(rt, backing, "assign", object_assign);
     define_method(rt, backing, "defineProperty", object_define_property);
     define_method(rt, backing, "defineProperties", object_define_properties);
@@ -644,19 +645,76 @@ fn object_from_entries(
     let out = rt.heap.alloc_object(Some(obj_proto));
     let out_val = JsValue::from_object(out);
     let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(arr_id) = src.as_array() {
-        let items = rt.heap.arrays.get(arr_id.0).elements.clone();
-        let root = rt.push_root(out_val);
-        for item in items {
-            if let Some(pair_id) = item.as_array() {
-                let els = rt.heap.arrays.get(pair_id.0).elements.clone();
-                let k = rt.value_to_prop_key(els.first().copied().unwrap_or(JsValue::UNDEFINED));
-                let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                rt.heap.set_own_property_key(out, k, v);
-            }
-        }
-        rt.pop_roots(root);
+    let root = rt.push_root(out_val);
+    let items = rt.collect_iterable(realm, src)?;
+    for &it in &items {
+        rt.push_root(it);
     }
+    for item in items {
+        if let Some(pair_id) = item.as_array() {
+            let els = rt.heap.arrays.get(pair_id.0).elements.clone();
+            let k = rt.value_to_prop_key(els.first().copied().unwrap_or(JsValue::UNDEFINED));
+            let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+            rt.heap.set_own_property_key(out, k, v);
+        } else if let Some(pair_obj) = item.as_object() {
+            let k_atom = rt.atoms.intern("0");
+            let v_atom = rt.atoms.intern("1");
+            let kv = rt.get_object_prop_with_getter(realm, pair_obj, k_atom.into())?;
+            let vv = rt.get_object_prop_with_getter(realm, pair_obj, v_atom.into())?;
+            let k = rt.value_to_prop_key(kv);
+            rt.heap.set_own_property_key(out, k, vv);
+        }
+    }
+    rt.pop_roots(root);
+    Ok(out_val)
+}
+
+fn object_group_by(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let iterable = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError("Object.groupBy callback must be a function".into()));
+    }
+    let root = rt.push_root(cb);
+    let items = match rt.collect_iterable(realm, iterable) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    for &it in &items {
+        rt.push_root(it);
+    }
+    let out = rt.heap.alloc_object(None);
+    let out_val = JsValue::from_object(out);
+    rt.push_root(out_val);
+    for (i, item) in items.into_iter().enumerate() {
+        let key_val = match rt.call_value(realm, cb, JsValue::UNDEFINED, &[item, JsValue::from_int32(i as i32)]) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        let key = rt.value_to_prop_key(key_val);
+        let existing = rt.heap.get_property_key(out, key);
+        if let Some(arr_id) = existing.as_array() {
+            rt.heap.write_barrier(item);
+            rt.heap.arrays.get_mut(arr_id.0).elements.push(item);
+        } else {
+            let arr = rt.heap.alloc_array(vec![item]);
+            let arr_val = JsValue::from_array(arr);
+            rt.push_root(arr_val);
+            rt.heap.set_own_property_key(out, key, arr_val);
+        }
+    }
+    rt.pop_roots(root);
     Ok(out_val)
 }
 

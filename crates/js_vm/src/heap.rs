@@ -120,6 +120,19 @@ pub enum NativeKind {
         target: ObjectId,
         index: usize,
     },
+    PromiseAllSettledStep {
+        results: ArrayId,
+        remaining: ObjectId,
+        target: ObjectId,
+        index: usize,
+        is_reject: bool,
+    },
+    PromiseAnyRejectStep {
+        errors: ArrayId,
+        remaining: ObjectId,
+        target: ObjectId,
+        index: usize,
+    },
     PromiseFinally {
         callback: JsValue,
         target: ObjectId,

@@ -75,7 +75,7 @@ pub struct Runtime {
     regs: Vec<JsValue>,
     frames: Vec<CallFrame>,
     open_upvalues: Vec<(usize, UpvalueId)>,
-    roots: Vec<JsValue>,
+    pub(crate) roots: Vec<JsValue>,
     module_stack: Vec<(String, ObjectId)>,
     gc_phase: GcPhase,
     fuel: u64,
@@ -140,6 +140,7 @@ impl Runtime {
         let range_error_proto = self.heap.alloc_object(Some(error_proto));
         let uri_error_proto = self.heap.alloc_object(Some(error_proto));
         let eval_error_proto = self.heap.alloc_object(Some(error_proto));
+        let aggregate_error_proto = self.heap.alloc_object(Some(error_proto));
         let global_object = self.heap.alloc_object(Some(object_proto));
         self.realms.push(RealmData {
             id,
@@ -169,6 +170,7 @@ impl Runtime {
             range_error_proto,
             uri_error_proto,
             eval_error_proto,
+            aggregate_error_proto,
             global_object,
             globals: HashMap::new(),
             module_cache: HashMap::new(),
@@ -349,6 +351,46 @@ impl Runtime {
             AtomId::THEN,
             NativeKind::PromiseAllStep {
                 results,
+                remaining,
+                target,
+                index,
+            },
+        );
+        JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_all_settled_step(
+        &mut self,
+        results: ArrayId,
+        remaining: ObjectId,
+        target: ObjectId,
+        index: usize,
+        is_reject: bool,
+    ) -> JsValue {
+        let id = self.heap.register_native_kind(
+            AtomId::THEN,
+            NativeKind::PromiseAllSettledStep {
+                results,
+                remaining,
+                target,
+                index,
+                is_reject,
+            },
+        );
+        JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_any_reject_step(
+        &mut self,
+        errors: ArrayId,
+        remaining: ObjectId,
+        target: ObjectId,
+        index: usize,
+    ) -> JsValue {
+        let id = self.heap.register_native_kind(
+            AtomId::CATCH,
+            NativeKind::PromiseAnyRejectStep {
+                errors,
                 remaining,
                 target,
                 index,
@@ -967,6 +1009,75 @@ impl Runtime {
                 }
                 Ok(JsValue::UNDEFINED)
             }
+            NativeKind::PromiseAllSettledStep {
+                results,
+                remaining,
+                target,
+                index,
+                is_reject,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let root = self.push_root(val);
+                let obj_proto = self.realms[realm.0 as usize].object_proto;
+                let entry = self.heap.alloc_object(Some(obj_proto));
+                let entry_val = JsValue::from_object(entry);
+                self.push_root(entry_val);
+                let status_atom = self.atoms.intern("status");
+                if is_reject {
+                    let status_val = self.alloc_string_value("rejected");
+                    let reason_atom = self.atoms.intern("reason");
+                    self.heap.set_own_property(entry, status_atom, status_val);
+                    self.heap.set_own_property(entry, reason_atom, val);
+                } else {
+                    let status_val = self.alloc_string_value("fulfilled");
+                    self.heap.set_own_property(entry, status_atom, status_val);
+                    self.heap.set_own_property(entry, AtomId::VALUE, val);
+                }
+                self.heap.write_barrier(entry_val);
+                self.heap.arrays.get_mut(results.0).elements[index] = entry_val;
+                let left = self
+                    .heap
+                    .get_property(remaining, AtomId::VALUE)
+                    .as_int32()
+                    .unwrap_or(1)
+                    - 1;
+                self.heap
+                    .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
+                if left == 0 {
+                    resolve_promise(self, target, JsValue::from_array(results));
+                }
+                self.pop_roots(root);
+                Ok(JsValue::UNDEFINED)
+            }
+            NativeKind::PromiseAnyRejectStep {
+                errors,
+                remaining,
+                target,
+                index,
+            } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.heap.write_barrier(val);
+                self.heap.arrays.get_mut(errors.0).elements[index] = val;
+                let left = self
+                    .heap
+                    .get_property(remaining, AtomId::VALUE)
+                    .as_int32()
+                    .unwrap_or(1)
+                    - 1;
+                self.heap
+                    .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
+                if left == 0 {
+                    let errs = self.heap.arrays.get(errors.0).elements.clone();
+                    let agg = crate::builtins::error::make_aggregate_error(
+                        self,
+                        realm,
+                        errs,
+                        "All promises were rejected",
+                    );
+                    reject_promise(self, target, agg);
+                }
+                Ok(JsValue::UNDEFINED)
+            }
             NativeKind::PromiseFinally {
                 callback,
                 target,
@@ -1147,6 +1258,7 @@ impl Runtime {
             tracer.mark_object(realm.range_error_proto);
             tracer.mark_object(realm.uri_error_proto);
             tracer.mark_object(realm.eval_error_proto);
+            tracer.mark_object(realm.aggregate_error_proto);
             tracer.mark_object(realm.global_object);
             for &val in realm.globals.values() {
                 tracer.mark_value(val);
@@ -1168,8 +1280,24 @@ impl Runtime {
                     remaining,
                     target,
                     ..
+                }
+                | NativeKind::PromiseAllSettledStep {
+                    results,
+                    remaining,
+                    target,
+                    ..
                 } => {
                     tracer.mark_array(*results);
+                    tracer.mark_object(*remaining);
+                    tracer.mark_object(*target);
+                }
+                NativeKind::PromiseAnyRejectStep {
+                    errors,
+                    remaining,
+                    target,
+                    ..
+                } => {
+                    tracer.mark_array(*errors);
                     tracer.mark_object(*remaining);
                     tracer.mark_object(*target);
                 }
@@ -3219,7 +3347,7 @@ impl Runtime {
         None
     }
 
-    fn create_iterator(&mut self, realm: RealmId, iterable: JsValue) -> Result<JsValue, VmError> {
+    pub(crate) fn create_iterator(&mut self, realm: RealmId, iterable: JsValue) -> Result<JsValue, VmError> {
         let iter_key = PropKey::Symbol(SymbolId::ITERATOR);
         let method = if let Some(obj_id) = iterable.as_object() {
             self.get_object_prop_with_getter(realm, obj_id, iter_key)?
@@ -3238,7 +3366,7 @@ impl Runtime {
         self.call_value(realm, method, iterable, &[])
     }
 
-    fn iterator_next(&mut self, realm: RealmId, iter: JsValue) -> Result<(JsValue, bool), VmError> {
+    pub(crate) fn iterator_next(&mut self, realm: RealmId, iter: JsValue) -> Result<(JsValue, bool), VmError> {
         let Some(obj_id) = iter.as_object() else {
             return Err(VmError::TypeError("iterator must be an object".into()));
         };
@@ -3253,6 +3381,37 @@ impl Runtime {
         let done_val = self.get_object_prop_with_getter(realm, res_obj, AtomId::DONE.into())?;
         let val = self.get_object_prop_with_getter(realm, res_obj, AtomId::VALUE.into())?;
         Ok((val, self.is_truthy(done_val)))
+    }
+
+    pub(crate) fn collect_iterable(
+        &mut self,
+        realm: RealmId,
+        iterable: JsValue,
+    ) -> Result<Vec<JsValue>, VmError> {
+        if let Some(arr_id) = iterable.as_array() {
+            return Ok(self.heap.arrays.get(arr_id.0).elements.clone());
+        }
+        let iter = self.create_iterator(realm, iterable)?;
+        let root_mark = self.push_root(iter);
+        let mut out = Vec::new();
+        loop {
+            match self.iterator_next(realm, iter) {
+                Ok((val, true)) => {
+                    let _ = val;
+                    break;
+                }
+                Ok((val, false)) => {
+                    self.push_root(val);
+                    out.push(val);
+                }
+                Err(e) => {
+                    self.pop_roots(root_mark);
+                    return Err(e);
+                }
+            }
+        }
+        self.pop_roots(root_mark);
+        Ok(out)
     }
 
     fn eval_get_prop(
