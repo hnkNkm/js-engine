@@ -64,7 +64,10 @@ impl SourceFile {
             Err(i) => i.saturating_sub(1),
         };
         let line_start = self.line_starts[idx] as usize;
-        let clamped = (offset as usize).min(self.source.len()).max(line_start);
+        let mut clamped = (offset as usize).min(self.source.len()).max(line_start);
+        while clamped > line_start && !self.source.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         let col = self.source[line_start..clamped].chars().count() + 1;
         LineCol { line: idx + 1, col }
     }
@@ -119,5 +122,39 @@ mod tests {
             file.format_diagnostic(Span::new(20, 24), "unexpected emoji"),
             "utf8.js:2:7: unexpected emoji"
         );
+    }
+
+    #[test]
+    fn line_col_clamps_offset_inside_two_byte_char() {
+        // "const é = 1;": é occupies bytes 6..8.
+        let file = SourceFile::new("two-byte.js", "const é = 1;");
+        assert_eq!(file.line_col(6), LineCol { line: 1, col: 7 });
+        assert_eq!(file.line_col(7), LineCol { line: 1, col: 7 });
+        assert_eq!(file.line_col(8), LineCol { line: 1, col: 8 });
+    }
+
+    #[test]
+    fn line_col_clamps_offset_inside_four_byte_char() {
+        // "a😀b": 😀 occupies bytes 1..5.
+        let file = SourceFile::new("four-byte.js", "a😀b");
+        assert_eq!(file.line_col(1), LineCol { line: 1, col: 2 });
+        assert_eq!(file.line_col(2), LineCol { line: 1, col: 2 });
+        assert_eq!(file.line_col(3), LineCol { line: 1, col: 2 });
+        assert_eq!(file.line_col(4), LineCol { line: 1, col: 2 });
+        assert_eq!(file.line_col(5), LineCol { line: 1, col: 3 });
+    }
+
+    #[test]
+    fn line_col_handles_boundaries_and_offsets_past_eof() {
+        let file = SourceFile::new("bounds.js", "a😀b");
+        assert_eq!(file.line_col(0), LineCol { line: 1, col: 1 });
+        assert_eq!(file.line_col(6), LineCol { line: 1, col: 4 });
+        assert_eq!(file.line_col(7), LineCol { line: 1, col: 4 });
+        assert_eq!(file.line_col(u32::MAX), LineCol { line: 1, col: 4 });
+
+        let multiline = SourceFile::new("multi.js", "a\nb");
+        assert_eq!(multiline.line_col(2), LineCol { line: 2, col: 1 });
+        assert_eq!(multiline.line_col(3), LineCol { line: 2, col: 2 });
+        assert_eq!(multiline.line_col(100), LineCol { line: 2, col: 2 });
     }
 }
