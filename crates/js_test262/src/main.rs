@@ -111,4 +111,9 @@ fn main() {
             process::exit(1);
         }
     }
+
+    let code = report.exit_code();
+    if code != 0 {
+        process::exit(code);
+    }
 }

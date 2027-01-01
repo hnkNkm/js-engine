@@ -91,6 +91,14 @@ pub struct SuiteReport {
 }
 
 impl SuiteReport {
+    pub fn exit_code(&self) -> i32 {
+        if self.failed + self.crashed + self.timed_out > 0 {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn pass_rate(&self) -> f64 {
         let executed = self.passed + self.failed + self.timed_out + self.crashed;
         if executed == 0 {
@@ -823,5 +831,59 @@ assert.sameValue(answer, 42);
         assert_eq!(report.passed, 5, "{}", format_report_text(&report));
         assert_eq!(report.failed, 0);
         assert_eq!(report.crashed, 0);
+    }
+
+    #[test]
+    fn exit_code_success_skipped_and_zero_tests_are_zero() {
+        let empty = SuiteReport::default();
+        assert_eq!(empty.exit_code(), 0);
+
+        let skipped_only = SuiteReport {
+            total: 2,
+            skipped: 2,
+            ..SuiteReport::default()
+        };
+        assert_eq!(skipped_only.exit_code(), 0);
+
+        let passed = SuiteReport {
+            total: 3,
+            passed: 3,
+            ..SuiteReport::default()
+        };
+        assert_eq!(passed.exit_code(), 0);
+    }
+
+    #[test]
+    fn exit_code_is_nonzero_for_failed_crashed_and_timed_out() {
+        let failed = SuiteReport {
+            total: 1,
+            failed: 1,
+            ..SuiteReport::default()
+        };
+        assert_eq!(failed.exit_code(), 1);
+
+        let crashed = SuiteReport {
+            total: 1,
+            crashed: 1,
+            ..SuiteReport::default()
+        };
+        assert_eq!(crashed.exit_code(), 1);
+
+        let timed_out = SuiteReport {
+            total: 1,
+            timed_out: 1,
+            ..SuiteReport::default()
+        };
+        assert_eq!(timed_out.exit_code(), 1);
+
+        let mixed = SuiteReport {
+            total: 4,
+            passed: 1,
+            skipped: 1,
+            failed: 1,
+            timed_out: 1,
+            ..SuiteReport::default()
+        };
+        assert_eq!(mixed.exit_code(), 1);
     }
 }
