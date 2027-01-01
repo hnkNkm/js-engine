@@ -4,6 +4,7 @@ pub mod collections;
 pub mod date;
 pub mod error;
 pub mod function;
+pub mod generator;
 pub mod json;
 pub mod number_math;
 pub mod object;
@@ -61,6 +62,7 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
 
     error::install(rt, realm);
     function::install(rt, realm);
+    generator::install(rt, realm);
     object::install(rt, realm);
     array::install(rt, realm);
     string::install(rt, realm);

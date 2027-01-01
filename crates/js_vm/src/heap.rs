@@ -46,11 +46,34 @@ pub struct AccessorPair {
     pub setter: JsValue,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeneratorStatus {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+#[derive(Clone, Debug)]
+pub struct GeneratorState {
+    pub status: GeneratorStatus,
+    pub proto_id: u32,
+    pub func_val: JsValue,
+    pub realm: RealmId,
+    pub pc: usize,
+    pub resume_reg: usize,
+    pub regs: Vec<JsValue>,
+    pub this_val: JsValue,
+    pub upvalues: Vec<UpvalueId>,
+    pub raw_args: Vec<JsValue>,
+}
+
 #[derive(Clone, Debug)]
 pub enum ExoticData {
     Error { name: AtomId },
     Date(f64),
     Promise(PromiseRecord),
+    Generator(Box<GeneratorState>),
     RegExp(Box<CompiledRegExp>),
     Map(MapRecord),
     Set(SetRecord),

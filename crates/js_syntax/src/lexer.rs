@@ -187,7 +187,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 self.pos += 1;
                 if self.peek() == Some(b'?') {
                     self.pos += 1;
-                    TokenKind::Nullish
+                    if self.peek() == Some(b'=') {
+                        self.pos += 1;
+                        TokenKind::NullishAssign
+                    } else {
+                        TokenKind::Nullish
+                    }
                 } else if self.peek() == Some(b'.')
                     && !matches!(self.peek_at(1), Some(b'0'..=b'9'))
                 {
@@ -280,7 +285,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 match self.peek() {
                     Some(b'&') => {
                         self.pos += 1;
-                        TokenKind::And
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::AndAssign
+                        } else {
+                            TokenKind::And
+                        }
                     }
                     Some(b'=') => {
                         self.pos += 1;
@@ -294,7 +304,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 match self.peek() {
                     Some(b'|') => {
                         self.pos += 1;
-                        TokenKind::Or
+                        if self.peek() == Some(b'=') {
+                            self.pos += 1;
+                            TokenKind::OrAssign
+                        } else {
+                            TokenKind::Or
+                        }
                     }
                     Some(b'=') => {
                         self.pos += 1;
@@ -382,6 +397,29 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     _ => TokenKind::Gt,
                 }
             }
+            b'#' => {
+                self.pos += 1;
+                let name_start = self.pos;
+                if !is_ident_start_char(self.src[self.pos..].chars().next()) {
+                    return Err(LexError {
+                        message: "expected identifier after '#'".into(),
+                        span: Span::new(start, self.pos as u32),
+                    });
+                }
+                while let Some(ch) = self.src[self.pos..].chars().next() {
+                    if is_ident_continue(ch) {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let name = &self.src[name_start..self.pos];
+                let mut mangled = String::with_capacity(name.len() + 2);
+                mangled.push('\0');
+                mangled.push('#');
+                mangled.push_str(name);
+                TokenKind::PrivateIdent(self.atoms.intern(&mangled))
+            }
             b'\'' | b'"' => self.lex_string(b, start)?,
             b'`' => {
                 self.pos += 1;
@@ -424,6 +462,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::ShlAssign
                 | TokenKind::ShrAssign
                 | TokenKind::UShrAssign
+                | TokenKind::AndAssign
+                | TokenKind::OrAssign
+                | TokenKind::NullishAssign
                 | TokenKind::Plus
                 | TokenKind::Minus
                 | TokenKind::Star
@@ -459,6 +500,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::Delete
                 | TokenKind::New
                 | TokenKind::Await
+                | TokenKind::Yield
                 | TokenKind::TemplateHead(_)
                 | TokenKind::TemplateMiddle(_)
         );
@@ -772,6 +814,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             "extends" => TokenKind::Extends,
             "super" => TokenKind::Super,
             "await" => TokenKind::Await,
+            "yield" => TokenKind::Yield,
             "import" => TokenKind::Import,
             "export" => TokenKind::Export,
             _ => TokenKind::Ident(self.atoms.intern(slice)),

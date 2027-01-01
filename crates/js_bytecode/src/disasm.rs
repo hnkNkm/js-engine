@@ -17,9 +17,10 @@ pub fn disassemble_chunk(chunk: &BytecodeChunk, atoms: &AtomTable) -> String {
                 "<anonymous>"
             });
         let async_tag = if proto.is_async { "async " } else { "" };
+        let gen_tag = if proto.is_generator { "*" } else { "" };
         let _ = writeln!(
             out,
-            "== proto #{idx} {async_tag}{label} (params={}, regs={}, ic_slots={}, upvals={}, eh={}) ==",
+            "== proto #{idx} {async_tag}{gen_tag}{label} (params={}, regs={}, ic_slots={}, upvals={}, eh={}) ==",
             proto.param_count,
             proto.max_regs,
             proto.ic_count,
@@ -53,7 +54,8 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::CloseUpvalues
             | OpCode::NewObject
             | OpCode::Throw
-            | OpCode::Return => {
+            | OpCode::Return
+            | OpCode::LoadArguments => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} r{}", op.name(), inst.a());
             }
             OpCode::LoadBool => {
@@ -107,7 +109,9 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::SetClassProto
             | OpCode::GetSuperProp
             | OpCode::SuperConstruct
-            | OpCode::Await => {
+            | OpCode::Await
+            | OpCode::Yield
+            | OpCode::ImportAsync => {
                 let _ = writeln!(
                     out,
                     "  {pc:04}  {:<18} r{}, r{}",

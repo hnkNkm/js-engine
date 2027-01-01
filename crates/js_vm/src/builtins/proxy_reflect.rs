@@ -366,14 +366,22 @@ fn forward_set(
 
 fn collect_own_keys(rt: &mut Runtime, target: JsValue) -> Result<Vec<JsValue>, VmError> {
     let mut keys = Vec::new();
+    let root_mark = rt.push_root(target);
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
-            return proxy_own_keys(rt, rt.default_realm(), obj_id);
+            let res = proxy_own_keys(rt, rt.default_realm(), obj_id);
+            rt.pop_roots(root_mark);
+            return res;
         }
         let atoms = rt.heap.own_all_atoms(obj_id);
         for a in atoms {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
             let s = rt.atoms.get(a).to_string();
-            keys.push(rt.alloc_string_value(&s));
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            keys.push(k);
         }
         let syms = rt.heap.own_symbol_keys(obj_id);
         for s in syms {
@@ -383,10 +391,13 @@ fn collect_own_keys(rt: &mut Runtime, target: JsValue) -> Result<Vec<JsValue>, V
         let len = rt.heap.arrays.get(arr_id.0).elements.len();
         for i in 0..len {
             let s = i.to_string();
-            keys.push(rt.alloc_string_value(&s));
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            keys.push(k);
         }
         keys.push(JsValue::try_from_inline_ascii("length").unwrap());
     }
+    rt.pop_roots(root_mark);
     Ok(keys)
 }
 

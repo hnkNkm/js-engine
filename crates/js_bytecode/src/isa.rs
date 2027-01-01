@@ -89,6 +89,9 @@ pub enum OpCode {
     NewRegExp = 77,
     ImportModule = 78,
     ExportBinding = 79,
+    LoadArguments = 80,
+    Yield = 81,
+    ImportAsync = 82,
 }
 
 impl OpCode {
@@ -175,6 +178,9 @@ impl OpCode {
             77 => Self::NewRegExp,
             78 => Self::ImportModule,
             79 => Self::ExportBinding,
+            80 => Self::LoadArguments,
+            81 => Self::Yield,
+            82 => Self::ImportAsync,
             _ => return None,
         })
     }
@@ -262,6 +268,9 @@ impl OpCode {
             Self::NewRegExp => "NEW_REGEXP",
             Self::ImportModule => "IMPORT_MODULE",
             Self::ExportBinding => "EXPORT_BINDING",
+            Self::LoadArguments => "LOAD_ARGUMENTS",
+            Self::Yield => "YIELD",
+            Self::ImportAsync => "IMPORT_ASYNC",
         }
     }
 }

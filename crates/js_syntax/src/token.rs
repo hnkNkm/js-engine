@@ -4,6 +4,7 @@ use js_common::{AtomId, Span};
 pub enum TokenKind {
     // Identifiers & literals
     Ident(AtomId),
+    PrivateIdent(AtomId),
     Int(i32),
     Number(f64),
     BigInt(AtomId),
@@ -52,6 +53,7 @@ pub enum TokenKind {
     Extends,
     Super,
     Await,
+    Yield,
     Import,
     Export,
 
@@ -85,6 +87,9 @@ pub enum TokenKind {
     ShlAssign,
     ShrAssign,
     UShrAssign,
+    AndAssign,
+    OrAssign,
+    NullishAssign,
 
     Plus,
     Minus,

@@ -43,12 +43,16 @@ js-engine/
     ├── js_syntax/             # Lexer (ASI/RegExp対応), Flat Arena AST, Parser (ES6+/ESM)
     ├── js_bytecode/           # 32bit固定長命令ISA, スコープ/TDZ/Upvalue/ESMコンパイラ, 逆アセンブラ
     ├── js_vm/                 # JsValue(NaN-boxing), 型別Arena Heap, Shape/4-way PIC,
-    │                          # Incremental Tri-color GC, PikeVM RegExp, Register VM,
-    │                          # Built-ins (Object/Array/String/Number/Math/Error/Symbol/JSON/
-    │                          #            Promise/RegExp/Map/Set/ArrayBuffer/TypedArray), Embedder API
+    │                          # Incremental Tri-color GC (Ephemeron対応), PikeVM RegExp,
+    │                          # Register VM (Generators/async-await/arguments/dynamic import),
+    │                          # Built-ins (Object/Function/Array/String/Number/BigInt/Math/Date/
+    │                          #            URI/Error/Symbol/JSON/Promise/RegExp/Map/Set/
+    │                          #            WeakMap/WeakSet/Proxy/Reflect/Generator/
+    │                          #            ArrayBuffer/TypedArray(全11種)/DataView), Embedder API
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
-    └── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
-                               #              --stress-gc, --gc-stats, --max-fuel)
+    ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
+    │                          #              --stress-gc, --gc-stats, --max-fuel)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (28ケース)
 ```
 
 ---
@@ -89,6 +93,7 @@ Tagged プレフィックス: 0xFFF8_0000_0000_0000  (上位13bitがすべて1)
 | `0x0034` | `HostObject` | `HostObjectId(u32)` |
 | `0x0035` | `Symbol` | `SymbolId(u32)` |
 | `0x0036` | `Accessor` | `AccessorId(u32)` |
+| `0x0037` | `BigInt` | `BigIntId(u32)` |
 
 ---
 
@@ -108,8 +113,8 @@ pub struct ObjectRecord {
 }
 ```
 
-- `ExoticData` により `Error`, `Promise`, `RegExp`, `Map`, `Set`, `ArrayBuffer`, `TypedArray` の拡張データをホットパスから分離。
-- `Shape` のキーは `PropKey::{Atom(AtomId), Symbol(SymbolId)}` をサポート。
+- `ExoticData` により `Error`, `Date`, `Promise`, `Generator`, `RegExp`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Proxy`, `ArrayBuffer`, `TypedArray`, `DataView` の拡張データをホットパスから分離。
+- `Shape` のキーは `PropKey::{Atom(AtomId), Symbol(SymbolId)}` をサポート。クラス `#private` フィールド/メソッドはレキサ段階で先頭 `'\0'` 付き内部アトム (`"\0#name"`) として管理し、`Object.keys` / `getOwnPropertyNames` / `Reflect.ownKeys` / `for...in` / `Object.assign` / `CopyProps` / `JSON.stringify` から自動隠蔽。
 
 ### 5.3 4-way Polymorphic Inline Cache (PIC)
 各関数の `FeedbackVector` は、`GetProp` / `SetProp` の各命令サイトごとに `ic_slot: u16` を持ち、最大4種類の `Shape` とオフセットをインラインキャッシュします。
@@ -172,3 +177,8 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 2. **Milestone 2（完了）**: `try/catch/finally`、コンストラクタ、Property Attributes / Accessors、`Object`/`Array`/`String`/`Number`/`Math`/`Error` 組み込み拡充、4-way PIC、閾値自動GCと `OutOfMemory` ガード。
 3. **Milestone 3（完了）**: テンプレートリテラル、`?.`、分割代入、デフォルト/Rest/Spread、`for...of`、`class`/`extends`/`super`/`static`、`Symbol`、スクラッチ `JSON`、`Promise` / `async-await` + `MicrotaskQueue` 実稼働。
 4. **Milestone 4（完了）**: 自前 PikeVM `RegExp` (ReDoS耐性)、レキシカル隔離 ES Modules (`import`/`export`・循環参照・キャッシュ対応)、`Map`/`Set` (SameValueZero)、`ArrayBuffer`/`Uint8Array`/`Int32Array`/`Float64Array`、Write Barrier 付きインクリメンタル GC (`gc_step`)、C ABI 拡張、CLI `--module` / `--gc-stats`。
+5. **ECMAScript 規格準拠拡張 Waves 1–4（完了）**:
+   - **Wave 1**: `Function.prototype.{call,apply,bind,toString}`, `Function` コンストラクタ, `eval`, `Date` (Hinnant Gregorian / UTC / Local / ISO), `encodeURI`/`decodeURI`/`encodeURIComponent`/`decodeURIComponent`, `URIError`/`EvalError`。
+   - **Wave 2**: `ToPrimitive` と Well-known Symbol (`@@toPrimitive`, `@@hasInstance`, `@@isConcatSpreadable`), `Object` 規格メソッド群 (`fromEntries`/`defineProperties`/`seal`/`preventExtensions`/`getOwnPropertyNames`/`getOwnPropertySymbols`), `WeakMap`/`WeakSet` (Ephemeron GC), `Proxy`/`Proxy.revocable`/`Reflect`。
+   - **Wave 3**: 任意精度 `BigInt` (`JsValue` `TAG_BIGINT = 0x0037`, 全演算・`asIntN`/`asUintN`), 全11種 `TypedArray` (`Uint8Clamped` / `BigInt64` / `BigUint64` 含む), `DataView` (BE/LE 全20メソッド)。
+   - **Wave 4**: Generators (`function*`, `*method()`, `yield`, `yield*`, `.next(v)`/`.return(v)`/`.throw(e)`), 論理代入 (`&&=`/`||=`/`??=`), クラス public / static / `#private` フィールド・メソッド + `#field in obj`, `arguments` (アロー関数継承含む), 動的 `import()`, 同梱 Test262 準拠スイート（28ケース）。

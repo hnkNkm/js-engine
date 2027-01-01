@@ -32,6 +32,8 @@ pub struct FunctionProto {
     pub max_regs: u8,
     pub ic_count: u16,
     pub is_async: bool,
+    pub is_generator: bool,
+    pub is_arrow: bool,
     pub code: Vec<Instruction>,
     pub constants: Vec<Constant>,
     pub upvalues: Vec<UpvalueDesc>,

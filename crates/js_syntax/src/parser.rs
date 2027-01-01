@@ -2,7 +2,7 @@ use js_common::{AtomId, AtomTable, Span};
 
 use crate::ast::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingArrayElem, BindingPattern, BindingProp,
-    CallArg, ClassData, ClassMember, ExportSpecifier, ExprId, ExprKind, FunctionData,
+    CallArg, ClassData, ClassField, ClassMember, ExportSpecifier, ExprId, ExprKind, FunctionData,
     ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program, PropKeyKind, PropKind, StmtId,
     StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
@@ -331,8 +331,10 @@ impl<'a> Parser<'a> {
 
     fn parse_function_decl(&mut self, is_async: bool, start: Span) -> Result<StmtId, ParseError> {
         self.expect(TokenKind::Function, "expected 'function'")?;
+        let is_generator = self.eat(TokenKind::Star);
         let (name, _) = self.expect_ident("expected function name")?;
-        let data = self.parse_function_params_and_body(Some(name), start, is_async)?;
+        let data =
+            self.parse_function_params_and_body(Some(name), start, is_async, is_generator)?;
         let span = data.span;
         Ok(self.arena.alloc_stmt(StmtKind::FunctionDecl(data), span))
     }
@@ -377,6 +379,7 @@ impl<'a> Parser<'a> {
         name: Option<AtomId>,
         start: Span,
         is_async: bool,
+        is_generator: bool,
     ) -> Result<FunctionData, ParseError> {
         let params = self.parse_param_list()?;
         let body = self.parse_block()?;
@@ -385,8 +388,10 @@ impl<'a> Parser<'a> {
             name,
             params,
             body,
+            is_arrow: false,
             is_arrow_expr: false,
             is_async,
+            is_generator,
             expr_body: None,
             span: start.merge(end),
         })
@@ -533,6 +538,7 @@ impl<'a> Parser<'a> {
         };
         self.expect(TokenKind::LBrace, "expected '{' in class body")?;
         let mut constructor = None;
+        let mut fields = Vec::new();
         let mut members = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
             if self.eat(TokenKind::Semicolon) {
@@ -541,26 +547,41 @@ impl<'a> Parser<'a> {
             let m_start = self.cur().span;
             let mut is_static = false;
             if self.is_ident_text(self.cur(), "static")
-                && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace)
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                )
             {
                 is_static = true;
                 self.advance();
             }
             let mut is_async = false;
             if self.is_ident_text(self.cur(), "async")
-                && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace)
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                )
             {
                 is_async = true;
                 self.advance();
             }
+            let is_generator = self.eat(TokenKind::Star);
             let mut kind = PropKind::Method;
-            if self.is_ident_text(self.cur(), "get")
-                && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace)
+            if !is_generator
+                && self.is_ident_text(self.cur(), "get")
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                )
             {
                 kind = PropKind::Get;
                 self.advance();
-            } else if self.is_ident_text(self.cur(), "set")
-                && !matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace)
+            } else if !is_generator
+                && self.is_ident_text(self.cur(), "set")
+                && !matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                )
             {
                 kind = PropKind::Set;
                 self.advance();
@@ -569,10 +590,34 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_assignment()?;
                 self.expect(TokenKind::RBracket, "expected ']' in computed method name")?;
                 PropKeyKind::Computed(expr)
+            } else if let TokenKind::PrivateIdent(atom) = self.cur().kind {
+                self.advance();
+                PropKeyKind::Atom(atom)
             } else {
                 PropKeyKind::Atom(self.parse_property_name()?)
             };
-            let func = self.parse_function_params_and_body(None, m_start, is_async)?;
+            if !is_generator
+                && !is_async
+                && kind == PropKind::Method
+                && !self.check(TokenKind::LParen)
+            {
+                let init = if self.eat(TokenKind::Assign) {
+                    Some(self.parse_assignment()?)
+                } else {
+                    None
+                };
+                let end = self.prev().span;
+                self.expect_semicolon_asi()?;
+                fields.push(ClassField {
+                    key,
+                    is_static,
+                    init,
+                    span: m_start.merge(end),
+                });
+                continue;
+            }
+            let func =
+                self.parse_function_params_and_body(None, m_start, is_async, is_generator)?;
             let span = m_start.merge(func.span);
             if !is_static && kind == PropKind::Method {
                 if let PropKeyKind::Atom(atom) = key {
@@ -595,6 +640,7 @@ impl<'a> Parser<'a> {
             name,
             super_class,
             constructor,
+            fields,
             members,
             span: start.merge(end),
         })
@@ -969,8 +1015,10 @@ impl<'a> Parser<'a> {
                 name: None,
                 params,
                 body,
+                is_arrow: true,
                 is_arrow_expr: false,
                 is_async,
+                is_generator: false,
                 expr_body: None,
                 span: start.merge(end),
             }
@@ -982,8 +1030,10 @@ impl<'a> Parser<'a> {
                 name: None,
                 params,
                 body,
+                is_arrow: true,
                 is_arrow_expr: true,
                 is_async,
+                is_generator: false,
                 expr_body: Some(expr),
                 span: start.merge(end),
             }
@@ -995,6 +1045,31 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self) -> Result<ExprId, ParseError> {
+        if self.check(TokenKind::Yield) {
+            let start = self.advance().span;
+            let delegate = self.eat(TokenKind::Star);
+            let arg = if !delegate
+                && (self.check(TokenKind::Semicolon)
+                    || self.check(TokenKind::RBrace)
+                    || self.check(TokenKind::RParen)
+                    || self.check(TokenKind::RBracket)
+                    || self.check(TokenKind::Comma)
+                    || self.check(TokenKind::Colon)
+                    || self.check(TokenKind::Eof)
+                    || self.cur().had_newline_before)
+            {
+                None
+            } else {
+                Some(self.parse_assignment()?)
+            };
+            let end = arg
+                .map(|e| self.arena.expr(e).span)
+                .unwrap_or_else(|| self.prev().span);
+            return Ok(self
+                .arena
+                .alloc_expr(ExprKind::Yield { arg, delegate }, start.merge(end)));
+        }
+
         if let Some(arrow) = self.try_parse_arrow_function()? {
             return Ok(arrow);
         }
@@ -1014,6 +1089,9 @@ impl<'a> Parser<'a> {
             TokenKind::ShlAssign => Some(AssignOp::ShlAssign),
             TokenKind::ShrAssign => Some(AssignOp::ShrAssign),
             TokenKind::UShrAssign => Some(AssignOp::UShrAssign),
+            TokenKind::AndAssign => Some(AssignOp::AndAssign),
+            TokenKind::OrAssign => Some(AssignOp::OrAssign),
+            TokenKind::NullishAssign => Some(AssignOp::NullishAssign),
             _ => None,
         };
         if let Some(op) = op {
@@ -1241,7 +1319,12 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    let prop_name = self.parse_property_name()?;
+                    let prop_name = if let TokenKind::PrivateIdent(atom) = self.cur().kind {
+                        self.advance();
+                        atom
+                    } else {
+                        self.parse_property_name()?
+                    };
                     let end = self.prev().span;
                     let span = self.arena.expr(expr).span.merge(end);
                     expr = self.arena.alloc_expr(
@@ -1280,7 +1363,12 @@ impl<'a> Parser<'a> {
                             span,
                         );
                     } else {
-                        let prop_name = self.parse_property_name()?;
+                        let prop_name = if let TokenKind::PrivateIdent(atom) = self.cur().kind {
+                            self.advance();
+                            atom
+                        } else {
+                            self.parse_property_name()?
+                        };
                         let end = self.prev().span;
                         let span = self.arena.expr(expr).span.merge(end);
                         expr = self.arena.alloc_expr(
@@ -1392,6 +1480,7 @@ impl<'a> Parser<'a> {
             TokenKind::Extends => self.eat_kw_atom("extends"),
             TokenKind::Super => self.eat_kw_atom("super"),
             TokenKind::Await => self.eat_kw_atom("await"),
+            TokenKind::Yield => self.eat_kw_atom("yield"),
             _ => {
                 return Err(ParseError {
                     message: "expected property name".into(),
@@ -1412,6 +1501,7 @@ impl<'a> Parser<'a> {
         if self.is_ident_text(tok, "async") && self.peek_at(1).kind == TokenKind::Function {
             let start = self.advance().span;
             self.advance(); // function
+            let is_generator = self.eat(TokenKind::Star);
             let name = match self.cur().kind {
                 TokenKind::Ident(a) => {
                     self.advance();
@@ -1419,7 +1509,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => None,
             };
-            let data = self.parse_function_params_and_body(name, start, true)?;
+            let data = self.parse_function_params_and_body(name, start, true, is_generator)?;
             let span = data.span;
             return Ok(self.arena.alloc_expr(ExprKind::Function(data), span));
         }
@@ -1507,6 +1597,21 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::Ident(atom), tok.span))
             }
+            TokenKind::PrivateIdent(atom) if self.peek_at(1).kind == TokenKind::In => {
+                self.advance();
+                Ok(self.arena.alloc_expr(ExprKind::String(atom), tok.span))
+            }
+            TokenKind::Import if self.peek_at(1).kind == TokenKind::LParen => {
+                let start = self.advance().span;
+                self.advance(); // '('
+                let spec = self.parse_assignment()?;
+                let end = self
+                    .expect(TokenKind::RParen, "expected ')' after import()")?
+                    .span;
+                Ok(self
+                    .arena
+                    .alloc_expr(ExprKind::ImportCall(spec), start.merge(end)))
+            }
             TokenKind::LParen => {
                 self.advance();
                 let expr = self.parse_expression()?;
@@ -1517,6 +1622,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBrace => self.parse_object_literal(),
             TokenKind::Function => {
                 let start = self.advance().span;
+                let is_generator = self.eat(TokenKind::Star);
                 let name = match self.cur().kind {
                     TokenKind::Ident(a) => {
                         self.advance();
@@ -1524,7 +1630,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => None,
                 };
-                let data = self.parse_function_params_and_body(name, start, false)?;
+                let data = self.parse_function_params_and_body(name, start, false, is_generator)?;
                 let span = data.span;
                 Ok(self.arena.alloc_expr(ExprKind::Function(data), span))
             }
@@ -1590,21 +1696,28 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
 
+            let is_generator = self.eat(TokenKind::Star);
+
             let mut prop_kind = PropKind::Init;
-            if let TokenKind::Ident(atom) = self.cur().kind {
-                let text = self.atoms.get(atom);
-                if (text == "get" || text == "set")
-                    && !matches!(
-                        self.peek_at(1).kind,
-                        TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
-                    )
-                {
-                    prop_kind = if text == "get" {
-                        PropKind::Get
-                    } else {
-                        PropKind::Set
-                    };
-                    self.advance();
+            if !is_generator {
+                if let TokenKind::Ident(atom) = self.cur().kind {
+                    let text = self.atoms.get(atom);
+                    if (text == "get" || text == "set")
+                        && !matches!(
+                            self.peek_at(1).kind,
+                            TokenKind::Colon
+                                | TokenKind::Comma
+                                | TokenKind::RBrace
+                                | TokenKind::LParen
+                        )
+                    {
+                        prop_kind = if text == "get" {
+                            PropKind::Get
+                        } else {
+                            PropKind::Set
+                        };
+                        self.advance();
+                    }
                 }
             }
 
@@ -1616,11 +1729,19 @@ impl<'a> Parser<'a> {
                 PropKeyKind::Atom(self.parse_property_name()?)
             };
 
-            let value = if prop_kind != PropKind::Init || self.check(TokenKind::LParen) {
+            let value = if prop_kind != PropKind::Init
+                || is_generator
+                || self.check(TokenKind::LParen)
+            {
                 if prop_kind == PropKind::Init {
                     prop_kind = PropKind::Method;
                 }
-                let data = self.parse_function_params_and_body(None, prop_start, is_async)?;
+                let data = self.parse_function_params_and_body(
+                    None,
+                    prop_start,
+                    is_async,
+                    is_generator,
+                )?;
                 let span = data.span;
                 self.arena.alloc_expr(ExprKind::Function(data), span)
             } else if self.eat(TokenKind::Colon) {

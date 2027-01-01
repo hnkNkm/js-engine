@@ -120,6 +120,7 @@ fn proto_to_string(
                 crate::heap::ExoticData::Error { .. } => "[object Error]",
                 crate::heap::ExoticData::Date(_) => "[object Date]",
                 crate::heap::ExoticData::Promise(_) => "[object Promise]",
+                crate::heap::ExoticData::Generator(_) => "[object Generator]",
                 crate::heap::ExoticData::RegExp(_) => "[object RegExp]",
                 crate::heap::ExoticData::Map(_) => "[object Map]",
                 crate::heap::ExoticData::Set(_) => "[object Set]",
@@ -240,30 +241,44 @@ fn object_keys(
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut keys = Vec::new();
+    let root_mark = rt.push_root(target);
     if let Some(obj) = target.as_object() {
         if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
             let all = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj)?;
             for k in all {
                 if !k.is_symbol() {
+                    rt.push_root(k);
                     keys.push(k);
                 }
             }
-            return Ok(JsValue::from_array(rt.heap.alloc_array(keys)));
+            let arr = JsValue::from_array(rt.heap.alloc_array(keys));
+            rt.pop_roots(root_mark);
+            return Ok(arr);
         }
         let atoms = rt.heap.own_enumerable_atoms(obj);
         for a in atoms {
-            let s = rt.atoms.get(a).to_string();
-            keys.push(rt.alloc_string_value(&s));
+            let s = rt.atoms.get(a);
+            if s.starts_with('\0') {
+                continue;
+            }
+            let s = s.to_string();
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            keys.push(k);
         }
     } else if let Some(arr) = target.as_array() {
         let len = rt.heap.arrays.get(arr.0).elements.len();
         for i in 0..len {
             let s = i.to_string();
-            keys.push(rt.alloc_string_value(&s));
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            keys.push(k);
         }
     }
-    rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(keys)))
+    let _ = rt.gc_safepoint();
+    let arr = JsValue::from_array(rt.heap.alloc_array(keys));
+    rt.pop_roots(root_mark);
+    Ok(arr)
 }
 
 fn object_values(
@@ -288,6 +303,9 @@ fn object_values(
         let atoms = rt.heap.own_enumerable_atoms(obj);
         let root_mark = rt.push_root(target);
         for a in atoms {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
             let v = rt.get_object_prop_with_getter(realm, obj, a.into())?;
             values.push(v);
         }
@@ -325,6 +343,9 @@ fn object_entries(
         }
         let atoms = rt.heap.own_enumerable_atoms(obj);
         for a in atoms {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
             let ks = rt.atoms.get(a).to_string();
             let k = rt.alloc_string_value(&ks);
             let v = rt.get_object_prop_with_getter(realm, obj, a.into())?;
@@ -356,6 +377,9 @@ fn object_assign(
         if let Some(src) = src_val.as_object() {
             let atoms = rt.heap.own_enumerable_atoms(src);
             for a in atoms {
+                if rt.atoms.get(a).starts_with('\0') {
+                    continue;
+                }
                 let v = rt.get_object_prop_with_getter(realm, src, a.into())?;
                 rt.heap.set_own_property(target, a, v);
             }
@@ -645,21 +669,31 @@ fn object_get_own_property_names(
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let mut names = Vec::new();
+    let root_mark = rt.push_root(target);
     if let Some(obj) = target.as_object() {
         let atoms = rt.heap.own_all_atoms(obj);
         for a in atoms {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
             let s = rt.atoms.get(a).to_string();
-            names.push(rt.alloc_string_value(&s));
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            names.push(k);
         }
     } else if let Some(arr) = target.as_array() {
         let len = rt.heap.arrays.get(arr.0).elements.len();
         for i in 0..len {
             let s = i.to_string();
-            names.push(rt.alloc_string_value(&s));
+            let k = rt.alloc_string_value(&s);
+            rt.push_root(k);
+            names.push(k);
         }
         names.push(JsValue::try_from_inline_ascii("length").unwrap());
     }
-    Ok(JsValue::from_array(rt.heap.alloc_array(names)))
+    let arr = JsValue::from_array(rt.heap.alloc_array(names));
+    rt.pop_roots(root_mark);
+    Ok(arr)
 }
 
 fn object_get_own_property_symbols(

@@ -72,6 +72,9 @@ pub enum AssignOp {
     ShlAssign,
     ShrAssign,
     UShrAssign,
+    AndAssign,
+    OrAssign,
+    NullishAssign,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,9 +156,19 @@ pub struct FunctionData {
     pub name: Option<AtomId>,
     pub params: Vec<ParamSpec>,
     pub body: StmtId,
+    pub is_arrow: bool,
     pub is_arrow_expr: bool,
     pub is_async: bool,
+    pub is_generator: bool,
     pub expr_body: Option<ExprId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassField {
+    pub key: PropKeyKind,
+    pub is_static: bool,
+    pub init: Option<ExprId>,
     pub span: Span,
 }
 
@@ -173,6 +186,7 @@ pub struct ClassData {
     pub name: Option<AtomId>,
     pub super_class: Option<ExprId>,
     pub constructor: Option<FunctionData>,
+    pub fields: Vec<ClassField>,
     pub members: Vec<ClassMember>,
     pub span: Span,
 }
@@ -204,6 +218,11 @@ pub enum ExprKind {
     Super,
     Ident(AtomId),
     Await(ExprId),
+    Yield {
+        arg: Option<ExprId>,
+        delegate: bool,
+    },
+    ImportCall(ExprId),
     Binary {
         op: BinaryOp,
         left: ExprId,

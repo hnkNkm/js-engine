@@ -144,8 +144,10 @@ fn static_from(
             rt.push_root(res);
             mapped.push(res);
         }
+        rt.gc_safepoint()?;
+        let out_arr = JsValue::from_array(rt.heap.alloc_array(mapped));
         rt.pop_roots(saved);
-        items = mapped;
+        return Ok(out_arr);
     }
     rt.gc_safepoint()?;
     Ok(JsValue::from_array(rt.heap.alloc_array(items)))
@@ -474,9 +476,10 @@ fn proto_map(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) 
         rt.push_root(mapped);
         out.push(mapped);
     }
-    rt.pop_roots(root_mark);
     rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(out)))
+    let out_arr = JsValue::from_array(rt.heap.alloc_array(out));
+    rt.pop_roots(root_mark);
+    Ok(out_arr)
 }
 
 fn proto_filter(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
@@ -502,9 +505,10 @@ fn proto_filter(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue
             out.push(el);
         }
     }
-    rt.pop_roots(root_mark);
     rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(out)))
+    let out_arr = JsValue::from_array(rt.heap.alloc_array(out));
+    rt.pop_roots(root_mark);
+    Ok(out_arr)
 }
 
 fn proto_reduce(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {

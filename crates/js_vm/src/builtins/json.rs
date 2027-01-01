@@ -448,6 +448,9 @@ fn stringify_value(
         let mut pairs = Vec::new();
         let next_depth = depth + 1;
         for a in keys {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
             let prop_val = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
             if let Some(s) = stringify_value(rt, realm, prop_val, indent, next_depth, visited)? {
                 let k = rt.atoms.get(a);

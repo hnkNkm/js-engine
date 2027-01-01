@@ -108,7 +108,21 @@ nix build
 ./result/bin/js_cli --dump-bc -e 'const add = (a, b) => a + b; add(20, 22)'
 ./result/bin/js_cli path/to/entry.mjs
 
-# Test262 ランナー実行（tc39/test262 のチェックアウト先を指定）
+# Test262 ランナー実行（リポジトリ同梱の準拠スイート、または tc39/test262 を指定）
+cargo test -p js_test262 --test compliance_suite
 cargo run -p js_test262 -- /path/to/test262/test/language/statements --limit 500
 cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json report.json
 ```
+
+---
+
+## ECMAScript 対応状況マトリクス
+
+| カテゴリ | 対応状況 |
+| :--- | :--- |
+| 構文・制御フロー | `let`/`const`/`var` (TDZ), `if`/`switch`/`while`/`do-while`/`for`/`for-in`/`for-of`, `try`/`catch`/`finally`, テンプレートリテラル, `?.`, `??`, 論理代入 (`&&=`/`\|\|=`/`??=`), 分割代入, デフォルト/Rest/Spread, `arguments` (アロー関数継承含む) |
+| 関数・非同期・ジェネレータ | アロー関数, クロージャ (Upvalue), `Function.prototype.{call,apply,bind,toString}`, `Function` コンストラクタ, `eval`, `Promise` / `async-await` + `MicrotaskQueue`, Generators (`function*`, `*method()`, `yield`, `yield*`, `.next(v)`/`.return(v)`/`.throw(e)`) |
+| クラス・モジュール | `class`/`extends`/`super`/`static`, public / static / `#private` フィールド・メソッド, `#field in obj`, ES Modules (`import`/`export`, 循環参照・キャッシュ), 動的 `import()` |
+| 型・値 | IEEE 754 `Number`, 任意精度 `BigInt` (`+ - * / % ** ~ & \| ^ << >>`, `asIntN`/`asUintN`), 3階層 `String` (6B SSO / Atom / Latin-1 & UTF-16), `Symbol` (`@@iterator`, `@@toStringTag`, `@@toPrimitive`, `@@hasInstance`, `@@isConcatSpreadable`) |
+| 標準組み込み | `Object` (`keys`/`values`/`entries`/`fromEntries`/`assign`/`defineProperty`/`defineProperties`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`seal`/`freeze`/`preventExtensions`), `Array`, `String`, `Number`, `Math`, `Date` (UTC/ISO/Local), `encodeURI`/`decodeURI` 系, `JSON`, `RegExp` (PikeVM), `Error` 系 (`TypeError`/`ReferenceError`/`SyntaxError`/`RangeError`/`URIError`/`EvalError`) |
+| コレクション・メタ・バイナリ | `Map`/`Set` (SameValueZero), `WeakMap`/`WeakSet` (Ephemeron GC), `Proxy` (`revocable` 含む) / `Reflect`, `ArrayBuffer`, 全11種 `TypedArray` (`Int8`〜`Float64`, `Uint8Clamped`, `BigInt64`/`BigUint64`), `DataView` (BE/LE) |
