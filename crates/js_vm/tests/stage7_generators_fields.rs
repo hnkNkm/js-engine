@@ -26,7 +26,11 @@ impl HostHooks for TestHooks {
         0.0
     }
 
-    fn load_module(&mut self, _referrer: &str, specifier: &str) -> Result<(String, String), String> {
+    fn load_module(
+        &mut self,
+        _referrer: &str,
+        specifier: &str,
+    ) -> Result<(String, String), String> {
         for (k, v) in &self.modules {
             if k == specifier {
                 return Ok((k.clone(), v.clone()));

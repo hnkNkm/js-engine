@@ -212,9 +212,8 @@ impl AtomTable {
         if let Some(&id) = self.map.get(s) {
             return id;
         }
-        let id = AtomId(
-            u32::try_from(self.strings.len()).expect("AtomTable exceeded u32::MAX entries"),
-        );
+        let id =
+            AtomId(u32::try_from(self.strings.len()).expect("AtomTable exceeded u32::MAX entries"));
         let boxed: Box<str> = Box::from(s);
         self.strings.push(boxed.clone());
         self.map.insert(boxed, id);

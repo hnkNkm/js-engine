@@ -35,7 +35,15 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         PropertyFlags::BUILTIN_METHOD,
     );
 
-    install_error_ctor(rt, realm, obj_proto, AtomId::ERROR, error_proto, "Error", ctor_error);
+    install_error_ctor(
+        rt,
+        realm,
+        obj_proto,
+        AtomId::ERROR,
+        error_proto,
+        "Error",
+        ctor_error,
+    );
     install_error_ctor(
         rt,
         realm,
@@ -181,31 +189,66 @@ fn ctor_error_impl(rt: &mut Runtime, realm: RealmId, kind: AtomId, args: &[JsVal
     make_error(rt, realm, kind, &msg)
 }
 
-fn ctor_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::ERROR, args))
 }
 
-fn ctor_type_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_type_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::TYPE_ERROR, args))
 }
 
-fn ctor_reference_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_reference_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::REFERENCE_ERROR, args))
 }
 
-fn ctor_syntax_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_syntax_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::SYNTAX_ERROR, args))
 }
 
-fn ctor_range_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_range_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::RANGE_ERROR, args))
 }
 
-fn ctor_uri_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_uri_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::URI_ERROR, args))
 }
 
-fn ctor_eval_error(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_eval_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(ctor_error_impl(rt, realm, AtomId::EVAL_ERROR, args))
 }
 
@@ -279,7 +322,9 @@ fn error_to_string(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(obj) = this.as_object() else {
-        return Err(VmError::TypeError("Error.prototype.toString requires object".into()));
+        return Err(VmError::TypeError(
+            "Error.prototype.toString requires object".into(),
+        ));
     };
     let name = rt.heap.get_property(obj, AtomId::NAME);
     let msg = rt.heap.get_property(obj, AtomId::MESSAGE);

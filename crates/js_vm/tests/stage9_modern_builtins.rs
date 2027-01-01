@@ -63,7 +63,8 @@ fn promise_combinators_and_aggregate_error() {
         }
         run();
     "#;
-    let expected = "1,2,3|fulfilled:10,rejected:bad|WIN|AggregateError:x,y:true|99|42|TypeError|TypeError";
+    let expected =
+        "1,2,3|fulfilled:10,rejected:bad|WIN|AggregateError:x,y:true|99|42|TypeError|TypeError";
     assert_eq!(eval_global(src, "out", false), expected);
     assert_eq!(eval_global(src, "out", true), expected);
 }
@@ -156,7 +157,8 @@ fn string_and_number_modern_methods() {
 
         [cp.length, r1, r2, r3, ma, maErr, safe, exp, prec, precZero, consts].join("|");
     "#;
-    let expected = "3|a1@1b2|a[1]b[2]|FOO0-bar-FOO8|1@1,22@3|true|true:false|1.23e+3|123.5|0.00|true:true";
+    let expected =
+        "3|a1@1b2|a[1]b[2]|FOO0-bar-FOO8|1@1,22@3|true|true:false|1.23e+3|123.5|0.00|true:true";
     assert_eq!(eval(src, false), expected);
     assert_eq!(eval(src, true), expected);
 }

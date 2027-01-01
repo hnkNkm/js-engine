@@ -8,9 +8,9 @@ pub mod token;
 pub use ast::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingArrayElem, BindingPattern, BindingProp,
     CallArg, ClassData, ClassField, ClassMember, ClassStaticItem, ExportSpecifier, Expr, ExprId,
-    ExprKind, FunctionData,
-    ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program, PropKeyKind, PropKind, Stmt,
-    StmtId, StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
+    ExprKind, FunctionData, ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program,
+    PropKeyKind, PropKind, Stmt, StmtId, StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator,
+    VarKind,
 };
 pub use lexer::{LexError, Lexer};
 pub use parser::{parse_program, ParseError, Parser};

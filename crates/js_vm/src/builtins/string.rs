@@ -73,7 +73,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, name, ctor_val);
 }
 
-fn ctor_string(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ctor_string(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let Some(&first) = args.first() else {
         return Ok(JsValue::EMPTY_STR);
     };
@@ -128,7 +133,9 @@ fn static_raw(
 ) -> Result<JsValue, VmError> {
     let tpl = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if tpl.is_nullish() {
-        return Err(VmError::TypeError("Cannot convert undefined or null to object".into()));
+        return Err(VmError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
     let raw_atom = rt.atoms.intern("raw");
     let raw_val = if let Some(arr_id) = tpl.as_array() {
@@ -143,7 +150,9 @@ fn static_raw(
         JsValue::UNDEFINED
     };
     if raw_val.is_nullish() {
-        return Err(VmError::TypeError("Cannot convert undefined or null to object".into()));
+        return Err(VmError::TypeError(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
     let mut out = String::new();
     let subs = if args.len() > 1 { &args[1..] } else { &[] };
@@ -187,14 +196,27 @@ fn static_raw(
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_to_string(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))
 }
 
-fn proto_char_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_char_at(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let idx = args.first().map(|v| v.to_number_lossy() as isize).unwrap_or(0);
+    let idx = args
+        .first()
+        .map(|v| v.to_number_lossy() as isize)
+        .unwrap_or(0);
     if idx < 0 {
         return Ok(JsValue::EMPTY_STR);
     }
@@ -206,9 +228,17 @@ fn proto_char_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue])
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_char_code_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_char_code_at(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let idx = args.first().map(|v| v.to_number_lossy() as isize).unwrap_or(0);
+    let idx = args
+        .first()
+        .map(|v| v.to_number_lossy() as isize)
+        .unwrap_or(0);
     if idx < 0 {
         return Ok(JsValue::NAN);
     }
@@ -219,9 +249,17 @@ fn proto_char_code_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsVa
     }
 }
 
-fn proto_code_point_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_code_point_at(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let idx = args.first().map(|v| v.to_number_lossy() as isize).unwrap_or(0);
+    let idx = args
+        .first()
+        .map(|v| v.to_number_lossy() as isize)
+        .unwrap_or(0);
     if idx < 0 {
         return Ok(JsValue::UNDEFINED);
     }
@@ -235,11 +273,19 @@ fn proto_code_point_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsV
     Ok(JsValue::UNDEFINED)
 }
 
-fn proto_at(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_at(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let units: Vec<u16> = s.encode_utf16().collect();
     let len = units.len() as i64;
-    let raw = args.first().map(|v| v.to_number_lossy() as i64).unwrap_or(0);
+    let raw = args
+        .first()
+        .map(|v| v.to_number_lossy() as i64)
+        .unwrap_or(0);
     let idx = if raw < 0 { len + raw } else { raw };
     if idx < 0 || idx >= len {
         Ok(JsValue::UNDEFINED)
@@ -257,7 +303,12 @@ fn clamp_u16_idx(idx: i64, len: usize) -> usize {
     }
 }
 
-fn proto_slice(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_slice(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let units: Vec<u16> = s.encode_utf16().collect();
     let len = units.len();
@@ -278,7 +329,12 @@ fn proto_slice(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_substring(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_substring(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let units: Vec<u16> = s.encode_utf16().collect();
     let len = units.len();
@@ -298,9 +354,17 @@ fn proto_substring(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_index_of(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_index_of(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let hay = rt.format_value(this);
-    let needle = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let needle = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let from = args
         .get(1)
         .map(|v| v.to_number_lossy().max(0.0) as usize)
@@ -321,9 +385,17 @@ fn proto_index_of(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]
     Ok(JsValue::from_int32(-1))
 }
 
-fn proto_last_index_of(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_last_index_of(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let hay = rt.format_value(this);
-    let needle = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let needle = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let hay_units: Vec<u16> = hay.encode_utf16().collect();
     let needle_units: Vec<u16> = needle.encode_utf16().collect();
     if needle_units.is_empty() {
@@ -340,50 +412,104 @@ fn proto_last_index_of(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsV
     Ok(JsValue::from_int32(-1))
 }
 
-fn proto_includes(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_includes(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let hay = rt.format_value(this);
-    let needle = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let needle = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     Ok(JsValue::from_bool(hay.contains(&needle)))
 }
 
-fn proto_starts_with(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_starts_with(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let hay = rt.format_value(this);
-    let needle = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let needle = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     Ok(JsValue::from_bool(hay.starts_with(&needle)))
 }
 
-fn proto_ends_with(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_ends_with(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let hay = rt.format_value(this);
-    let needle = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let needle = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     Ok(JsValue::from_bool(hay.ends_with(&needle)))
 }
 
-fn proto_trim(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_trim(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(s.trim()))
 }
 
-fn proto_trim_start(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_trim_start(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(s.trim_start()))
 }
 
-fn proto_trim_end(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_trim_end(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(s.trim_end()))
 }
 
-fn proto_to_lower(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_lower(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this).to_lowercase();
     Ok(rt.alloc_string_value(&s))
 }
 
-fn proto_to_upper(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_upper(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this).to_uppercase();
     Ok(rt.alloc_string_value(&s))
 }
 
-fn proto_repeat(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_repeat(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let n = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !n.is_finite() || n < 0.0 {
@@ -393,9 +519,17 @@ fn proto_repeat(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) 
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_pad_start(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_pad_start(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let target = args.first().map(|v| v.to_number_lossy().max(0.0) as usize).unwrap_or(0);
+    let target = args
+        .first()
+        .map(|v| v.to_number_lossy().max(0.0) as usize)
+        .unwrap_or(0);
     let fill = args
         .get(1)
         .filter(|v| !v.is_undefined())
@@ -421,9 +555,17 @@ fn proto_pad_start(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_pad_end(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_pad_end(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let target = args.first().map(|v| v.to_number_lossy().max(0.0) as usize).unwrap_or(0);
+    let target = args
+        .first()
+        .map(|v| v.to_number_lossy().max(0.0) as usize)
+        .unwrap_or(0);
     let fill = args
         .get(1)
         .filter(|v| !v.is_undefined())
@@ -449,7 +591,12 @@ fn proto_pad_end(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue])
     Ok(rt.alloc_string_value(&out))
 }
 
-fn proto_split(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_split(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let mut parts = Vec::new();
     if let Some(sep_val) = args.first().copied() {
@@ -529,7 +676,12 @@ fn invoke_replacer(
     Ok(rt.format_value(res?))
 }
 
-fn proto_replace(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_replace(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
@@ -568,7 +720,12 @@ fn proto_replace(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValu
     Ok(rt.alloc_string_value(&s))
 }
 
-fn proto_replace_all(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_replace_all(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
@@ -650,7 +807,12 @@ fn regex_replace_all_fn(
     Ok(out)
 }
 
-fn proto_match(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_match(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let re = if let Some((_, compiled)) = crate::builtins::regexp::get_compiled_regexp(rt, arg) {
@@ -720,7 +882,12 @@ fn proto_match(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -
     }
 }
 
-fn proto_match_all(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_match_all(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let re = if let Some((_, compiled)) = crate::builtins::regexp::get_compiled_regexp(rt, arg) {
@@ -800,11 +967,21 @@ fn proto_match_all(rt: &mut Runtime, realm: RealmId, this: JsValue, args: &[JsVa
     Ok(JsValue::from_object(iter_obj))
 }
 
-fn match_all_self(_rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn match_all_self(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     Ok(this)
 }
 
-fn proto_search(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_search(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let re = if let Some((_, compiled)) = crate::builtins::regexp::get_compiled_regexp(rt, arg) {
@@ -823,7 +1000,12 @@ fn proto_search(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) 
     }
 }
 
-fn proto_concat(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_concat(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let mut out = rt.format_value(this);
     for &a in args {
         out.push_str(&rt.format_value(a));
@@ -862,11 +1044,17 @@ fn str_iter_next(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(iter_id) = this.as_object() else {
-        return Err(VmError::TypeError("iterator.next called on non-object".into()));
+        return Err(VmError::TypeError(
+            "iterator.next called on non-object".into(),
+        ));
     };
     let arr_val = rt.heap.get_property(iter_id, AtomId::VALUE);
     let idx_atom = rt.atoms.intern("__idx");
-    let idx = rt.heap.get_property(iter_id, idx_atom).as_int32().unwrap_or(0) as usize;
+    let idx = rt
+        .heap
+        .get_property(iter_id, idx_atom)
+        .as_int32()
+        .unwrap_or(0) as usize;
     let proto = rt.realms[realm.0 as usize].object_proto;
     let res = rt.heap.alloc_object(Some(proto));
     if let Some(arr_id) = arr_val.as_array() {
@@ -880,7 +1068,8 @@ fn str_iter_next(
             return Ok(JsValue::from_object(res));
         }
     }
-    rt.heap.set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
+    rt.heap
+        .set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
     rt.heap.set_own_property(res, AtomId::DONE, JsValue::TRUE);
     Ok(JsValue::from_object(res))
 }

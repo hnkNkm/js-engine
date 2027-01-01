@@ -482,7 +482,8 @@ impl Runtime {
                         self.push_root(JsValue::from_object(t));
                     }
                     if handler.is_function() {
-                        let res = self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
+                        let res =
+                            self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
                         match res {
                             Ok(ret) => {
                                 if let Some(t) = target {
@@ -622,7 +623,11 @@ impl Runtime {
         self.pop_roots(root_mark);
         match res {
             Ok(val) => {
-                let done = match self.heap.exotics.get(self.heap.objects.get(gen_id.0).exotic) {
+                let done = match self
+                    .heap
+                    .exotics
+                    .get(self.heap.objects.get(gen_id.0).exotic)
+                {
                     ExoticData::Generator(gs) => gs.status == GeneratorStatus::Completed,
                     _ => true,
                 };
@@ -702,10 +707,18 @@ impl Runtime {
 
     pub fn compile(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
         let mut ast_arena = AstArena::new();
-        let program = parse_program(source, &mut self.atoms, &mut ast_arena)
-            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
-        let chunk = compile_program(&program, &ast_arena)
-            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        let program = parse_program(source, &mut self.atoms, &mut ast_arena).map_err(|e| {
+            format!(
+                "SyntaxError: {} (at {}..{})",
+                e.message, e.span.start, e.span.end
+            )
+        })?;
+        let chunk = compile_program(&program, &ast_arena).map_err(|e| {
+            format!(
+                "SyntaxError: {} (at {}..{})",
+                e.message, e.span.start, e.span.end
+            )
+        })?;
         ast_arena.clear();
         if dump_bc {
             self.last_disasm = Some(disassemble_chunk(&chunk, &self.atoms));
@@ -715,10 +728,18 @@ impl Runtime {
 
     pub fn compile_module(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
         let mut ast_arena = AstArena::new();
-        let program = parse_program(source, &mut self.atoms, &mut ast_arena)
-            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
-        let chunk = compile_module(&program, &ast_arena)
-            .map_err(|e| format!("SyntaxError: {} (at {}..{})", e.message, e.span.start, e.span.end))?;
+        let program = parse_program(source, &mut self.atoms, &mut ast_arena).map_err(|e| {
+            format!(
+                "SyntaxError: {} (at {}..{})",
+                e.message, e.span.start, e.span.end
+            )
+        })?;
+        let chunk = compile_module(&program, &ast_arena).map_err(|e| {
+            format!(
+                "SyntaxError: {} (at {}..{})",
+                e.message, e.span.start, e.span.end
+            )
+        })?;
         ast_arena.clear();
         if dump_bc {
             self.last_disasm = Some(disassemble_chunk(&chunk, &self.atoms));
@@ -741,7 +762,10 @@ impl Runtime {
                 .load_module(referrer, specifier)
                 .map_err(VmError::RuntimeError)?
         };
-        if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&canonical_id) {
+        if let Some(&cached) = self.realms[realm.0 as usize]
+            .module_cache
+            .get(&canonical_id)
+        {
             return Ok(cached);
         }
         let object_proto = self.realms[realm.0 as usize].object_proto;
@@ -1363,7 +1387,9 @@ impl Runtime {
                 }
                 self.heap.objects.set_color(id.0, MarkColor::Black);
                 let rec = *self.heap.objects.get(id.0);
-                self.heap.prop_slots.set_color(rec.slots.0, MarkColor::Black);
+                self.heap
+                    .prop_slots
+                    .set_color(rec.slots.0, MarkColor::Black);
                 if rec.exotic != ObjectRecord::NO_EXOTIC {
                     tracer.mark_exotic(ExoticId(rec.exotic));
                 }
@@ -1579,8 +1605,7 @@ impl Runtime {
     fn is_node_white(&self, node: GcNode) -> bool {
         match node {
             GcNode::Object(id) => {
-                self.heap.objects.is_live(id.0)
-                    && self.heap.objects.color(id.0) == MarkColor::White
+                self.heap.objects.is_live(id.0) && self.heap.objects.color(id.0) == MarkColor::White
             }
             GcNode::Array(id) => {
                 self.heap.arrays.is_live(id.0) && self.heap.arrays.color(id.0) == MarkColor::White
@@ -1594,8 +1619,7 @@ impl Runtime {
                     && self.heap.upvalues.color(id.0) == MarkColor::White
             }
             GcNode::String(id) => {
-                self.heap.strings.is_live(id.0)
-                    && self.heap.strings.color(id.0) == MarkColor::White
+                self.heap.strings.is_live(id.0) && self.heap.strings.color(id.0) == MarkColor::White
             }
             GcNode::HostObject(id) => {
                 self.heap.host_objects.is_live(id.0)
@@ -1606,20 +1630,17 @@ impl Runtime {
                     && self.heap.accessors.color(id.0) == MarkColor::White
             }
             GcNode::Exotic(id) => {
-                self.heap.exotics.is_live(id.0)
-                    && self.heap.exotics.color(id.0) == MarkColor::White
+                self.heap.exotics.is_live(id.0) && self.heap.exotics.color(id.0) == MarkColor::White
             }
             GcNode::AsyncFrame(id) => {
                 self.heap.async_frames.is_live(id.0)
                     && self.heap.async_frames.color(id.0) == MarkColor::White
             }
             GcNode::Buffer(id) => {
-                self.heap.buffers.is_live(id.0)
-                    && self.heap.buffers.color(id.0) == MarkColor::White
+                self.heap.buffers.is_live(id.0) && self.heap.buffers.color(id.0) == MarkColor::White
             }
             GcNode::BigInt(id) => {
-                self.heap.bigints.is_live(id.0)
-                    && self.heap.bigints.color(id.0) == MarkColor::White
+                self.heap.bigints.is_live(id.0) && self.heap.bigints.color(id.0) == MarkColor::White
             }
         }
     }
@@ -1752,7 +1773,8 @@ impl Runtime {
         }
         let is_date = {
             let ex = self.heap.objects.get(obj_id.0).exotic;
-            ex != ObjectRecord::NO_EXOTIC && matches!(self.heap.exotics.get(ex), ExoticData::Date(_))
+            ex != ObjectRecord::NO_EXOTIC
+                && matches!(self.heap.exotics.get(ex), ExoticData::Date(_))
         };
         let order = if hint == "string" || (hint == "default" && is_date) {
             [AtomId::TO_STRING, AtomId::VALUE_OF]
@@ -1792,9 +1814,7 @@ impl Runtime {
         key: PropKey,
     ) -> Result<JsValue, VmError> {
         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
-            return crate::builtins::proxy_reflect::proxy_get(
-                self, realm, obj_id, key, receiver,
-            );
+            return crate::builtins::proxy_reflect::proxy_get(self, realm, obj_id, key, receiver);
         }
         let Some((val, flags)) = self.heap.lookup_property_entry(obj_id, key) else {
             return Ok(JsValue::UNDEFINED);
@@ -1837,7 +1857,8 @@ impl Runtime {
                     .map(|id| self.heap.accessors.get(id.0).setter)
                     .unwrap_or(JsValue::UNDEFINED);
                 if setter.is_function() {
-                    let _ = self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                    let _ =
+                        self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
                 }
                 return Ok(());
             }
@@ -2041,7 +2062,8 @@ impl Runtime {
             None
         };
         let new_base = self.regs.len();
-        self.regs.resize(new_base + new_max_regs, JsValue::UNDEFINED);
+        self.regs
+            .resize(new_base + new_max_regs, JsValue::UNDEFINED);
         let copy_count = param_count.min(args.len()).min(new_max_regs);
         self.regs[new_base..new_base + copy_count].copy_from_slice(&args[..copy_count]);
         self.frames.push(CallFrame {
@@ -2165,7 +2187,8 @@ impl Runtime {
                                 try_vm!(
                                     realm,
                                     Err(VmError::ReferenceError(
-                                        "cannot assign lexical variable before initialization".into(),
+                                        "cannot assign lexical variable before initialization"
+                                            .into(),
                                     ))
                                 );
                             }
@@ -2176,7 +2199,8 @@ impl Runtime {
                                 try_vm!(
                                     realm,
                                     Err(VmError::ReferenceError(
-                                        "cannot assign lexical variable before initialization".into(),
+                                        "cannot assign lexical variable before initialization"
+                                            .into(),
                                     ))
                                 );
                             }
@@ -2239,7 +2263,8 @@ impl Runtime {
                         try_vm!(
                             realm,
                             Err(VmError::TypeError(
-                                "Cannot mix BigInt and other types, use explicit conversions".into(),
+                                "Cannot mix BigInt and other types, use explicit conversions"
+                                    .into(),
                             ))
                         );
                     } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
@@ -2275,7 +2300,12 @@ impl Runtime {
                         let diff = self.heap.bigints.get(x.0).sub(self.heap.bigints.get(y.0));
                         self.regs[reg_base + a] = self.alloc_bigint_value(diff);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         self.regs[reg_base + a] = numeric_sub(lhs, rhs);
                     }
@@ -2293,7 +2323,12 @@ impl Runtime {
                         let prod = self.heap.bigints.get(x.0).mul(self.heap.bigints.get(y.0));
                         self.regs[reg_base + a] = self.alloc_bigint_value(prod);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         self.regs[reg_base + a] = numeric_mul(lhs, rhs);
                     }
@@ -2318,7 +2353,12 @@ impl Runtime {
                         );
                         self.regs[reg_base + a] = self.alloc_bigint_value(q);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let res = to_number_strict(self, lhs) / to_number_strict(self, rhs);
                         self.regs[reg_base + a] = JsValue::from_number(res);
@@ -2344,13 +2384,17 @@ impl Runtime {
                         );
                         self.regs[reg_base + a] = self.alloc_bigint_value(r);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
                         if y != 0 && !(x == i32::MIN && y == -1) {
                             self.regs[reg_base + a] = JsValue::from_int32(x % y);
                         } else {
-                            self.regs[reg_base + a] =
-                                JsValue::from_number((x as f64) % (y as f64));
+                            self.regs[reg_base + a] = JsValue::from_number((x as f64) % (y as f64));
                         }
                     } else {
                         let res = to_number_strict(self, lhs) % to_number_strict(self, rhs);
@@ -2377,7 +2421,12 @@ impl Runtime {
                         );
                         self.regs[reg_base + a] = self.alloc_bigint_value(p);
                     } else if lv.is_bigint() || rv.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let lhs = to_number_strict(self, lv);
                         let rhs = to_number_strict(self, rv);
@@ -2448,10 +2497,19 @@ impl Runtime {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
-                        let out = self.heap.bigints.get(lx.0).bit_and(self.heap.bigints.get(ry.0));
+                        let out = self
+                            .heap
+                            .bigints
+                            .get(lx.0)
+                            .bit_and(self.heap.bigints.get(ry.0));
                         self.regs[reg_base + a] = self.alloc_bigint_value(out);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let x = to_int32(self, lhs);
                         let y = to_int32(self, rhs);
@@ -2462,10 +2520,19 @@ impl Runtime {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
-                        let out = self.heap.bigints.get(lx.0).bit_or(self.heap.bigints.get(ry.0));
+                        let out = self
+                            .heap
+                            .bigints
+                            .get(lx.0)
+                            .bit_or(self.heap.bigints.get(ry.0));
                         self.regs[reg_base + a] = self.alloc_bigint_value(out);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let x = to_int32(self, lhs);
                         let y = to_int32(self, rhs);
@@ -2476,10 +2543,19 @@ impl Runtime {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     if let (Some(lx), Some(ry)) = (lhs.as_bigint(), rhs.as_bigint()) {
-                        let out = self.heap.bigints.get(lx.0).bit_xor(self.heap.bigints.get(ry.0));
+                        let out = self
+                            .heap
+                            .bigints
+                            .get(lx.0)
+                            .bit_xor(self.heap.bigints.get(ry.0));
                         self.regs[reg_base + a] = self.alloc_bigint_value(out);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let x = to_int32(self, lhs);
                         let y = to_int32(self, rhs);
@@ -2500,7 +2576,12 @@ impl Runtime {
                         );
                         self.regs[reg_base + a] = self.alloc_bigint_value(out);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let x = to_int32(self, lhs);
                         let y = (to_int32(self, rhs) as u32) & 0x1F;
@@ -2521,7 +2602,12 @@ impl Runtime {
                         );
                         self.regs[reg_base + a] = self.alloc_bigint_value(out);
                     } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(realm, Err(VmError::TypeError("Cannot mix BigInt and other types".into())));
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types".into()
+                            ))
+                        );
                     } else {
                         let x = to_int32(self, lhs);
                         let y = (to_int32(self, rhs) as u32) & 0x1F;
@@ -2665,7 +2751,8 @@ impl Runtime {
                             } else if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
                                 idx < self.heap.arrays.get(arr_id.0).elements.len()
                             } else {
-                                self.heap.has_property(self.realms[realm.0 as usize].array_proto, key)
+                                self.heap
+                                    .has_property(self.realms[realm.0 as usize].array_proto, key)
                             }
                         } else {
                             false
@@ -2673,7 +2760,9 @@ impl Runtime {
                     } else {
                         try_vm!(
                             realm,
-                            Err(VmError::TypeError("cannot use 'in' operator on primitive".into()))
+                            Err(VmError::TypeError(
+                                "cannot use 'in' operator on primitive".into()
+                            ))
                         )
                     };
                     self.regs[reg_base + a] = JsValue::from_bool(found);
@@ -2683,7 +2772,9 @@ impl Runtime {
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     let target_proto = self.get_ctor_prototype(rhs);
                     let result = match (lhs.as_object(), lhs.as_host_object(), target_proto) {
-                        (Some(obj_id), _, Some(proto_id)) => self.is_in_proto_chain(obj_id, proto_id),
+                        (Some(obj_id), _, Some(proto_id)) => {
+                            self.is_in_proto_chain(obj_id, proto_id)
+                        }
                         (_, Some(host_id), Some(proto_id)) => {
                             let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
                             let proto_opt = rc.borrow().prototype(self, realm);
@@ -2725,7 +2816,10 @@ impl Runtime {
                         unreachable!("GetProp expects atom constant");
                     };
                     let obj_val = self.regs[reg_base + inst.b() as usize];
-                    let val = try_vm!(realm, self.eval_get_prop(realm, proto_id, ic_slot, obj_val, key));
+                    let val = try_vm!(
+                        realm,
+                        self.eval_get_prop(realm, proto_id, ic_slot, obj_val, key)
+                    );
                     self.regs[reg_base + a] = val;
                 }
                 OpCode::SetProp => {
@@ -2740,7 +2834,10 @@ impl Runtime {
                     };
                     let obj_val = self.regs[reg_base + a];
                     let val = self.regs[reg_base + inst.b() as usize];
-                    try_vm!(realm, self.eval_set_prop(realm, proto_id, ic_slot, obj_val, key, val));
+                    try_vm!(
+                        realm,
+                        self.eval_set_prop(realm, proto_id, ic_slot, obj_val, key, val)
+                    );
                 }
                 OpCode::GetElem => {
                     let obj_val = self.regs[reg_base + inst.b() as usize];
@@ -2839,13 +2936,17 @@ impl Runtime {
                 OpCode::CopyProps => {
                     let dst_val = self.regs[reg_base + a];
                     let src_val = self.regs[reg_base + inst.b() as usize];
-                    if let (Some(dst_id), Some(src_id)) = (dst_val.as_object(), src_val.as_object()) {
+                    if let (Some(dst_id), Some(src_id)) = (dst_val.as_object(), src_val.as_object())
+                    {
                         let atoms = self.heap.own_enumerable_atoms(src_id);
                         for atom in atoms {
                             if self.atoms.get(atom).starts_with('\0') {
                                 continue;
                             }
-                            let v = try_vm!(realm, self.get_object_prop_with_getter(realm, src_id, atom.into()));
+                            let v = try_vm!(
+                                realm,
+                                self.get_object_prop_with_getter(realm, src_id, atom.into())
+                            );
                             self.heap.set_own_property(dst_id, atom, v);
                         }
                     }
@@ -2946,10 +3047,14 @@ impl Runtime {
                         let obj_proto = self.realms[realm.0 as usize].object_proto;
                         let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
                         let cur_shape = self.heap.objects.get(derived_proto.0).shape;
-                        let linked = self.heap.shapes.with_prototype(cur_shape, Some(super_proto));
+                        let linked = self
+                            .heap
+                            .shapes
+                            .with_prototype(cur_shape, Some(super_proto));
                         self.heap.objects.get_mut(derived_proto.0).shape = linked;
 
-                        let derived_backing = self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
+                        let derived_backing =
+                            self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
                         if let Some(super_backing) = self.ensure_define_target(realm, super_val) {
                             let bs = self.heap.objects.get(derived_backing.0).shape;
                             let linked_b = self.heap.shapes.with_prototype(bs, Some(super_backing));
@@ -3012,7 +3117,8 @@ impl Runtime {
                     );
                     self.close_upvalues_from(reg_base);
                     let popped = self.frames.pop().unwrap();
-                    let saved_regs = self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
+                    let saved_regs =
+                        self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
                     self.regs.truncate(popped.reg_base);
 
                     let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
@@ -3268,18 +3374,16 @@ impl Runtime {
                     let extra = self.heap.protos[proto_id as usize].code[pc + 1];
                     self.frames[frame_idx].pc = pc + 2;
                     try_vm!(realm, self.gc_safepoint());
-                    let pat_atom = match self.heap.protos[proto_id as usize].constants
-                        [inst.bx() as usize]
-                    {
-                        Constant::Atom(at) => at,
-                        _ => unreachable!("NewRegExp pattern expects atom constant"),
-                    };
-                    let flg_atom = match self.heap.protos[proto_id as usize].constants
-                        [extra.0 as usize]
-                    {
-                        Constant::Atom(at) => at,
-                        _ => unreachable!("NewRegExp flags expects atom constant"),
-                    };
+                    let pat_atom =
+                        match self.heap.protos[proto_id as usize].constants[inst.bx() as usize] {
+                            Constant::Atom(at) => at,
+                            _ => unreachable!("NewRegExp pattern expects atom constant"),
+                        };
+                    let flg_atom =
+                        match self.heap.protos[proto_id as usize].constants[extra.0 as usize] {
+                            Constant::Atom(at) => at,
+                            _ => unreachable!("NewRegExp flags expects atom constant"),
+                        };
                     let pat = self.atoms.get(pat_atom).to_string();
                     let flg = self.atoms.get(flg_atom).to_string();
                     let obj = try_vm!(
@@ -3356,7 +3460,11 @@ impl Runtime {
         None
     }
 
-    pub(crate) fn create_iterator(&mut self, realm: RealmId, iterable: JsValue) -> Result<JsValue, VmError> {
+    pub(crate) fn create_iterator(
+        &mut self,
+        realm: RealmId,
+        iterable: JsValue,
+    ) -> Result<JsValue, VmError> {
         let iter_key = PropKey::Symbol(SymbolId::ITERATOR);
         let method = if let Some(obj_id) = iterable.as_object() {
             self.get_object_prop_with_getter(realm, obj_id, iter_key)?
@@ -3375,7 +3483,11 @@ impl Runtime {
         self.call_value(realm, method, iterable, &[])
     }
 
-    pub(crate) fn iterator_next(&mut self, realm: RealmId, iter: JsValue) -> Result<(JsValue, bool), VmError> {
+    pub(crate) fn iterator_next(
+        &mut self,
+        realm: RealmId,
+        iter: JsValue,
+    ) -> Result<(JsValue, bool), VmError> {
         let Some(obj_id) = iter.as_object() else {
             return Err(VmError::TypeError("iterator must be an object".into()));
         };
@@ -3385,7 +3497,9 @@ impl Runtime {
         }
         let res = self.call_value(realm, next_fn, iter, &[])?;
         let Some(res_obj) = res.as_object() else {
-            return Err(VmError::TypeError("iterator result is not an object".into()));
+            return Err(VmError::TypeError(
+                "iterator result is not an object".into(),
+            ));
         };
         let done_val = self.get_object_prop_with_getter(realm, res_obj, AtomId::DONE.into())?;
         let val = self.get_object_prop_with_getter(realm, res_obj, AtomId::VALUE.into())?;
@@ -3448,8 +3562,7 @@ impl Runtime {
             self.heap.ic_misses += 1;
             if let Some(entry) = self.heap.shapes.lookup_entry(rec.shape, pk) {
                 if !entry.flags.is_accessor() {
-                    self.heap.feedback[proto_id as usize][ic_slot]
-                        .insert(rec.shape, entry.offset);
+                    self.heap.feedback[proto_id as usize][ic_slot].insert(rec.shape, entry.offset);
                     return Ok(self.heap.prop_slots.get(rec.slots.0).values[entry.offset as usize]);
                 }
             }
@@ -3893,7 +4006,10 @@ impl Runtime {
         }
         if let Some(nf_id) = ctor.as_native_fn() {
             if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
-                return self.heap.get_property(backing, AtomId::PROTOTYPE).as_object();
+                return self
+                    .heap
+                    .get_property(backing, AtomId::PROTOTYPE)
+                    .as_object();
             }
         }
         None
@@ -4049,7 +4165,11 @@ impl Runtime {
 
     fn compare_lt(&self, a: JsValue, b: JsValue) -> bool {
         if let (Some(ax), Some(by)) = (a.as_bigint(), b.as_bigint()) {
-            return self.heap.bigints.get(ax.0).cmp_bigint(self.heap.bigints.get(by.0))
+            return self
+                .heap
+                .bigints
+                .get(ax.0)
+                .cmp_bigint(self.heap.bigints.get(by.0))
                 == std::cmp::Ordering::Less;
         }
         if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
@@ -4069,7 +4189,11 @@ impl Runtime {
 
     fn compare_le(&self, a: JsValue, b: JsValue) -> bool {
         if let (Some(ax), Some(by)) = (a.as_bigint(), b.as_bigint()) {
-            return self.heap.bigints.get(ax.0).cmp_bigint(self.heap.bigints.get(by.0))
+            return self
+                .heap
+                .bigints
+                .get(ax.0)
+                .cmp_bigint(self.heap.bigints.get(by.0))
                 != std::cmp::Ordering::Greater;
         }
         if let (Some(bi), Some(n)) = (a.as_bigint(), b.as_number()) {
@@ -4187,8 +4311,14 @@ impl Runtime {
                                     let buf = self.heap.buffers.get(ta.buffer_id.0);
                                     let p = ta.byte_offset + i * 8;
                                     let v = i64::from_le_bytes([
-                                        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
-                                        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+                                        buf[p],
+                                        buf[p + 1],
+                                        buf[p + 2],
+                                        buf[p + 3],
+                                        buf[p + 4],
+                                        buf[p + 5],
+                                        buf[p + 6],
+                                        buf[p + 7],
                                     ]);
                                     parts.push(v.to_string());
                                 }
@@ -4196,8 +4326,14 @@ impl Runtime {
                                     let buf = self.heap.buffers.get(ta.buffer_id.0);
                                     let p = ta.byte_offset + i * 8;
                                     let v = u64::from_le_bytes([
-                                        buf[p], buf[p + 1], buf[p + 2], buf[p + 3],
-                                        buf[p + 4], buf[p + 5], buf[p + 6], buf[p + 7],
+                                        buf[p],
+                                        buf[p + 1],
+                                        buf[p + 2],
+                                        buf[p + 3],
+                                        buf[p + 4],
+                                        buf[p + 5],
+                                        buf[p + 6],
+                                        buf[p + 7],
                                     ]);
                                     parts.push(v.to_string());
                                 }
@@ -4227,7 +4363,10 @@ impl Runtime {
         } else if v.is_function() {
             "[Function]".into()
         } else if let Some(h) = v.as_host_object() {
-            format!("[object {}]", self.heap.host_objects.get(h.0).borrow().type_name())
+            format!(
+                "[object {}]",
+                self.heap.host_objects.get(h.0).borrow().type_name()
+            )
         } else if let Some(bi) = v.as_bigint() {
             self.heap
                 .bigints

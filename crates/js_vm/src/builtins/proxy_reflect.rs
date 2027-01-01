@@ -37,7 +37,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         reflect_get_own_property_descriptor,
     );
     define_method(rt, reflect_obj, "isExtensible", reflect_is_extensible);
-    define_method(rt, reflect_obj, "preventExtensions", reflect_prevent_extensions);
+    define_method(
+        rt,
+        reflect_obj,
+        "preventExtensions",
+        reflect_prevent_extensions,
+    );
     rt.set_global_str(realm, "Reflect", JsValue::from_object(reflect_obj));
 }
 
@@ -57,9 +62,7 @@ pub fn get_proxy(rt: &Runtime, obj_id: ObjectId) -> Option<(JsValue, JsValue, bo
 }
 
 pub fn is_proxy_object(rt: &Runtime, val: JsValue) -> bool {
-    val.as_object()
-        .and_then(|id| get_proxy(rt, id))
-        .is_some()
+    val.as_object().and_then(|id| get_proxy(rt, id)).is_some()
 }
 
 fn require_live_proxy(rt: &Runtime, obj_id: ObjectId) -> Result<(JsValue, JsValue), VmError> {
@@ -90,7 +93,9 @@ fn get_trap(
     } else if trap.is_function() {
         Ok(Some(trap))
     } else {
-        Err(VmError::TypeError(format!("Proxy trap '{name}' is not a function")))
+        Err(VmError::TypeError(format!(
+            "Proxy trap '{name}' is not a function"
+        )))
     }
 }
 
@@ -224,7 +229,12 @@ pub fn proxy_construct(
     rt.push_root(handler);
     let res = if let Some(trap) = get_trap(rt, realm, handler, "construct")? {
         let args_arr = JsValue::from_array(rt.heap.alloc_array(args.to_vec()));
-        rt.call_value(realm, trap, handler, &[target, args_arr, JsValue::from_object(proxy_id)])
+        rt.call_value(
+            realm,
+            trap,
+            handler,
+            &[target, args_arr, JsValue::from_object(proxy_id)],
+        )
     } else {
         let arr = JsValue::from_array(rt.heap.alloc_array(args.to_vec()));
         reflect_construct(rt, realm, JsValue::UNDEFINED, &[target, arr])
@@ -246,7 +256,9 @@ pub fn proxy_own_keys(
         if let Some(arr_id) = arr_val.as_array() {
             Ok(rt.heap.arrays.get(arr_id.0).elements.clone())
         } else {
-            Err(VmError::TypeError("ownKeys trap must return an array".into()))
+            Err(VmError::TypeError(
+                "ownKeys trap must return an array".into(),
+            ))
         }
     } else {
         collect_own_keys(rt, target)
@@ -304,7 +316,12 @@ pub fn proxy_set_proto(
     Ok(false)
 }
 
-fn forward_get(rt: &mut Runtime, realm: RealmId, target: JsValue, key: PropKey) -> Result<JsValue, VmError> {
+fn forward_get(
+    rt: &mut Runtime,
+    realm: RealmId,
+    target: JsValue,
+    key: PropKey,
+) -> Result<JsValue, VmError> {
     if let Some(obj_id) = target.as_object() {
         rt.get_object_prop_with_getter(realm, obj_id, key)
     } else if let Some(arr_id) = target.as_array() {
@@ -509,11 +526,18 @@ fn require_obj_arg(args: &[JsValue], op: &str) -> Result<JsValue, VmError> {
     if v.is_object() || v.is_array() || v.is_function() {
         Ok(v)
     } else {
-        Err(VmError::TypeError(format!("Reflect.{op} called on non-object")))
+        Err(VmError::TypeError(format!(
+            "Reflect.{op} called on non-object"
+        )))
     }
 }
 
-fn reflect_get(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_get(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "get")?;
     let key = rt.value_to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let receiver = args.get(2).copied().unwrap_or(target);
@@ -525,20 +549,34 @@ fn reflect_get(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) 
     forward_get(rt, realm, target, key)
 }
 
-fn reflect_set(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_set(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "set")?;
     let key = rt.value_to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
-            return Ok(JsValue::from_bool(proxy_set(rt, realm, obj_id, key, val, receiver)?));
+            return Ok(JsValue::from_bool(proxy_set(
+                rt, realm, obj_id, key, val, receiver,
+            )?));
         }
     }
-    Ok(JsValue::from_bool(forward_set(rt, realm, target, key, val)?))
+    Ok(JsValue::from_bool(forward_set(
+        rt, realm, target, key, val,
+    )?))
 }
 
-fn reflect_has(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_has(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "has")?;
     let key = rt.value_to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     if let Some(obj_id) = target.as_object() {
@@ -550,7 +588,12 @@ fn reflect_has(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) 
     Ok(JsValue::FALSE)
 }
 
-fn reflect_delete_property(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_delete_property(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "deleteProperty")?;
     let key = rt.value_to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     if let Some(obj_id) = target.as_object() {
@@ -562,7 +605,12 @@ fn reflect_delete_property(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: 
     Ok(JsValue::TRUE)
 }
 
-fn reflect_own_keys(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_own_keys(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "ownKeys")?;
     let keys = if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
@@ -576,7 +624,12 @@ fn reflect_own_keys(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsVal
     Ok(JsValue::from_array(rt.heap.alloc_array(keys)))
 }
 
-fn reflect_get_prototype_of(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_get_prototype_of(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "getPrototypeOf")?;
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
@@ -592,23 +645,36 @@ fn reflect_get_prototype_of(rt: &mut Runtime, realm: RealmId, _t: JsValue, args:
             .unwrap_or(JsValue::NULL));
     }
     if target.is_array() {
-        return Ok(JsValue::from_object(rt.realms[realm.0 as usize].array_proto));
+        return Ok(JsValue::from_object(
+            rt.realms[realm.0 as usize].array_proto,
+        ));
     }
     if target.is_function() {
-        return Ok(JsValue::from_object(rt.realms[realm.0 as usize].function_proto));
+        return Ok(JsValue::from_object(
+            rt.realms[realm.0 as usize].function_proto,
+        ));
     }
     Ok(JsValue::NULL)
 }
 
-fn reflect_set_prototype_of(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_set_prototype_of(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "setPrototypeOf")?;
     let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
     if !proto.is_null() && !proto.is_object() {
-        return Err(VmError::TypeError("prototype must be an object or null".into()));
+        return Err(VmError::TypeError(
+            "prototype must be an object or null".into(),
+        ));
     }
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
-            return Ok(JsValue::from_bool(proxy_set_proto(rt, realm, obj_id, proto)?));
+            return Ok(JsValue::from_bool(proxy_set_proto(
+                rt, realm, obj_id, proto,
+            )?));
         }
         let cur = rt.heap.objects.get(obj_id.0).shape;
         let next = rt.heap.shapes.with_prototype(cur, proto.as_object());
@@ -618,7 +684,12 @@ fn reflect_set_prototype_of(rt: &mut Runtime, realm: RealmId, _t: JsValue, args:
     Ok(JsValue::FALSE)
 }
 
-fn reflect_apply(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_apply(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let arg_list = args
@@ -630,7 +701,12 @@ fn reflect_apply(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]
     rt.call_value(realm, target, this_arg, &arg_list)
 }
 
-fn reflect_construct(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_construct(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let arg_list = args
         .get(1)
@@ -649,14 +725,21 @@ fn reflect_construct(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsVa
     res
 }
 
-fn reflect_define_property(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_define_property(
+    rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target_val = require_obj_arg(args, "defineProperty")?;
     let Some(target) = target_val.as_object() else {
         return Ok(JsValue::FALSE);
     };
     let key = rt.value_to_prop_key(args.get(1).copied().unwrap_or(JsValue::UNDEFINED));
     let Some(desc) = args.get(2).copied().and_then(|v| v.as_object()) else {
-        return Err(VmError::TypeError("property description must be an object".into()));
+        return Err(VmError::TypeError(
+            "property description must be an object".into(),
+        ));
     };
     if !rt.heap.is_extensible(target)
         && rt
@@ -683,7 +766,12 @@ fn reflect_define_property(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[J
     Ok(JsValue::TRUE)
 }
 
-fn reflect_get_own_property_descriptor(rt: &mut Runtime, realm: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_get_own_property_descriptor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target_val = require_obj_arg(args, "getOwnPropertyDescriptor")?;
     let Some(target) = target_val.as_object() else {
         return Ok(JsValue::UNDEFINED);
@@ -716,7 +804,12 @@ fn reflect_get_own_property_descriptor(rt: &mut Runtime, realm: RealmId, _t: JsV
     Ok(JsValue::from_object(desc))
 }
 
-fn reflect_is_extensible(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_is_extensible(
+    rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "isExtensible")?;
     if let Some(obj) = target.as_object() {
         return Ok(JsValue::from_bool(rt.heap.is_extensible(obj)));
@@ -724,7 +817,12 @@ fn reflect_is_extensible(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsV
     Ok(JsValue::TRUE)
 }
 
-fn reflect_prevent_extensions(rt: &mut Runtime, _r: RealmId, _t: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn reflect_prevent_extensions(
+    rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let target = require_obj_arg(args, "preventExtensions")?;
     if let Some(obj) = target.as_object() {
         rt.heap.prevent_extensions(obj);

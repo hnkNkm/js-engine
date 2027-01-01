@@ -10,7 +10,12 @@ use crate::vm::Runtime;
 pub fn install(rt: &mut Runtime, realm: RealmId) {
     let obj_proto = rt.realms[realm.0 as usize].object_proto;
     define_method(rt, obj_proto, "hasOwnProperty", proto_has_own_property);
-    define_method(rt, obj_proto, "propertyIsEnumerable", proto_property_is_enumerable);
+    define_method(
+        rt,
+        obj_proto,
+        "propertyIsEnumerable",
+        proto_property_is_enumerable,
+    );
     define_method(rt, obj_proto, "isPrototypeOf", proto_is_prototype_of);
     define_method(rt, obj_proto, "toString", proto_to_string);
     define_method(rt, obj_proto, "valueOf", proto_value_of);
@@ -40,8 +45,18 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "assign", object_assign);
     define_method(rt, backing, "defineProperty", object_define_property);
     define_method(rt, backing, "defineProperties", object_define_properties);
-    define_method(rt, backing, "getOwnPropertyNames", object_get_own_property_names);
-    define_method(rt, backing, "getOwnPropertySymbols", object_get_own_property_symbols);
+    define_method(
+        rt,
+        backing,
+        "getOwnPropertyNames",
+        object_get_own_property_names,
+    );
+    define_method(
+        rt,
+        backing,
+        "getOwnPropertySymbols",
+        object_get_own_property_symbols,
+    );
     define_method(
         rt,
         backing,
@@ -382,10 +397,14 @@ fn object_assign(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(&target_val) = args.first() else {
-        return Err(VmError::TypeError("cannot convert undefined to object".into()));
+        return Err(VmError::TypeError(
+            "cannot convert undefined to object".into(),
+        ));
     };
     let Some(target) = target_val.as_object() else {
-        return Err(VmError::TypeError("Object.assign target must be an object".into()));
+        return Err(VmError::TypeError(
+            "Object.assign target must be an object".into(),
+        ));
     };
     let root_mark = rt.push_root(target_val);
     for &src_val in &args[1..] {
@@ -412,12 +431,16 @@ fn object_define_property(
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let Some(target) = target_val.as_object() else {
-        return Err(VmError::TypeError("Object.defineProperty called on non-object".into()));
+        return Err(VmError::TypeError(
+            "Object.defineProperty called on non-object".into(),
+        ));
     };
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let Some(desc) = desc_val.as_object() else {
-        return Err(VmError::TypeError("property description must be an object".into()));
+        return Err(VmError::TypeError(
+            "property description must be an object".into(),
+        ));
     };
     let key = rt.value_to_prop_key(key_val);
 
@@ -526,10 +549,14 @@ fn object_get_prototype_of(
             .unwrap_or(JsValue::NULL));
     }
     if val.is_array() {
-        return Ok(JsValue::from_object(rt.realms[realm.0 as usize].array_proto));
+        return Ok(JsValue::from_object(
+            rt.realms[realm.0 as usize].array_proto,
+        ));
     }
     if val.is_string() {
-        return Ok(JsValue::from_object(rt.realms[realm.0 as usize].string_proto));
+        return Ok(JsValue::from_object(
+            rt.realms[realm.0 as usize].string_proto,
+        ));
     }
     Ok(JsValue::NULL)
 }
@@ -542,16 +569,22 @@ fn object_set_prototype_of(
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let Some(target) = target_val.as_object() else {
-        return Err(VmError::TypeError("Object.setPrototypeOf called on non-object".into()));
+        return Err(VmError::TypeError(
+            "Object.setPrototypeOf called on non-object".into(),
+        ));
     };
     let proto_val = args.get(1).copied().unwrap_or(JsValue::NULL);
     if !proto_val.is_null() && !proto_val.is_object() {
-        return Err(VmError::TypeError("prototype must be an object or null".into()));
+        return Err(VmError::TypeError(
+            "prototype must be an object or null".into(),
+        ));
     }
     if crate::builtins::proxy_reflect::get_proxy(rt, target).is_some() {
         let ok = crate::builtins::proxy_reflect::proxy_set_proto(rt, _realm, target, proto_val)?;
         if !ok {
-            return Err(VmError::TypeError("setPrototypeOf trap returned false".into()));
+            return Err(VmError::TypeError(
+                "setPrototypeOf trap returned false".into(),
+            ));
         }
         return Ok(target_val);
     }
@@ -611,7 +644,9 @@ fn object_is(
             return Ok(JsValue::TRUE);
         }
         if x == 0.0 && y == 0.0 {
-            return Ok(JsValue::from_bool(x.is_sign_positive() == y.is_sign_positive()));
+            return Ok(JsValue::from_bool(
+                x.is_sign_positive() == y.is_sign_positive(),
+            ));
         }
         return Ok(JsValue::from_bool(x == y));
     }
@@ -679,7 +714,9 @@ fn object_group_by(
     let iterable = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !cb.is_function() {
-        return Err(VmError::TypeError("Object.groupBy callback must be a function".into()));
+        return Err(VmError::TypeError(
+            "Object.groupBy callback must be a function".into(),
+        ));
     }
     let root = rt.push_root(cb);
     let items = match rt.collect_iterable(realm, iterable) {
@@ -696,7 +733,12 @@ fn object_group_by(
     let out_val = JsValue::from_object(out);
     rt.push_root(out_val);
     for (i, item) in items.into_iter().enumerate() {
-        let key_val = match rt.call_value(realm, cb, JsValue::UNDEFINED, &[item, JsValue::from_int32(i as i32)]) {
+        let key_val = match rt.call_value(
+            realm,
+            cb,
+            JsValue::UNDEFINED,
+            &[item, JsValue::from_int32(i as i32)],
+        ) {
             Ok(v) => v,
             Err(e) => {
                 rt.pop_roots(root);

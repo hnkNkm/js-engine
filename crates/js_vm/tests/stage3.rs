@@ -30,7 +30,11 @@ impl HostHooks for MemoryModuleHooks {
         0.0
     }
 
-    fn load_module(&mut self, _referrer: &str, specifier: &str) -> Result<(String, String), String> {
+    fn load_module(
+        &mut self,
+        _referrer: &str,
+        specifier: &str,
+    ) -> Result<(String, String), String> {
         self.modules
             .get(specifier)
             .cloned()
@@ -174,7 +178,10 @@ fn es_modules_isolation_caching_and_cycles() {
         .eval_module(realm, "", "./cycle1.js", None, false)
         .expect("cached cycle1");
     let res_atom = rt.atoms.intern("result");
-    assert_eq!(rt.heap.get_property(cycle_ns, res_atom).as_int32(), Some(42));
+    assert_eq!(
+        rt.heap.get_property(cycle_ns, res_atom).as_int32(),
+        Some(42)
+    );
 }
 
 #[test]

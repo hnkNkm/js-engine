@@ -144,7 +144,9 @@ fn elem_append_child(
         .with_host_object_mut::<DomElement, ()>(this, |el| el.children.push(child))
         .is_some();
     if !appended {
-        return Err(VmError::TypeError("appendChild called on non-Element".into()));
+        return Err(VmError::TypeError(
+            "appendChild called on non-Element".into(),
+        ));
     }
     Ok(child)
 }
@@ -155,10 +157,15 @@ fn elem_add_event_listener(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let event_name = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let event_name = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let cb = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     if !cb.is_function() {
-        return Err(VmError::TypeError("event listener must be a function".into()));
+        return Err(VmError::TypeError(
+            "event listener must be a function".into(),
+        ));
     }
     rt.write_barrier(cb);
     let ok = rt
@@ -180,7 +187,10 @@ fn elem_dispatch_event(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let event_name = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let event_name = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let listeners = rt
         .with_host_object::<DomElement, Vec<JsValue>>(this, |el| {
             el.listeners.get(&event_name).cloned().unwrap_or_default()
@@ -222,12 +232,17 @@ fn elem_set_text(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let val = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let val = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let ok = rt
         .with_host_object_mut::<DomElement, ()>(this, |el| el.text = val)
         .is_some();
     if !ok {
-        return Err(VmError::TypeError("textContent called on non-Element".into()));
+        return Err(VmError::TypeError(
+            "textContent called on non-Element".into(),
+        ));
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -247,7 +262,10 @@ fn doc_create_element(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let tag = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let tag = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let elem_proto = rt
         .with_host_object::<DomDocument, ObjectId>(this, |d| d.elem_proto)
         .ok_or_else(|| VmError::TypeError("createElement called on non-Document".into()))?;
@@ -260,7 +278,10 @@ fn host_fetch(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let url = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let url = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let body_text = match url.as_str() {
         "/api/greeting" => "Hello from Rust browser host!",
         _ => "Not Found",
@@ -318,7 +339,9 @@ fn main() -> Result<(), VmError> {
     );
     let elem_atom = rt.intern("Element");
     let elem_ctor_id = rt.heap.register_native_ctor(elem_atom, elem_ctor);
-    let elem_backing = rt.heap.ensure_native_backing_object(elem_ctor_id, obj_proto);
+    let elem_backing = rt
+        .heap
+        .ensure_native_backing_object(elem_ctor_id, obj_proto);
     rt.heap.set_own_property_with_flags(
         elem_backing,
         AtomId::PROTOTYPE.into(),
@@ -366,9 +389,7 @@ fn main() -> Result<(), VmError> {
     // Simulate a user click dispatched from the browser's UI/input layer
     let btn_val = body_rc.borrow().children[0];
     let dispatch_atom = rt.intern("dispatchEvent");
-    let dispatch_fn = rt
-        .heap
-        .get_property(elem_proto, dispatch_atom);
+    let dispatch_fn = rt.heap.get_property(elem_proto, dispatch_atom);
     let click_arg = rt.alloc_string_value("click");
     rt.call_value(realm, dispatch_fn, btn_val, &[click_arg])?;
     rt.drain_microtasks(realm)?;

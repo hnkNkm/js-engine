@@ -54,7 +54,9 @@ fn queue_microtask_ordering_and_validation() {
     "#;
     rt.eval_script(realm, src, false).expect("eval failed");
     rt.drain_microtasks(realm).expect("microtasks failed");
-    let res = rt.eval_script(realm, "badErr + '|' + order.join(',')", false).expect("res failed");
+    let res = rt
+        .eval_script(realm, "badErr + '|' + order.join(',')", false)
+        .expect("res failed");
     assert_eq!(rt.format_value(res), "true|sync,p1,m1,p2,m2");
 }
 

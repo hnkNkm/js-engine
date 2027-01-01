@@ -156,10 +156,16 @@ fn proto_bind(
             .name
             .map(|a| rt.atoms.get(a).to_string())
             .unwrap_or_default();
-        (format!("bound {base}"), rt.heap.functions.get(fid.0).is_constructor)
+        (
+            format!("bound {base}"),
+            rt.heap.functions.get(fid.0).is_constructor,
+        )
     } else if let Some(nf) = this.as_native_fn() {
         let entry = &rt.heap.native_fns[nf.0 as usize];
-        (format!("bound {}", rt.atoms.get(entry.name)), entry.is_constructor)
+        (
+            format!("bound {}", rt.atoms.get(entry.name)),
+            entry.is_constructor,
+        )
     } else {
         ("bound".into(), false)
     };

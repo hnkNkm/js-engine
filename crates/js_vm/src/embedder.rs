@@ -71,7 +71,11 @@ impl InterruptHandle {
 pub trait HostHooks {
     fn console_log(&mut self, line: &str);
     fn now_millis(&self) -> f64;
-    fn load_module(&mut self, _referrer: &str, specifier: &str) -> Result<(String, String), String> {
+    fn load_module(
+        &mut self,
+        _referrer: &str,
+        specifier: &str,
+    ) -> Result<(String, String), String> {
         Err(format!("module loader not configured for {specifier:?}"))
     }
 }

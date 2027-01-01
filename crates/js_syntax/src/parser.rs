@@ -3,9 +3,8 @@ use js_common::{AtomId, AtomTable, Span};
 use crate::ast::{
     ArrayElem, AssignOp, AstArena, BinaryOp, BindingArrayElem, BindingPattern, BindingProp,
     CallArg, ClassData, ClassField, ClassMember, ClassStaticItem, ExportSpecifier, ExprId,
-    ExprKind, FunctionData,
-    ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program, PropKeyKind, PropKind, StmtId,
-    StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
+    ExprKind, FunctionData, ImportSpecifier, LogicalOp, ObjectProp, ParamSpec, Program,
+    PropKeyKind, PropKind, StmtId, StmtKind, SwitchCase, UnaryOp, UpdateOp, VarDeclarator, VarKind,
 };
 use crate::lexer::Lexer;
 use crate::token::{Token, TokenKind};
@@ -493,10 +492,9 @@ impl<'a> Parser<'a> {
         };
         let end = self.advance().span;
         self.eat_semicolon_asi();
-        Ok(self.arena.alloc_stmt(
-            StmtKind::Import { specifiers, source },
-            start.merge(end),
-        ))
+        Ok(self
+            .arena
+            .alloc_stmt(StmtKind::Import { specifiers, source }, start.merge(end)))
     }
 
     fn parse_export(&mut self) -> Result<StmtId, ParseError> {
@@ -524,7 +522,9 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let end = self.expect(TokenKind::RBrace, "expected '}' in export")?.span;
+            let end = self
+                .expect(TokenKind::RBrace, "expected '}' in export")?
+                .span;
             self.eat_semicolon_asi();
             return Ok(self.arena.alloc_stmt(
                 StmtKind::ExportNamed {
@@ -590,7 +590,10 @@ impl<'a> Parser<'a> {
             if self.is_ident_text(self.cur(), "static")
                 && !matches!(
                     self.peek_at(1).kind,
-                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                    TokenKind::LParen
+                        | TokenKind::Semicolon
+                        | TokenKind::RBrace
+                        | TokenKind::Assign
                 )
             {
                 is_static = true;
@@ -600,7 +603,10 @@ impl<'a> Parser<'a> {
             if self.is_ident_text(self.cur(), "async")
                 && !matches!(
                     self.peek_at(1).kind,
-                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                    TokenKind::LParen
+                        | TokenKind::Semicolon
+                        | TokenKind::RBrace
+                        | TokenKind::Assign
                 )
             {
                 is_async = true;
@@ -612,7 +618,10 @@ impl<'a> Parser<'a> {
                 && self.is_ident_text(self.cur(), "get")
                 && !matches!(
                     self.peek_at(1).kind,
-                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                    TokenKind::LParen
+                        | TokenKind::Semicolon
+                        | TokenKind::RBrace
+                        | TokenKind::Assign
                 )
             {
                 kind = PropKind::Get;
@@ -621,7 +630,10 @@ impl<'a> Parser<'a> {
                 && self.is_ident_text(self.cur(), "set")
                 && !matches!(
                     self.peek_at(1).kind,
-                    TokenKind::LParen | TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Assign
+                    TokenKind::LParen
+                        | TokenKind::Semicolon
+                        | TokenKind::RBrace
+                        | TokenKind::Assign
                 )
             {
                 kind = PropKind::Set;
@@ -681,7 +693,9 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        let end = self.expect(TokenKind::RBrace, "expected '}' after class body")?.span;
+        let end = self
+            .expect(TokenKind::RBrace, "expected '}' after class body")?
+            .span;
         Ok(ClassData {
             name,
             super_class,
@@ -914,7 +928,9 @@ impl<'a> Parser<'a> {
             }
             cases.push(SwitchCase { test, body });
         }
-        let end = self.expect(TokenKind::RBrace, "expected '}' after switch")?.span;
+        let end = self
+            .expect(TokenKind::RBrace, "expected '}' after switch")?
+            .span;
         Ok(self.arena.alloc_stmt(
             StmtKind::Switch {
                 discriminant,
@@ -935,7 +951,9 @@ impl<'a> Parser<'a> {
         let expr = self.parse_expression()?;
         let end = self.arena.expr(expr).span;
         self.expect_semicolon_asi()?;
-        Ok(self.arena.alloc_stmt(StmtKind::Throw(expr), start.merge(end)))
+        Ok(self
+            .arena
+            .alloc_stmt(StmtKind::Throw(expr), start.merge(end)))
     }
 
     fn parse_try(&mut self) -> Result<StmtId, ParseError> {
@@ -1017,7 +1035,10 @@ impl<'a> Parser<'a> {
         let start = self.cur().span;
         let mut is_async = false;
         if self.is_ident_text(self.cur(), "async")
-            && matches!(self.peek_at(1).kind, TokenKind::Ident(_) | TokenKind::LParen)
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Ident(_) | TokenKind::LParen
+            )
             && !self.peek_at(1).had_newline_before
         {
             is_async = true;
@@ -1086,9 +1107,7 @@ impl<'a> Parser<'a> {
             }
         };
         let span = data.span;
-        Ok(Some(
-            self.arena.alloc_expr(ExprKind::Function(data), span),
-        ))
+        Ok(Some(self.arena.alloc_expr(ExprKind::Function(data), span)))
     }
 
     fn parse_assignment(&mut self) -> Result<ExprId, ParseError> {
@@ -1155,7 +1174,11 @@ impl<'a> Parser<'a> {
             }
             self.advance();
             let value = self.parse_assignment()?;
-            let span = self.arena.expr(left).span.merge(self.arena.expr(value).span);
+            let span = self
+                .arena
+                .expr(left)
+                .span
+                .merge(self.arena.expr(value).span);
             return Ok(self.arena.alloc_expr(
                 ExprKind::Assign {
                     op,
@@ -1200,24 +1223,18 @@ impl<'a> Parser<'a> {
             self.advance();
             let next_min = if right_assoc { prec } else { prec + 1 };
             let right = self.parse_binary_precedence(next_min)?;
-            let span = self.arena.expr(left).span.merge(self.arena.expr(right).span);
+            let span = self
+                .arena
+                .expr(left)
+                .span
+                .merge(self.arena.expr(right).span);
             left = match op {
-                InfixOp::Binary(b) => self.arena.alloc_expr(
-                    ExprKind::Binary {
-                        op: b,
-                        left,
-                        right,
-                    },
-                    span,
-                ),
-                InfixOp::Logical(l) => self.arena.alloc_expr(
-                    ExprKind::Logical {
-                        op: l,
-                        left,
-                        right,
-                    },
-                    span,
-                ),
+                InfixOp::Binary(b) => self
+                    .arena
+                    .alloc_expr(ExprKind::Binary { op: b, left, right }, span),
+                InfixOp::Logical(l) => self
+                    .arena
+                    .alloc_expr(ExprKind::Logical { op: l, left, right }, span),
             };
         }
         Ok(left)
@@ -1835,12 +1852,8 @@ impl<'a> Parser<'a> {
                 if prop_kind == PropKind::Init {
                     prop_kind = PropKind::Method;
                 }
-                let data = self.parse_function_params_and_body(
-                    None,
-                    prop_start,
-                    is_async,
-                    is_generator,
-                )?;
+                let data =
+                    self.parse_function_params_and_body(None, prop_start, is_async, is_generator)?;
                 let span = data.span;
                 self.arena.alloc_expr(ExprKind::Function(data), span)
             } else if self.eat(TokenKind::Colon) {

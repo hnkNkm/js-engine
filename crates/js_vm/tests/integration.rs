@@ -35,7 +35,9 @@ fn nan_boxing_numbers_and_sso_strings() {
     let mut rt = make_rt();
     let realm = rt.default_realm();
     assert_eq!(
-        rt.eval_script(realm, "42 === 42.0", false).unwrap().as_bool(),
+        rt.eval_script(realm, "42 === 42.0", false)
+            .unwrap()
+            .as_bool(),
         Some(true)
     );
     assert_eq!(
@@ -43,7 +45,9 @@ fn nan_boxing_numbers_and_sso_strings() {
         Some(true)
     );
     assert_eq!(
-        rt.eval_script(realm, "NaN === NaN", false).unwrap().as_bool(),
+        rt.eval_script(realm, "NaN === NaN", false)
+            .unwrap()
+            .as_bool(),
         Some(false)
     );
     assert_eq!(
@@ -339,7 +343,8 @@ fn host_object_dom_cycle_is_collected_by_tracing_gc() {
 
     // Break root reference: cycle must now be collected.
     rt.set_global(realm, el_atom, JsValue::UNDEFINED);
-    rt.eval_script(realm, "wrapper = undefined;", false).unwrap();
+    rt.eval_script(realm, "wrapper = undefined;", false)
+        .unwrap();
     rt.collect_garbage();
     assert!(*dropped.lock().unwrap(), "DOM <-> JS closure cycle leaked!");
 }
@@ -397,7 +402,10 @@ fn elem_describe(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let prefix = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let prefix = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let tag = rt
         .with_host_object::<ProtoElement, String>(this, |e| e.tag.clone())
         .ok_or_else(|| VmError::TypeError("not an Element".into()))?;

@@ -81,7 +81,9 @@ impl JsBigInt {
 
     pub fn from_f64_exact(f: f64) -> Result<Self, String> {
         if !f.is_finite() || f.fract() != 0.0 {
-            return Err(format!("The number {f} cannot be converted to a BigInt because it is not an integer"));
+            return Err(format!(
+                "The number {f} cannot be converted to a BigInt because it is not an integer"
+            ));
         }
         if f == 0.0 {
             return Ok(Self::zero());
@@ -112,15 +114,16 @@ impl JsBigInt {
         } else {
             (false, s.as_str())
         };
-        let (radix, digits) = if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            (16u32, r)
-        } else if let Some(r) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
-            (8u32, r)
-        } else if let Some(r) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
-            (2u32, r)
-        } else {
-            (10u32, rest)
-        };
+        let (radix, digits) =
+            if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+                (16u32, r)
+            } else if let Some(r) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+                (8u32, r)
+            } else if let Some(r) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+                (2u32, r)
+            } else {
+                (10u32, rest)
+            };
         if digits.is_empty() {
             return Err(format!("Cannot convert {input} to a BigInt"));
         }
@@ -519,9 +522,8 @@ fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(len + 1);
     let mut carry = 0u64;
     for i in 0..len {
-        let sum = a.get(i).copied().unwrap_or(0) as u64
-            + b.get(i).copied().unwrap_or(0) as u64
-            + carry;
+        let sum =
+            a.get(i).copied().unwrap_or(0) as u64 + b.get(i).copied().unwrap_or(0) as u64 + carry;
         out.push(sum as u32);
         carry = sum >> 32;
     }

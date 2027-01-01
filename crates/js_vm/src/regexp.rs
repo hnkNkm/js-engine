@@ -269,10 +269,7 @@ impl CompiledRegExp {
         let byte_pos = if idx < chars.len() {
             chars[idx].0
         } else {
-            chars
-                .last()
-                .map(|&(b, c)| b + c.len_utf8())
-                .unwrap_or(0)
+            chars.last().map(|&(b, c)| b + c.len_utf8()).unwrap_or(0)
         };
         match &self.code[pc] {
             RegInst::Jmp(target) => {
@@ -616,10 +613,7 @@ impl RegCompiler {
         Err("unterminated '[' in regular expression".into())
     }
 
-    fn parse_class_char(
-        &mut self,
-        items: &mut Vec<CharClassItem>,
-    ) -> Result<Option<char>, String> {
+    fn parse_class_char(&mut self, items: &mut Vec<CharClassItem>) -> Result<Option<char>, String> {
         let c = self.peek().ok_or("unterminated char class")?;
         self.pos += 1;
         if c == '\\' {

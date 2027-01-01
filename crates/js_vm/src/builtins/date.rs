@@ -102,8 +102,8 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 #[derive(Clone, Copy, Debug)]
 struct DateParts {
     year: i64,
-    month: i64, // 0..=11
-    day: i64,   // 1..=31
+    month: i64,   // 0..=11
+    day: i64,     // 1..=31
     weekday: i64, // 0 = Sun .. 6 = Sat
     hour: i64,
     minute: i64,
@@ -304,8 +304,8 @@ fn parse_iso_date(input: &str) -> f64 {
     }
 
     let days = days_from_civil(year, month, day);
-    let total =
-        days * MS_PER_DAY + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis - tz_offset_ms;
+    let total = days * MS_PER_DAY + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis
+        - tz_offset_ms;
     time_clip(total as f64)
 }
 
@@ -377,23 +377,45 @@ fn static_parse(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     Ok(JsValue::from_number(parse_iso_date(&s)))
 }
 
-fn proto_get_time(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_time(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let (_, ms) = get_date_ms(rt, this)?;
     Ok(JsValue::from_number(ms))
 }
 
-fn proto_set_time(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_set_time(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let (ex, _) = get_date_ms(rt, this)?;
-    let ms = time_clip(args.first().map(|v| v.to_number_lossy()).unwrap_or(f64::NAN));
+    let ms = time_clip(
+        args.first()
+            .map(|v| v.to_number_lossy())
+            .unwrap_or(f64::NAN),
+    );
     *rt.heap.exotics.get_mut(ex) = ExoticData::Date(ms);
     Ok(JsValue::from_number(ms))
 }
 
-fn proto_to_iso_string(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_iso_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let (_, ms) = get_date_ms(rt, this)?;
     let Some(s) = format_iso(ms) else {
         return Err(VmError::RangeError("Invalid time value".into()));
@@ -401,7 +423,12 @@ fn proto_to_iso_string(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[Js
     Ok(rt.alloc_string_value(&s))
 }
 
-fn proto_to_json(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_json(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let (_, ms) = get_date_ms(rt, this)?;
     match format_iso(ms) {
         Some(s) => Ok(rt.alloc_string_value(&s)),
@@ -409,12 +436,21 @@ fn proto_to_json(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]
     }
 }
 
-fn proto_to_string(rt: &mut Runtime, _r: RealmId, this: JsValue, _args: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_to_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let (_, ms) = get_date_ms(rt, this)?;
     Ok(rt.alloc_string_value(&format_date_string(ms)))
 }
 
-fn part_getter(rt: &Runtime, this: JsValue, f: impl FnOnce(DateParts) -> i64) -> Result<JsValue, VmError> {
+fn part_getter(
+    rt: &Runtime,
+    this: JsValue,
+    f: impl FnOnce(DateParts) -> i64,
+) -> Result<JsValue, VmError> {
     let (_, ms) = get_date_ms(rt, this)?;
     match decompose_ms(ms) {
         Some(p) => Ok(JsValue::from_number(f(p) as f64)),
@@ -422,27 +458,67 @@ fn part_getter(rt: &Runtime, this: JsValue, f: impl FnOnce(DateParts) -> i64) ->
     }
 }
 
-fn proto_get_year(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_year(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.year)
 }
-fn proto_get_month(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_month(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.month)
 }
-fn proto_get_date(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_date(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.day)
 }
-fn proto_get_day(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_day(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.weekday)
 }
-fn proto_get_hours(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_hours(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.hour)
 }
-fn proto_get_minutes(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_minutes(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.minute)
 }
-fn proto_get_seconds(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_seconds(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.second)
 }
-fn proto_get_ms(rt: &mut Runtime, _r: RealmId, this: JsValue, _a: &[JsValue]) -> Result<JsValue, VmError> {
+fn proto_get_ms(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _a: &[JsValue],
+) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.ms)
 }

@@ -66,10 +66,7 @@ impl SourceFile {
         let line_start = self.line_starts[idx] as usize;
         let clamped = (offset as usize).min(self.source.len()).max(line_start);
         let col = self.source[line_start..clamped].chars().count() + 1;
-        LineCol {
-            line: idx + 1,
-            col,
-        }
+        LineCol { line: idx + 1, col }
     }
 
     pub fn format_diagnostic(&self, span: Span, message: &str) -> String {

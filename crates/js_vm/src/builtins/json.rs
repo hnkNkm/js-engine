@@ -226,7 +226,9 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if self.pos == frac_start {
-                return Err(VmError::SyntaxError("invalid fraction in JSON number".into()));
+                return Err(VmError::SyntaxError(
+                    "invalid fraction in JSON number".into(),
+                ));
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -239,7 +241,9 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
             if self.pos == exp_start {
-                return Err(VmError::SyntaxError("invalid exponent in JSON number".into()));
+                return Err(VmError::SyntaxError(
+                    "invalid exponent in JSON number".into(),
+                ));
             }
         }
         let raw = &self.src[start..self.pos];
@@ -279,7 +283,9 @@ impl<'a> JsonParser<'a> {
                 }
                 _ => {
                     rt.pop_roots(root_mark);
-                    return Err(VmError::SyntaxError("expected ',' or ']' in JSON array".into()));
+                    return Err(VmError::SyntaxError(
+                        "expected ',' or ']' in JSON array".into(),
+                    ));
                 }
             }
         }
@@ -301,7 +307,9 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             if self.peek() != Some(b'"') {
                 rt.pop_roots(root_mark);
-                return Err(VmError::SyntaxError("expected string key in JSON object".into()));
+                return Err(VmError::SyntaxError(
+                    "expected string key in JSON object".into(),
+                ));
             }
             let key_s = match self.parse_string() {
                 Ok(s) => s,
@@ -335,7 +343,9 @@ impl<'a> JsonParser<'a> {
                 }
                 _ => {
                     rt.pop_roots(root_mark);
-                    return Err(VmError::SyntaxError("expected ',' or '}' in JSON object".into()));
+                    return Err(VmError::SyntaxError(
+                        "expected ',' or '}' in JSON object".into(),
+                    ));
                 }
             }
         }
@@ -405,7 +415,9 @@ fn stringify_value(
     if let Some(arr_id) = val.as_array() {
         let bits = val.raw_bits();
         if !visited.insert(bits) {
-            return Err(VmError::TypeError("Converting circular structure to JSON".into()));
+            return Err(VmError::TypeError(
+                "Converting circular structure to JSON".into(),
+            ));
         }
         let els = rt.heap.arrays.get(arr_id.0).elements.clone();
         if els.is_empty() {
@@ -442,7 +454,9 @@ fn stringify_value(
     if let Some(obj_id) = val.as_object() {
         let bits = val.raw_bits();
         if !visited.insert(bits) {
-            return Err(VmError::TypeError("Converting circular structure to JSON".into()));
+            return Err(VmError::TypeError(
+                "Converting circular structure to JSON".into(),
+            ));
         }
         let keys = rt.heap.own_enumerable_atoms(obj_id);
         let mut pairs = Vec::new();

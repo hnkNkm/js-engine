@@ -130,7 +130,9 @@ fn proto_to_string(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     if !this.is_symbol() {
-        return Err(VmError::TypeError("Symbol.prototype.toString requires a symbol".into()));
+        return Err(VmError::TypeError(
+            "Symbol.prototype.toString requires a symbol".into(),
+        ));
     }
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))
@@ -143,9 +145,15 @@ fn proto_description(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(sym) = this.as_symbol() else {
-        return Err(VmError::TypeError("Symbol.prototype.description requires a symbol".into()));
+        return Err(VmError::TypeError(
+            "Symbol.prototype.description requires a symbol".into(),
+        ));
     };
-    let desc = rt.heap.symbols.get(sym.0 as usize).and_then(|e| e.description);
+    let desc = rt
+        .heap
+        .symbols
+        .get(sym.0 as usize)
+        .and_then(|e| e.description);
     match desc {
         Some(atom) => {
             let s = rt.atoms.get(atom).to_string();

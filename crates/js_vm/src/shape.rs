@@ -140,7 +140,10 @@ pub struct Shape {
 impl Shape {
     #[inline]
     pub fn lookup_entry(&self, key: PropKey) -> Option<ShapeEntry> {
-        self.entries.iter().find(|&&entry| entry.key == key).copied()
+        self.entries
+            .iter()
+            .find(|&&entry| entry.key == key)
+            .copied()
     }
 
     #[inline]

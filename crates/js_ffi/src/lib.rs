@@ -204,7 +204,8 @@ mod tests {
         assert!(!rt.is_null());
         unsafe { js_runtime_set_max_heap_objects(rt, 100_000) };
 
-        let src = br#"var out = ''; Promise.resolve('ok').then(v => { out = v; }); /(\w+)-(\d+)/i;"#;
+        let src =
+            br#"var out = ''; Promise.resolve('ok').then(v => { out = v; }); /(\w+)-(\d+)/i;"#;
         let mut buf = [0u8; 64];
         let mut len = 0usize;
         let status = unsafe {

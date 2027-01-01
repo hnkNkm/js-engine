@@ -8,14 +8,15 @@ use crate::isa::OpCode;
 pub fn disassemble_chunk(chunk: &BytecodeChunk, atoms: &AtomTable) -> String {
     let mut out = String::new();
     for (idx, proto) in chunk.protos.iter().enumerate() {
-        let label = proto
-            .name
-            .map(|a| atoms.get(a))
-            .unwrap_or(if idx as u32 == chunk.entry_proto {
-                "<script>"
-            } else {
-                "<anonymous>"
-            });
+        let label =
+            proto
+                .name
+                .map(|a| atoms.get(a))
+                .unwrap_or(if idx as u32 == chunk.entry_proto {
+                    "<script>"
+                } else {
+                    "<anonymous>"
+                });
         let async_tag = if proto.is_async { "async " } else { "" };
         let gen_tag = if proto.is_generator { "*" } else { "" };
         let _ = writeln!(
@@ -68,7 +69,13 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
                 );
             }
             OpCode::LoadSmi => {
-                let _ = writeln!(out, "  {pc:04}  {:<18} r{}, {}", op.name(), inst.a(), inst.sbx());
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} r{}, {}",
+                    op.name(),
+                    inst.a(),
+                    inst.sbx()
+                );
             }
             OpCode::LoadConst
             | OpCode::GetGlobal

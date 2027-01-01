@@ -193,8 +193,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     } else {
                         TokenKind::Nullish
                     }
-                } else if self.peek() == Some(b'.')
-                    && !matches!(self.peek_at(1), Some(b'0'..=b'9'))
+                } else if self.peek() == Some(b'.') && !matches!(self.peek_at(1), Some(b'0'..=b'9'))
                 {
                     self.pos += 1;
                     TokenKind::QuestionDot
@@ -505,7 +504,11 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::TemplateMiddle { .. }
         );
 
-        Ok(Token::new(kind, Span::new(start, self.pos as u32), had_newline))
+        Ok(Token::new(
+            kind,
+            Span::new(start, self.pos as u32),
+            had_newline,
+        ))
     }
 
     fn lex_regex(&mut self, start: u32) -> Result<TokenKind, LexError> {

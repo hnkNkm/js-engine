@@ -13,8 +13,8 @@ use crate::bigint::JsBigInt;
 use crate::builtins::collections::{MapRecord, SetRecord};
 use crate::builtins::promise::PromiseRecord;
 use crate::builtins::typed_array::TypedArrayRecord;
-use crate::regexp::CompiledRegExp;
 use crate::embedder::{HostObject, VmError};
+use crate::regexp::CompiledRegExp;
 use crate::shape::{FeedbackSlot, PropKey, PropertyFlags, ShapeTree};
 use crate::string::JsHeapString;
 use crate::value::JsValue;
@@ -70,7 +70,9 @@ pub struct GeneratorState {
 
 #[derive(Clone, Debug)]
 pub enum ExoticData {
-    Error { name: AtomId },
+    Error {
+        name: AtomId,
+    },
     Date(f64),
     Promise(PromiseRecord),
     Generator(Box<GeneratorState>),
@@ -375,7 +377,11 @@ impl Heap {
         HostObjectId(self.host_objects.alloc(obj))
     }
 
-    pub fn alloc_symbol(&mut self, description: Option<AtomId>, registry_key: Option<AtomId>) -> SymbolId {
+    pub fn alloc_symbol(
+        &mut self,
+        description: Option<AtomId>,
+        registry_key: Option<AtomId>,
+    ) -> SymbolId {
         let id = SymbolId(u32::try_from(self.symbols.len()).expect("Symbol overflow"));
         self.symbols.push(SymbolEntry {
             description,
@@ -443,7 +449,11 @@ impl Heap {
         }
     }
 
-    pub fn ensure_fn_backing_object(&mut self, fn_id: FunctionId, object_proto: ObjectId) -> ObjectId {
+    pub fn ensure_fn_backing_object(
+        &mut self,
+        fn_id: FunctionId,
+        object_proto: ObjectId,
+    ) -> ObjectId {
         if let Some(existing) = self.functions.get(fn_id.0).backing_object {
             return existing;
         }
@@ -546,7 +556,9 @@ impl Heap {
         let rec = *self.objects.get(obj_id.0);
         if let Some(entry) = self.shapes.lookup_entry(rec.shape, key) {
             if entry.flags.is_accessor() {
-                if let Some(acc_id) = self.prop_slots.get(rec.slots.0).values[entry.offset as usize].as_accessor() {
+                if let Some(acc_id) =
+                    self.prop_slots.get(rec.slots.0).values[entry.offset as usize].as_accessor()
+                {
                     let pair = self.accessors.get_mut(acc_id.0);
                     if let Some(g) = getter {
                         pair.getter = g;
@@ -622,7 +634,11 @@ impl Heap {
         JsValue::UNDEFINED
     }
 
-    pub fn lookup_property_entry(&self, obj_id: ObjectId, key: PropKey) -> Option<(JsValue, PropertyFlags)> {
+    pub fn lookup_property_entry(
+        &self,
+        obj_id: ObjectId,
+        key: PropKey,
+    ) -> Option<(JsValue, PropertyFlags)> {
         let mut cur = Some(obj_id);
         let mut hops = 0usize;
         while let Some(id) = cur {

@@ -63,7 +63,9 @@ fn fn_bigint(
         let s = rt.format_value(prim);
         JsBigInt::parse_str(&s).map_err(VmError::SyntaxError)?
     } else {
-        return Err(VmError::TypeError("Cannot convert value to a BigInt".into()));
+        return Err(VmError::TypeError(
+            "Cannot convert value to a BigInt".into(),
+        ));
     };
     Ok(rt.alloc_bigint_value(bi))
 }
@@ -76,7 +78,9 @@ fn static_as_int_n(
 ) -> Result<JsValue, VmError> {
     let bits_f = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(VmError::RangeError("Invalid bit width for BigInt.asIntN".into()));
+        return Err(VmError::RangeError(
+            "Invalid bit width for BigInt.asIntN".into(),
+        ));
     }
     let Some(bi_id) = args.get(1).copied().and_then(|v| v.as_bigint()) else {
         return Err(VmError::TypeError("BigInt.asIntN requires a BigInt".into()));
@@ -93,10 +97,14 @@ fn static_as_uint_n(
 ) -> Result<JsValue, VmError> {
     let bits_f = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !bits_f.is_finite() || bits_f < 0.0 {
-        return Err(VmError::RangeError("Invalid bit width for BigInt.asUintN".into()));
+        return Err(VmError::RangeError(
+            "Invalid bit width for BigInt.asUintN".into(),
+        ));
     }
     let Some(bi_id) = args.get(1).copied().and_then(|v| v.as_bigint()) else {
-        return Err(VmError::TypeError("BigInt.asUintN requires a BigInt".into()));
+        return Err(VmError::TypeError(
+            "BigInt.asUintN requires a BigInt".into(),
+        ));
     };
     let out = rt.heap.bigints.get(bi_id.0).as_uint_n(bits_f as usize);
     Ok(rt.alloc_bigint_value(out))
@@ -109,7 +117,9 @@ fn proto_to_string(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(bi_id) = this.as_bigint() else {
-        return Err(VmError::TypeError("BigInt.prototype.toString requires a BigInt".into()));
+        return Err(VmError::TypeError(
+            "BigInt.prototype.toString requires a BigInt".into(),
+        ));
     };
     let radix = args
         .first()
@@ -117,7 +127,9 @@ fn proto_to_string(
         .map(|v| v.to_number_lossy() as i32)
         .unwrap_or(10);
     if !(2..=36).contains(&radix) {
-        return Err(VmError::RangeError("toString() radix argument must be between 2 and 36".into()));
+        return Err(VmError::RangeError(
+            "toString() radix argument must be between 2 and 36".into(),
+        ));
     }
     let s = rt
         .heap
@@ -137,6 +149,8 @@ fn proto_value_of(
     if this.is_bigint() {
         Ok(this)
     } else {
-        Err(VmError::TypeError("BigInt.prototype.valueOf requires a BigInt".into()))
+        Err(VmError::TypeError(
+            "BigInt.prototype.valueOf requires a BigInt".into(),
+        ))
     }
 }

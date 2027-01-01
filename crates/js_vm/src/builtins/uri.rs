@@ -82,7 +82,10 @@ fn encode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = args.first().map(|&v| rt.format_value(v)).unwrap_or_else(|| "undefined".into());
+    let s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
     Ok(rt.alloc_string_value(&percent_encode(&s, false)))
 }
 
@@ -92,7 +95,10 @@ fn decode_uri_component(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = args.first().map(|&v| rt.format_value(v)).unwrap_or_else(|| "undefined".into());
+    let s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
     let decoded = percent_decode(&s, false)?;
     Ok(rt.alloc_string_value(&decoded))
 }
@@ -103,7 +109,10 @@ fn encode_uri(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = args.first().map(|&v| rt.format_value(v)).unwrap_or_else(|| "undefined".into());
+    let s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
     Ok(rt.alloc_string_value(&percent_encode(&s, true)))
 }
 
@@ -113,7 +122,10 @@ fn decode_uri(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = args.first().map(|&v| rt.format_value(v)).unwrap_or_else(|| "undefined".into());
+    let s = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_else(|| "undefined".into());
     let decoded = percent_decode(&s, true)?;
     Ok(rt.alloc_string_value(&decoded))
 }

@@ -128,7 +128,8 @@ fn tagged_templates_raw_and_string_raw() {
 
         [t1, t2, r1, r2, cookedHex].join("|");
     "#;
-    let expected = "3:line1\nline2 :line1\\nline2 :true:true:10:20|TAG=val(7)|a\\nb\\tc3d|x1y2z|ABC";
+    let expected =
+        "3:line1\nline2 :line1\\nline2 :true:true:10:20|TAG=val(7)|a\\nb\\tc3d|x1y2z|ABC";
     assert_eq!(eval(src, false), expected);
     assert_eq!(eval(src, true), expected);
 }

@@ -639,7 +639,10 @@ pub fn format_report_text(report: &SuiteReport) -> String {
             } else {
                 (st.passed as f64 / st.total as f64) * 100.0
             };
-            out.push_str(&format!("  {dir:<40} {}/{} ({pct:.1}%)\n", st.passed, st.total));
+            out.push_str(&format!(
+                "  {dir:<40} {}/{} ({pct:.1}%)\n",
+                st.passed, st.total
+            ));
         }
     }
 
@@ -800,11 +803,7 @@ Promise.resolve(42).then((v) => {
         )
         .unwrap();
 
-        fs::write(
-            dir.join("helper_FIXTURE.js"),
-            "export const answer = 42;\n",
-        )
-        .unwrap();
+        fs::write(dir.join("helper_FIXTURE.js"), "export const answer = 42;\n").unwrap();
 
         fs::write(
             dir.join("mod_ok.js"),

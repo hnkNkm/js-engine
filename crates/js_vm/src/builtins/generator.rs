@@ -41,14 +41,18 @@ fn gen_self_iterator(
 
 fn require_generator(this: JsValue, rt: &Runtime) -> Result<ObjectId, VmError> {
     let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("Method called on incompatible receiver".into()));
+        return Err(VmError::TypeError(
+            "Method called on incompatible receiver".into(),
+        ));
     };
     let ex = rt.heap.objects.get(obj_id.0).exotic;
     if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::Generator(_))
     {
         Ok(obj_id)
     } else {
-        Err(VmError::TypeError("Method called on non-Generator object".into()))
+        Err(VmError::TypeError(
+            "Method called on non-Generator object".into(),
+        ))
     }
 }
 

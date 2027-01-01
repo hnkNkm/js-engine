@@ -9,26 +9,11 @@ pub enum TokenKind {
     Number(f64),
     BigInt(AtomId),
     String(AtomId),
-    RegExp {
-        pattern: AtomId,
-        flags: AtomId,
-    },
-    TemplateNoSub {
-        cooked: AtomId,
-        raw: AtomId,
-    },
-    TemplateHead {
-        cooked: AtomId,
-        raw: AtomId,
-    },
-    TemplateMiddle {
-        cooked: AtomId,
-        raw: AtomId,
-    },
-    TemplateTail {
-        cooked: AtomId,
-        raw: AtomId,
-    },
+    RegExp { pattern: AtomId, flags: AtomId },
+    TemplateNoSub { cooked: AtomId, raw: AtomId },
+    TemplateHead { cooked: AtomId, raw: AtomId },
+    TemplateMiddle { cooked: AtomId, raw: AtomId },
+    TemplateTail { cooked: AtomId, raw: AtomId },
 
     // Keywords
     Let,

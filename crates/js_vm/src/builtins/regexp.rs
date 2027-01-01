@@ -61,9 +61,12 @@ pub fn alloc_regexp(
     let g_atom = rt.atoms.intern("global");
     let i_atom = rt.atoms.intern("ignoreCase");
     let m_atom = rt.atoms.intern("multiline");
-    rt.heap.set_own_property(obj, g_atom, JsValue::from_bool(global));
-    rt.heap.set_own_property(obj, i_atom, JsValue::from_bool(ignore_case));
-    rt.heap.set_own_property(obj, m_atom, JsValue::from_bool(multiline));
+    rt.heap
+        .set_own_property(obj, g_atom, JsValue::from_bool(global));
+    rt.heap
+        .set_own_property(obj, i_atom, JsValue::from_bool(ignore_case));
+    rt.heap
+        .set_own_property(obj, m_atom, JsValue::from_bool(multiline));
     rt.pop_roots(root_mark);
     Ok(obj)
 }
@@ -107,9 +110,14 @@ fn proto_test(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some((obj_id, re)) = get_compiled_regexp(rt, this) else {
-        return Err(VmError::TypeError("RegExp.prototype.test called on non-RegExp".into()));
+        return Err(VmError::TypeError(
+            "RegExp.prototype.test called on non-RegExp".into(),
+        ));
     };
-    let input = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let input = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let start = if re.global || re.sticky {
         rt.heap
             .get_property(obj_id, AtomId::LAST_INDEX)
@@ -149,9 +157,14 @@ fn proto_exec(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some((obj_id, re)) = get_compiled_regexp(rt, this) else {
-        return Err(VmError::TypeError("RegExp.prototype.exec called on non-RegExp".into()));
+        return Err(VmError::TypeError(
+            "RegExp.prototype.exec called on non-RegExp".into(),
+        ));
     };
-    let input = args.first().map(|&v| rt.format_value(v)).unwrap_or_default();
+    let input = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
     let start = if re.global || re.sticky {
         rt.heap
             .get_property(obj_id, AtomId::LAST_INDEX)
@@ -217,7 +230,9 @@ fn proto_to_string(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some((_, re)) = get_compiled_regexp(rt, this) else {
-        return Err(VmError::TypeError("RegExp.prototype.toString called on non-RegExp".into()));
+        return Err(VmError::TypeError(
+            "RegExp.prototype.toString called on non-RegExp".into(),
+        ));
     };
     let s = format!("/{}/{}", re.pattern, re.flags);
     Ok(rt.alloc_string_value(&s))

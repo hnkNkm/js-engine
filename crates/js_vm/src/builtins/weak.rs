@@ -11,7 +11,12 @@ use crate::vm::Runtime;
 pub fn install(rt: &mut Runtime, realm: RealmId) {
     let (obj_proto, wm_proto, ws_proto, wr_proto) = {
         let r = &rt.realms[realm.0 as usize];
-        (r.object_proto, r.weak_map_proto, r.weak_set_proto, r.weak_ref_proto)
+        (
+            r.object_proto,
+            r.weak_map_proto,
+            r.weak_set_proto,
+            r.weak_ref_proto,
+        )
     };
 
     // WeakMap
@@ -66,25 +71,33 @@ fn require_object_key(val: JsValue) -> Result<ObjectId, VmError> {
 
 fn wm_exotic(rt: &Runtime, this: JsValue) -> Result<u32, VmError> {
     let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("WeakMap method called on non-WeakMap".into()));
+        return Err(VmError::TypeError(
+            "WeakMap method called on non-WeakMap".into(),
+        ));
     };
     let ex = rt.heap.objects.get(obj_id.0).exotic;
     if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::WeakMap(_)) {
         Ok(ex)
     } else {
-        Err(VmError::TypeError("WeakMap method called on non-WeakMap".into()))
+        Err(VmError::TypeError(
+            "WeakMap method called on non-WeakMap".into(),
+        ))
     }
 }
 
 fn ws_exotic(rt: &Runtime, this: JsValue) -> Result<u32, VmError> {
     let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("WeakSet method called on non-WeakSet".into()));
+        return Err(VmError::TypeError(
+            "WeakSet method called on non-WeakSet".into(),
+        ));
     };
     let ex = rt.heap.objects.get(obj_id.0).exotic;
     if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::WeakSet(_)) {
         Ok(ex)
     } else {
-        Err(VmError::TypeError("WeakSet method called on non-WeakSet".into()))
+        Err(VmError::TypeError(
+            "WeakSet method called on non-WeakSet".into(),
+        ))
     }
 }
 
@@ -129,7 +142,12 @@ fn ctor_weak_map(
     Ok(wm_val)
 }
 
-fn wm_get(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn wm_get(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
     let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
         return Ok(JsValue::UNDEFINED);
@@ -144,7 +162,12 @@ fn wm_get(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
     Ok(JsValue::UNDEFINED)
 }
 
-fn wm_set(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn wm_set(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
     let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
@@ -159,7 +182,12 @@ fn wm_set(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
     Ok(this)
 }
 
-fn wm_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn wm_has(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
     let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
         return Ok(JsValue::FALSE);
@@ -171,7 +199,12 @@ fn wm_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
     Ok(JsValue::from_bool(found))
 }
 
-fn wm_delete(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn wm_delete(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
     let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
         return Ok(JsValue::FALSE);
@@ -226,7 +259,12 @@ fn ctor_weak_set(
     Ok(ws_val)
 }
 
-fn ws_add(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ws_add(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
     let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     if let ExoticData::WeakSet(keys) = rt.heap.exotics.get_mut(ex) {
@@ -237,7 +275,12 @@ fn ws_add(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
     Ok(this)
 }
 
-fn ws_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ws_has(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
     let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
         return Ok(JsValue::FALSE);
@@ -249,7 +292,12 @@ fn ws_has(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Res
     Ok(JsValue::from_bool(found))
 }
 
-fn ws_delete(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> Result<JsValue, VmError> {
+fn ws_delete(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
     let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
         return Ok(JsValue::FALSE);
@@ -289,15 +337,21 @@ fn wr_deref(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into()));
+        return Err(VmError::TypeError(
+            "WeakRef.prototype.deref called on non-WeakRef".into(),
+        ));
     };
     let ex = rt.heap.objects.get(obj_id.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {
-        return Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into()));
+        return Err(VmError::TypeError(
+            "WeakRef.prototype.deref called on non-WeakRef".into(),
+        ));
     }
     match *rt.heap.exotics.get(ex) {
         ExoticData::WeakRef(Some(target)) => Ok(JsValue::from_object(target)),
         ExoticData::WeakRef(None) => Ok(JsValue::UNDEFINED),
-        _ => Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into())),
+        _ => Err(VmError::TypeError(
+            "WeakRef.prototype.deref called on non-WeakRef".into(),
+        )),
     }
 }

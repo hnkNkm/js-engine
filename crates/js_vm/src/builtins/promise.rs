@@ -143,7 +143,13 @@ fn schedule_reactions(
                 on_reject,
                 target,
             } => {
-                rt.enqueue_microtask_reaction(on_fulfill, on_reject, target, settled_val, is_reject);
+                rt.enqueue_microtask_reaction(
+                    on_fulfill,
+                    on_reject,
+                    target,
+                    settled_val,
+                    is_reject,
+                );
             }
             PromiseReaction::ResumeAsync { frame_id } => {
                 rt.enqueue_async_resume(frame_id, settled_val, is_reject);
@@ -180,9 +186,7 @@ fn make_resolver_pair(rt: &mut Runtime, realm: RealmId, promise: ObjectId) -> (J
     let res_fn = rt
         .heap
         .register_native_fn(AtomId::RESOLVE, internal_resolve);
-    let rej_fn = rt
-        .heap
-        .register_native_fn(AtomId::REJECT, internal_reject);
+    let rej_fn = rt.heap.register_native_fn(AtomId::REJECT, internal_reject);
     let rb = rt.heap.ensure_native_backing_object(res_fn, proto);
     let jb = rt.heap.ensure_native_backing_object(rej_fn, proto);
     rt.heap
@@ -224,7 +228,9 @@ fn ctor_promise(
 ) -> Result<JsValue, VmError> {
     let executor = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !executor.is_function() {
-        return Err(VmError::TypeError("Promise resolver must be a function".into()));
+        return Err(VmError::TypeError(
+            "Promise resolver must be a function".into(),
+        ));
     }
     let _ = make_resolver_pair;
     let promise = alloc_promise(rt, realm);
@@ -238,7 +244,12 @@ fn ctor_promise(
     rt.push_root(resolve_fn);
     rt.push_root(reject_fn);
 
-    let res = rt.call_value(realm, executor, JsValue::UNDEFINED, &[resolve_fn, reject_fn]);
+    let res = rt.call_value(
+        realm,
+        executor,
+        JsValue::UNDEFINED,
+        &[resolve_fn, reject_fn],
+    );
     rt.pop_roots(root_mark);
     if let Err(err) = res {
         let reason = rt.vm_error_to_thrown_public(realm, err)?;
@@ -303,7 +314,9 @@ fn static_all(
         rt.push_root(item);
     }
     let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt.heap.alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
+    let remaining_obj = rt
+        .heap
+        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
     rt.heap.set_own_property(
         remaining_obj,
         AtomId::VALUE,
@@ -365,7 +378,9 @@ fn static_all_settled(
         rt.push_root(item);
     }
     let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt.heap.alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
+    let remaining_obj = rt
+        .heap
+        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
     rt.heap.set_own_property(
         remaining_obj,
         AtomId::VALUE,
@@ -434,7 +449,9 @@ fn static_any(
         rt.push_root(item);
     }
     let errors = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt.heap.alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
+    let remaining_obj = rt
+        .heap
+        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
     rt.heap.set_own_property(
         remaining_obj,
         AtomId::VALUE,
@@ -579,7 +596,9 @@ fn proto_then(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let Some(p_id) = is_promise(rt, this) else {
-        return Err(VmError::TypeError("Promise.prototype.then called on non-promise".into()));
+        return Err(VmError::TypeError(
+            "Promise.prototype.then called on non-promise".into(),
+        ));
     };
     let on_fulfill = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_reject = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
@@ -617,7 +636,9 @@ fn proto_finally(
         return proto_then(rt, realm, this, &[JsValue::UNDEFINED, JsValue::UNDEFINED]);
     }
     let Some(p_id) = is_promise(rt, this) else {
-        return Err(VmError::TypeError("Promise.prototype.finally called on non-promise".into()));
+        return Err(VmError::TypeError(
+            "Promise.prototype.finally called on non-promise".into(),
+        ));
     };
     let child = alloc_promise(rt, realm);
     let (fulfill_wrap, reject_wrap) = rt.alloc_promise_finally_wrappers(on_finally, child);

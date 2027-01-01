@@ -19,7 +19,11 @@ pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeCh
     let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
 
     let script_result_reg = ctx.alloc_reg(Span::DUMMY)?;
-    ctx.emit(Instruction::abx(OpCode::LoadUndefined, script_result_reg, 0));
+    ctx.emit(Instruction::abx(
+        OpCode::LoadUndefined,
+        script_result_reg,
+        0,
+    ));
     ctx.last_script_value_reg = Some(script_result_reg);
 
     ctx.hoist_statements(&program.body, arena, &mut builder, true)?;
@@ -457,7 +461,9 @@ impl FnCompiler {
                             self.declare_local(local, true, stmt.span)?;
                         }
                     }
-                    StmtKind::ExportNamed { decl: Some(d_id), .. } => {
+                    StmtKind::ExportNamed {
+                        decl: Some(d_id), ..
+                    } => {
                         let inner = arena.stmt(*d_id);
                         match &inner.kind {
                             StmtKind::VarDecl { kind, decls }
@@ -524,7 +530,9 @@ impl FnCompiler {
                         self.declare_local(name, false, data.span)?;
                     }
                 }
-                StmtKind::ExportNamed { decl: Some(d_id), .. } if !is_script => {
+                StmtKind::ExportNamed {
+                    decl: Some(d_id), ..
+                } if !is_script => {
                     if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
                         let name = data.name.expect("function decl must have name");
                         self.declare_local(name, false, data.span)?;
@@ -544,7 +552,9 @@ impl FnCompiler {
                         let nested_idx = self.add_nested_proto(proto_id, data.span)?;
                         self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
                     }
-                    StmtKind::ExportNamed { decl: Some(d_id), .. } => {
+                    StmtKind::ExportNamed {
+                        decl: Some(d_id), ..
+                    } => {
                         if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
                             let name = data.name.expect("function decl must have name");
                             let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
@@ -801,7 +811,11 @@ impl FnCompiler {
                     let one_reg = self.alloc_temp(span)?;
                     let item_reg = self.alloc_temp(span)?;
                     self.emit(Instruction::abc(OpCode::NewArray, rest_arr, 0, 0));
-                    self.emit(Instruction::asbx(OpCode::LoadSmi, idx_reg, elems.len() as i16));
+                    self.emit(Instruction::asbx(
+                        OpCode::LoadSmi,
+                        idx_reg,
+                        elems.len() as i16,
+                    ));
                     let len_atom = self.add_const(Constant::Atom(AtomId::LENGTH), span)?;
                     let ic = self.alloc_ic_slot(span)?;
                     self.emit(Instruction::abc(OpCode::GetProp, len_reg, src_reg, 0));
@@ -810,7 +824,12 @@ impl FnCompiler {
                     let loop_start = self.code.len();
                     self.emit(Instruction::abc(OpCode::Lt, cond_reg, idx_reg, len_reg));
                     let exit = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
-                    self.emit(Instruction::abc(OpCode::GetElem, item_reg, src_reg, idx_reg));
+                    self.emit(Instruction::abc(
+                        OpCode::GetElem,
+                        item_reg,
+                        src_reg,
+                        idx_reg,
+                    ));
                     self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, item_reg, 1));
                     self.emit(Instruction::abc(OpCode::Add, idx_reg, idx_reg, one_reg));
                     let back = self.emit_jump(OpCode::Jump, 0);
@@ -928,7 +947,12 @@ impl FnCompiler {
                 }
                 PropKeyKind::Computed(expr_id) => {
                     self.compile_expr(*expr_id, key_reg, arena, builder)?;
-                    self.emit(Instruction::abc(OpCode::SetElem, target_reg, key_reg, val_reg));
+                    self.emit(Instruction::abc(
+                        OpCode::SetElem,
+                        target_reg,
+                        key_reg,
+                        val_reg,
+                    ));
                 }
             }
         }
@@ -1117,14 +1141,18 @@ impl FnCompiler {
         } else {
             let parent =
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
-            let mut default_ctor =
-                FnCompiler::new(data.name, 0, false, false, false, Some(parent));
+            let mut default_ctor = FnCompiler::new(data.name, 0, false, false, false, Some(parent));
             let res = (|| -> Result<(), CompileError> {
                 if data.super_class.is_some() {
                     let args_reg = default_ctor.alloc_temp(data.span)?;
                     let ret_reg = default_ctor.alloc_temp(data.span)?;
                     default_ctor.emit(Instruction::abc(OpCode::RestArgs, args_reg, 0, 0));
-                    default_ctor.emit(Instruction::abc(OpCode::SuperConstruct, ret_reg, args_reg, 0));
+                    default_ctor.emit(Instruction::abc(
+                        OpCode::SuperConstruct,
+                        ret_reg,
+                        args_reg,
+                        0,
+                    ));
                 }
                 if !instance_fields.is_empty() {
                     let saved = default_ctor.next_reg;
@@ -1150,7 +1178,12 @@ impl FnCompiler {
         if let Some(super_expr) = data.super_class {
             let super_reg = self.alloc_temp(data.span)?;
             self.compile_expr(super_expr, super_reg, arena, builder)?;
-            self.emit(Instruction::abc(OpCode::SetClassProto, ctor_reg, super_reg, 0));
+            self.emit(Instruction::abc(
+                OpCode::SetClassProto,
+                ctor_reg,
+                super_reg,
+                0,
+            ));
             self.next_reg = super_reg;
         }
 
@@ -1209,8 +1242,7 @@ impl FnCompiler {
         if !data.static_items.is_empty() {
             let parent =
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
-            let mut static_init =
-                FnCompiler::new(None, 0, false, false, false, Some(parent));
+            let mut static_init = FnCompiler::new(None, 0, false, false, false, Some(parent));
             let res = (|| -> Result<(), CompileError> {
                 let this_reg = static_init.alloc_temp(data.span)?;
                 static_init.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
@@ -1254,7 +1286,12 @@ impl FnCompiler {
             let call_dst = self.alloc_temp(data.span)?;
             self.emit(Instruction::abc(OpCode::Move, call_base, ctor_reg, 0));
             self.emit(Instruction::abx(OpCode::Closure, call_base + 1, idx));
-            self.emit(Instruction::abc(OpCode::CallMethod, call_dst, call_base + 1, 0));
+            self.emit(Instruction::abc(
+                OpCode::CallMethod,
+                call_dst,
+                call_base + 1,
+                0,
+            ));
             self.next_reg = call_saved;
         }
 
@@ -1697,7 +1734,11 @@ impl FnCompiler {
                                 self.bind_pattern(
                                     &d.pattern,
                                     tmp,
-                                    Some(if is_const { VarKind::Const } else { VarKind::Let }),
+                                    Some(if is_const {
+                                        VarKind::Const
+                                    } else {
+                                        VarKind::Let
+                                    }),
                                     false,
                                     d.span,
                                     arena,
@@ -1813,7 +1854,12 @@ impl FnCompiler {
                 let exit_jmp = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
 
                 let key_val_reg = self.alloc_temp(stmt.span)?;
-                self.emit(Instruction::abc(OpCode::GetElem, key_val_reg, keys_reg, idx_reg));
+                self.emit(Instruction::abc(
+                    OpCode::GetElem,
+                    key_val_reg,
+                    keys_reg,
+                    idx_reg,
+                ));
                 if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
                     let reg = self.declare_lexical_in_current_scope(
                         *target_name,
@@ -1881,7 +1927,12 @@ impl FnCompiler {
                     continue_jumps: Vec::new(),
                 });
 
-                self.emit(Instruction::abc(OpCode::IteratorNext, val_reg, done_reg, iter_reg));
+                self.emit(Instruction::abc(
+                    OpCode::IteratorNext,
+                    val_reg,
+                    done_reg,
+                    iter_reg,
+                ));
                 let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
 
                 self.begin_scope();
@@ -1893,15 +1944,7 @@ impl FnCompiler {
                         self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
                     }
                 }
-                self.bind_pattern(
-                    target,
-                    val_reg,
-                    *var_kind,
-                    false,
-                    stmt.span,
-                    arena,
-                    builder,
-                )?;
+                self.bind_pattern(target, val_reg, *var_kind, false, stmt.span, arena, builder)?;
                 self.compile_stmt(*body, arena, builder, false)?;
                 self.end_scope();
 
@@ -1935,7 +1978,12 @@ impl FnCompiler {
                 for (i, case) in cases.iter().enumerate() {
                     if let Some(test_expr) = case.test {
                         self.compile_expr(test_expr, test_reg, arena, builder)?;
-                        self.emit(Instruction::abc(OpCode::StrictEq, cmp_reg, disc_reg, test_reg));
+                        self.emit(Instruction::abc(
+                            OpCode::StrictEq,
+                            cmp_reg,
+                            disc_reg,
+                            test_reg,
+                        ));
                         let j = self.emit_jump(OpCode::JumpIfTrue, cmp_reg);
                         case_jumps.push((i, j));
                     } else {
@@ -2124,9 +2172,7 @@ impl FnCompiler {
             }
             StmtKind::Break(label_opt) => {
                 let idx_opt = if let Some(lbl) = label_opt {
-                    self.loops
-                        .iter()
-                        .rposition(|l| l.labels.contains(lbl))
+                    self.loops.iter().rposition(|l| l.labels.contains(lbl))
                 } else {
                     self.loops.iter().rposition(|l| l.allow_unlabeled_break)
                 };
@@ -2317,7 +2363,12 @@ impl FnCompiler {
                     }
                     self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
                     let loop_start = self.code.len();
-                    self.emit(Instruction::abc(OpCode::IteratorNext, val_reg, done_reg, iter_reg));
+                    self.emit(Instruction::abc(
+                        OpCode::IteratorNext,
+                        val_reg,
+                        done_reg,
+                        iter_reg,
+                    ));
                     let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                     self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
                     let back_jmp = self.emit_jump(OpCode::Jump, 0);
@@ -2375,7 +2426,9 @@ impl FnCompiler {
                     self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
                 }
                 UnaryOp::Delete => match arena.expr(*inner).kind.clone() {
-                    ExprKind::MemberProp { object, property, .. } => {
+                    ExprKind::MemberProp {
+                        object, property, ..
+                    } => {
                         let saved = self.next_reg;
                         let obj_reg = self.alloc_temp(span)?;
                         self.compile_expr(object, obj_reg, arena, builder)?;
@@ -2521,7 +2574,12 @@ impl FnCompiler {
                         self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
                         let c = self.add_const(Constant::Atom(property), span)?;
                         self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
-                        self.emit(Instruction::abc(OpCode::GetSuperProp, callee_reg, key_reg, 0));
+                        self.emit(Instruction::abc(
+                            OpCode::GetSuperProp,
+                            callee_reg,
+                            key_reg,
+                            0,
+                        ));
                         self.compile_call_args_array(args, args_arr, span, arena, builder)?;
                         self.emit(Instruction::abc(
                             OpCode::CallMethodSpread,
@@ -2674,7 +2732,12 @@ impl FnCompiler {
                         };
                         let key_reg = self.alloc_temp(span)?;
                         self.compile_expr(index, key_reg, arena, builder)?;
-                        self.emit(Instruction::abc(OpCode::GetElem, callee_reg, obj_reg, key_reg));
+                        self.emit(Instruction::abc(
+                            OpCode::GetElem,
+                            callee_reg,
+                            obj_reg,
+                            key_reg,
+                        ));
                         self.next_reg = callee_reg + 1 + args.len() as u8;
                         let call_opt = if *optional {
                             Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
@@ -2867,7 +2930,12 @@ impl FnCompiler {
                             }
                             PropKeyKind::Computed(k_expr) => {
                                 self.compile_expr(*k_expr, key_reg, arena, builder)?;
-                                self.emit(Instruction::abc(OpCode::SetElem, obj_reg, key_reg, val_reg));
+                                self.emit(Instruction::abc(
+                                    OpCode::SetElem,
+                                    obj_reg,
+                                    key_reg,
+                                    val_reg,
+                                ));
                             }
                         },
                         PropKind::Method => {
@@ -3191,7 +3259,9 @@ impl FnCompiler {
                     self.emit(Instruction::abx(OpCode::SetGlobal, dst, atom_idx));
                 }
             },
-            ExprKind::MemberProp { object, property, .. } => {
+            ExprKind::MemberProp {
+                object, property, ..
+            } => {
                 let saved = self.next_reg;
                 let obj_reg = self.alloc_temp(span)?;
                 let val_reg = self.alloc_temp(span)?;
@@ -3330,7 +3400,9 @@ impl FnCompiler {
                     self.next_reg = saved;
                 }
             },
-            ExprKind::MemberProp { object, property, .. } => {
+            ExprKind::MemberProp {
+                object, property, ..
+            } => {
                 let saved = self.next_reg;
                 let obj_reg = self.alloc_temp(span)?;
                 let old_reg = self.alloc_temp(span)?;

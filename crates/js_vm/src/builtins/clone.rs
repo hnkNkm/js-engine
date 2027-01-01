@@ -148,7 +148,10 @@ fn clone_value(
                 ExoticData::ArrayBuffer(buf_id) => {
                     let bytes = rt.heap.buffers.get(buf_id.0).clone();
                     let (new_obj, new_buf_id) = alloc_buffer_obj(rt, realm, bytes.len());
-                    rt.heap.buffers.get_mut(new_buf_id.0).copy_from_slice(&bytes);
+                    rt.heap
+                        .buffers
+                        .get_mut(new_buf_id.0)
+                        .copy_from_slice(&bytes);
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
                     memo.insert(bits, new_val);
@@ -179,8 +182,7 @@ fn clone_value(
                     byte_length,
                     ..
                 } => {
-                    let (new_buf_obj, new_buf_id) =
-                        clone_buffer_obj(rt, realm, buffer_obj, memo)?;
+                    let (new_buf_obj, new_buf_id) = clone_buffer_obj(rt, realm, buffer_obj, memo)?;
                     let proto = rt.realms[realm.0 as usize].data_view_proto;
                     let new_obj = rt.heap.alloc_object_with_exotic(
                         Some(proto),
