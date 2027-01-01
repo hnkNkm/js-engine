@@ -1,0 +1,223 @@
+# Repository Guidelines
+
+## Project Overview
+
+`js-engine` is a scratch-built, zero-external-dependency JavaScript engine in Rust, intended for embedding in a lightweight custom browser. It is a 7-crate Cargo workspace (`edition = "2021"`, `version = "0.1.0"`, `resolver = "2"`).
+
+Core constraints:
+- **Zero external crates**: all crates depend only on other workspace crates (`Cargo.lock` contains no third-party packages). Use Rust `std` only.
+- **`#![forbid(unsafe_code)]`** in `js_common`, `js_syntax`, `js_bytecode`, `js_vm`, `js_cli`, `js_test262`, and `crates/js_vm/examples/browser_dom.rs`. `unsafe` is allowed only in `crates/js_ffi/src/lib.rs` (C ABI boundary).
+- **Embedder-oriented**: engine core performs no OS I/O/timers; `HostHooks` / `HostObject` inject host behavior. `Runtime` (per thread) and `Realm` (per tab/iframe) are separated.
+- **Single-threaded runtime**: `Rc`/`RefCell` state; no Rust async runtime; JS async uses an explicit microtask queue driven by the embedder.
+
+Capabilities: ES6+ syntax (classes, private fields/methods, destructuring, templates, optional chaining, etc.), ES modules, generators, async/await + Promises, BigInt, scratch PikeVM RegExp, Map/Set/WeakMap/WeakSet/WeakRef, Proxy/Reflect, ArrayBuffer/TypedArray/DataView, structuredClone, and a broad built-in library. `README.md` (Japanese) has the feature matrix; `docs/architecture.md` (Japanese) is the design spec and milestone/wave history.
+
+## Architecture & Data Flow
+
+### Crate dependency graph
+```text
+js_common
+  └── js_syntax
+        └── js_bytecode
+              └── js_vm
+                    ├── js_cli
+                    ├── js_ffi
+                    └── js_test262
+```
+
+### Compilation / execution pipeline
+```text
+UTF-8 source
+  → Lexer::tokenize()                      crates/js_syntax/src/lexer.rs
+  → parse_program()                        crates/js_syntax/src/parser.rs
+  → Program + AstArena                     crates/js_syntax/src/ast.rs
+  → compile_program() / compile_module()   crates/js_bytecode/src/compiler.rs
+  → BytecodeChunk                          crates/js_bytecode/src/chunk.rs
+  → Runtime::execute_chunk() / run_loop()  crates/js_vm/src/vm.rs
+```
+- `Runtime::compile` / `compile_module` parse into a temporary `AstArena`, compile to `BytecodeChunk`, then `AstArena::clear()` (AST is intentionally short-lived).
+- Main `Runtime` entry points: `compile`, `compile_module`, `eval_script`, `eval_module`, `execute_chunk`, `call_value`, `drain_microtasks`, `gc_step`, `collect_garbage`.
+
+### Runtime / Realm and global state
+- `Runtime` (`crates/js_vm/src/vm.rs`) owns `atoms: AtomTable`, `heap: Heap`, `realms: Vec<RealmData>`, `hooks: Box<dyn HostHooks>`, `microtasks: MicrotaskQueue`, `interrupt: InterruptHandle`, register/frame stacks, roots, module stack, and GC phase.
+- `RealmData` (`crates/js_vm/src/embedder.rs`) owns per-realm prototypes, `global_object`, `globals: HashMap<AtomId, JsValue>`, and `module_cache`.
+- **Important**: script globals live in `RealmData.globals`, not on `global_object`. `globalThis` points at the separate `global_object`; built-ins and top-level script declarations are inserted into `globals`, so they are not automatically properties of `globalThis`.
+
+### Value, heap, and object model
+- `JsValue(u64)` (`crates/js_vm/src/value.rs`) is a NaN-boxed value: canonical NaN, inline ASCII SSO strings (1–6 bytes), and tagged 16-bit sub-tag + 32-bit arena ID. Tags include Undefined/Null/Boolean/TDZ/EmptyString/Int32/AtomString/HeapString/Object/Array/Function/NativeFn/HostObject/Symbol/Accessor/BigInt.
+- Strings are 3-tier: inline SSO, interned `AtomString` (`AtomTable`), and heap `JsHeapString` (`EncodedJsString::Latin1` if all code points ≤ U+00FF, else `Utf16`); lengths are UTF-16 code units.
+- `Heap` (`crates/js_vm/src/heap.rs`) uses typed generational arenas (`TypedArena<T>`) for objects, property slots, accessors, exotics, async frames, buffers, arrays, functions, upvalues, strings, bigints, host objects; plus non-GC `native_fns`, `symbols`, `shapes`, `protos`, `feedback`.
+- `ObjectRecord` is exactly 12 bytes (compile-time `assert!`): `shape`, `slots`, `exotic`. Cold metadata (`prototype`, `extensible`, property flags/names) lives on shared `Shape` (`crates/js_vm/src/shape.rs`), with persistent transitions and a 4-way polymorphic inline cache (`FeedbackSlot`). `ExoticData` holds Error/Date/Promise/Generator/RegExp/Map/Set/WeakMap/WeakSet/WeakRef/Proxy/ArrayBuffer/TypedArray/DataView payloads.
+- Arrays (`JsArray`), JS functions (`JsFunction`), native functions (`NativeFnId`), and host objects (`HostObjectId`) are separate `JsValue` tags, not `ObjectId`s. Arrays/functions lazily allocate a backing `ObjectId` for named properties.
+- `NativeFn` is `fn(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>`. Stateful native callbacks use `NativeKind` variants in `Heap::native_fns`.
+
+### Bytecode and VM
+- 32-bit fixed-width `Instruction` with `ABC`, `ABx`, `AsBx` encodings (`crates/js_bytecode/src/isa.rs`). `FunctionProto`/`BytecodeChunk` in `crates/js_bytecode/src/chunk.rs`.
+- **Two-word instructions**: `GetProp`, `SetProp`, `NewRegExp` read a following `Instruction::prop_extra(const_idx, ic_slot)` word and advance `pc` by 2. Compiler emission, VM dispatch, and disassembler must stay in sync.
+- `FunctionProto::nested_protos` are chunk-relative IDs; `Runtime::execute_chunk` patches them by the chunk's base proto ID.
+- Exception handling uses `ExceptionHandler` tables + `try_vm!` in `run_loop`; `VmError::{Interrupted, OutOfMemory}` are uncatchable.
+- Fuel: `DEFAULT_MAX_FUEL = 10_000_000`; decremented on calls/backward jumps via `tick_fuel`. `InterruptHandle` wraps `Arc<AtomicBool>` for cross-thread interruption. Fuel resets only at top-level `execute_chunk` when the frame stack is empty; nested module execution does not reset it.
+- Script vs module compilation: script top-level declarations compile to global stores (`SetGlobal` into `RealmData.globals`); module top-level declarations are local registers; `import`/`export` compile to `ImportModule`/`ExportBinding`/`ImportAsync`. `eval_module` inserts the namespace into `module_cache` before execution for cycles; imported bindings are copied property values (not live bindings).
+
+### GC and async
+- Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping → Idle` via `Runtime::gc_step(work_budget)`; `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces `max_heap_objects` (`VmError::OutOfMemory`). Roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, realm prototypes/globals, microtasks, async/generator frames, and `HostObject::trace`.
+- `Heap::write_barrier` buffers mutations during incremental marking. Ephemeron handling marks `WeakMap` values when keys are live; sweep prunes dead weak keys and clears `WeakRef`.
+- **No Rust async**: JS async is explicit `MicrotaskQueue` jobs (`Call`, `PromiseReaction`, `ResumeAsync`) + `SuspendedAsyncFrame` / `GeneratorState`. Embedders and tests must call `Runtime::drain_microtasks(realm)` to run Promise reactions and async continuations.
+- `HostHooks` (`console_log`, `now_millis`, `load_module`) is injected via `Runtime::new(Box<dyn HostHooks>)`. Built-in implementations: `StdoutHostHooks` (default), `BufferHostHooks` (deterministic tests), `CliHostHooks`, `Test262Hooks`.
+- `HostObject` (`crates/js_vm/src/embedder.rs`): `type_name`, optional `prototype`, `get_prop`, `set_prop`, and mandatory `trace(&self, &mut dyn TraceSink)` for stored JS references. Host objects are held as `Rc<RefCell<dyn HostObject>>`; use `alloc_shared_host_object`, `with_host_object`, `with_host_object_mut`.
+
+### C ABI (`js_ffi`)
+`crates/js_ffi/src/lib.rs` exposes `extern "C"` functions: `js_runtime_new`, `js_runtime_free`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_drain_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`. Pointer validation and `unsafe` are confined here.
+
+## Key Directories
+
+| Path | Purpose |
+|---|---|
+| `crates/js_common/src/` | `Span`/`SourceFile`, `AtomTable` + `AtomId`/`WellKnownAtoms` (`atom.rs`), Latin-1/UTF-16 string encoding (`string_util.rs`). |
+| `crates/js_syntax/src/` | `token.rs`, `lexer.rs` (ASI, templates, regex/division state, private-name mangling), `ast.rs` (flat `AstArena`), `parser.rs` (recursive descent, ES6+/ESM). |
+| `crates/js_bytecode/src/` | `isa.rs` (opcodes, 32-bit instruction), `chunk.rs` (constants/protos/exception handlers), `compiler.rs` (scope/TDZ/upvalue/class/module compiler), `disasm.rs`. |
+| `crates/js_vm/src/` | Core VM: `vm.rs` (`Runtime`, dispatch loop, exceptions, GC, async/generators, property access), `heap.rs`, `shape.rs`, `arena.rs`, `value.rs`, `gc.rs`, `embedder.rs`, `string.rs`, `bigint.rs`, `regexp.rs`, `lib.rs`. |
+| `crates/js_vm/src/builtins/` | One file per built-in family (`object.rs`, `array.rs`, `string.rs`, `number_math.rs`, `promise.rs`, `collections.rs`, `typed_array.rs`, `proxy_reflect.rs`, `weak.rs`, `clone.rs`, etc.); `mod.rs` defines `install_default_builtins` and `define_method` helpers. |
+| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage10_weakref_clone.rs` (49 `#[test]` functions). |
+| `crates/js_vm/examples/browser_dom.rs` | Reference embedder: DOM-like `HostObject`s, prototypes, `instanceof`, events, promises, GC tracing. |
+| `crates/js_cli/src/main.rs` | Standalone CLI/REPL, `CliHostHooks` file module loader, execution flags. |
+| `crates/js_ffi/src/lib.rs` | C ABI (`rlib`/`staticlib`/`cdylib`) + inline ABI tests; sole `unsafe` site. |
+| `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
+| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (57 `.js` files under `built-ins/` and `language/`). |
+| `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
+| `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates, Nix devshell/package, direnv (`use flake`). |
+
+## Development Commands
+
+```sh
+# Enter dev environment (Nix flake; .envrc uses `use flake`)
+nix develop
+# or: direnv allow
+
+# Full CI-parity checks
+cargo test --workspace --all-targets
+cargo run -p js_vm --example browser_dom
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check   # not in CI, but keep default rustfmt clean
+
+# Targeted tests
+cargo test -p js_vm --test integration
+cargo test -p js_vm --test stage10_weakref_clone
+cargo test -p js_test262 --test compliance_suite
+cargo test -p js_ffi
+
+# CLI / REPL (no args = line REPL)
+cargo run -p js_cli -- -e 'console.log([1,2,3].map(x => x * 2).join(","))'
+cargo run -p js_cli -- --dump-bc -e 'const add = (a, b) => a + b; add(20, 22)'
+cargo run -p js_cli -- --gc-stats -e 'console.log("hi")'
+cargo run -p js_cli -- --stress-gc -e 'console.log("hi")'
+cargo run -p js_cli -- path/to/entry.mjs        # .mjs auto-runs as module
+cargo run -p js_cli -- --module path/to/entry.mjs
+
+# Nix package + binary
+nix build
+nix flake check
+./result/bin/js_cli -e 'console.log("hi")'
+
+# Test262 runner (binary exits 0 even on failures; inspect report/JSON)
+cargo run -p js_test262 -- crates/js_test262/tests/cases
+cargo run -p js_test262 -- /path/to/test262/test --limit 500 --skip-feature BigInt --json report.json
+```
+
+CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`, `--gc-stats` (stderr), `--max-fuel <n>`, `-h/--help`; errors exit 1, bad args exit 2.
+`js_test262` flags: `--filter <pattern>`, `--skip-feature <name>` (repeatable), `--limit <n>`, `--max-fuel <n>` (default `2000000`), `--harness-dir <path>`, `--json <path>`, `-h/--help`.
+
+## Code Conventions & Common Patterns
+
+- **Formatting/lint**: default `rustfmt` (no config); CI enforces `cargo clippy --workspace --all-targets -- -D warnings` (rustfmt installed but not checked in CI). Standard Rust naming: `UpperCamelCase` types, `snake_case` functions/fields, `SCREAMING_SNAKE_CASE` constants. Arena handles are `pub struct XId(pub u32)` newtypes (`ObjectId`, `ShapeId`, `RealmId`, etc. in `crates/js_vm/src/arena.rs`). Hot helpers use `#[inline]`. Source comments are mostly English; README/architecture docs are Japanese.
+- **Dependencies/safety**: never add external crates; keep `#![forbid(unsafe_code)]` at crate roots and `browser_dom.rs`; keep `unsafe` only in `js_ffi` with `# Safety` docs.
+- **Error handling**:
+  - Lexer/parser/compiler: `LexError` / `ParseError` / `CompileError` carry `{ message, span }`; `Runtime::compile`/`compile_module` return `Result<_, String>` formatted as `SyntaxError: ... (at start..end)`; `eval_script` maps compile errors to `VmError::SyntaxError`.
+  - Built-ins return `Result<JsValue, VmError>`; use `VmError::TypeError(...)`, `RangeError(...)`, etc. `VmError::Throw(JsValue)` is for already-materialized JS throws; `Interrupted`/`OutOfMemory` must propagate uncatchably. `vm_error_to_thrown_public` converts errors to JS values for manual callback invocation (e.g. Promise combinators).
+  - VM dispatch wraps opcode handlers in `try_vm!`, which converts `VmError` into a thrown JS value and invokes `handle_exception` (matching `ExceptionHandler`, closing upvalues, unwinding frames/async promises/generators).
+- **Built-ins**:
+  - Each family module exposes `pub fn install(rt: &mut Runtime, realm: RealmId)`; register methods with `define_method` / `define_method_atom` (`builtins/mod.rs`). Naming: `install`, `ctor_*`, `proto_*`, `static_*`, `native_*`.
+  - Add stateful callbacks via `NativeKind` in `heap.rs`: update `call_native` and GC root tracing (`scan_roots`/heap tracing).
+  - Install order is centralized in `install_default_builtins` (`builtins/mod.rs`).
+- **GC discipline (critical)**:
+  - Before allocating or calling back into JS while holding `JsValue`s, root them with `let mark = rt.push_root(v); ... rt.pop_roots(mark);` (pop on error paths too).
+  - Call `rt.gc_safepoint()?` before allocations in new built-ins.
+  - Use `rt.write_barrier(...)` / `heap.write_barrier(...)` when mutating already-marked containers or host objects during incremental GC. `set_own_property_key` applies the barrier; `set_own_property_with_flags` does **not**.
+  - `HostObject::trace` must mark every stored `JsValue`/`ObjectId`. Avoid holding a `RefCell` borrow across allocation/JS calls (snapshot references into roots first; see `host_set_prop` in `vm.rs`).
+- **Value/object semantics**:
+  - `JsValue` `PartialEq` is bitwise. Use `Runtime::strict_eq`, `strings_equal`, `abstract_eq` for JS equality; SSO/atom/heap strings can represent equal strings differently.
+  - `JsValue::from_number` canonicalizes NaN and preserves `-0.0`; do not hand-build NaN tag bit patterns.
+  - Private class names are atoms starting with `"\0#"` (lexer mangles `#x` → `"\0#x"`). Filter atoms starting with `'\0'` in every own-key enumeration/serialization path (`Object.keys`, `getOwnPropertyNames`, `Reflect.ownKeys`, `for...in`, `Object.assign`, `JSON.stringify`, `structuredClone`, etc.).
+  - Keep `ObjectRecord` at 12 bytes (compile-time assert); put cold metadata on `Shape` or `ExoticData`.
+  - Shapes, symbols, native function entries, and bytecode protos are not GC-managed and grow monotonically; IDs from freed arena slots panic on access (generation is not encoded in `JsValue`).
+- **Bytecode/compiler/lexer**:
+  - Adding an opcode requires updating `OpCode` enum + `from_u8` + `name` (`isa.rs`), `disasm.rs`, and the `run_loop` match arm (`vm.rs`). Keep two-word property instructions (`GetProp`/`SetProp`/`NewRegExp`) in sync across compiler, VM `pc` handling, and disassembler.
+  - Register/param limits: `u8` registers (≤255), ~250 params, `u16` constant indices and IC slots; compiler returns `CompileError` when exceeded.
+  - Lexer tokenizes whole source first; regex vs division uses stateful `can_start_regex`; templates use `template_braces` stack; ASI uses `Token::had_newline_before` (`eat_semicolon_asi`/`expect_semicolon_asi`); arrow parsing uses speculative backtracking (`try_parse_arrow_function`). AST is flat (`ExprId`/`StmtId` into `AstArena`).
+  - `AtomId` constants live in `js_common/src/atom.rs`; keep `WellKnownAtoms::LIST` aligned with IDs.
+- **Async/state/DI**:
+  - No Rust `async`/`Future` and no global mutable statics. State lives in `Runtime`/`Heap`/`RealmData`/`MicrotaskQueue`; `Runtime` is single-threaded (`Rc`/`RefCell`, not `Send`/`Sync`). Only `InterruptHandle` is cross-thread.
+  - Host behavior is injected via `HostHooks`; core `js_vm` does not perform file I/O or module resolution itself. Embedders must drive `drain_microtasks` and `gc_step` between turns.
+  - Callers embedding `js_vm` must call `drain_microtasks(realm)` after `eval_script` when Promises/async are involved, and `gc_step`/`collect_garbage` as needed.
+
+## Important Files
+
+| File | Role |
+|---|---|
+| `Cargo.toml`, `Cargo.lock` | Workspace members, edition 2021, version 0.1.0, license; zero external crates. |
+| `README.md` | Japanese overview, workspace table, embedding example, commands, ECMAScript feature matrix. |
+| `docs/architecture.md` | Japanese normative design spec (NaN boxing, heap/GC, VM, embedder/C ABI, milestones/waves). |
+| `flake.nix`, `flake.lock`, `.envrc` | Nix devshell (`rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, rust-src), package (`js_cli`), direnv. |
+| `.github/workflows/ci.yml` | CI: workspace tests, `browser_dom` example, clippy `-D warnings`, `nix flake check`, `nix build`. |
+| `crates/js_common/src/atom.rs` | `AtomId` constants, `WellKnownAtoms`, `AtomTable` interning. |
+| `crates/js_syntax/src/lexer.rs` | Lexer: ASI newline tracking, regex/division state, template brace stack, private-name mangling. |
+| `crates/js_syntax/src/parser.rs` | Recursive-descent parser (ES6+/ESM), ASI helpers, arrow backtracking. |
+| `crates/js_syntax/src/ast.rs` | Flat `AstArena`, `ExprKind`, `StmtKind`, class/function/module AST. |
+| `crates/js_bytecode/src/isa.rs` | `OpCode` and 32-bit `Instruction` encoding/decoding (`prop_extra`). |
+| `crates/js_bytecode/src/compiler.rs` | `compile_program`/`compile_module`; scopes, TDZ, upvalues, classes, modules. |
+| `crates/js_vm/src/vm.rs` | `Runtime`, compile/eval, `run_loop`, exceptions, GC stepping, async/generators, property access. |
+| `crates/js_vm/src/heap.rs` | `Heap`, typed arenas, `ObjectRecord`, `ExoticData`, `NativeKind`, write barrier. |
+| `crates/js_vm/src/shape.rs` | `PropKey`, `PropertyFlags`, `ShapeTree`, 4-way PIC `FeedbackSlot`. |
+| `crates/js_vm/src/value.rs` | `JsValue` NaN boxing, SSO, tags. |
+| `crates/js_vm/src/gc.rs` | `GcNode`, `TraceSink`, `Tracer`. |
+| `crates/js_vm/src/embedder.rs` | `VmError`, `InterruptHandle`, `HostHooks`, `HostObject`, `RealmData`, `MicrotaskQueue`. |
+| `crates/js_vm/src/builtins/mod.rs` | `install_default_builtins`, `define_method` helpers, `console.log`. |
+| `crates/js_vm/examples/browser_dom.rs` | Reference browser embedding: DOM `HostObject`s, events, promises, GC tracing. |
+| `crates/js_cli/src/main.rs` | CLI/REPL entry point and `CliHostHooks` module loader. |
+| `crates/js_ffi/src/lib.rs` | C ABI boundary and inline ABI tests (only `unsafe`). |
+| `crates/js_test262/src/lib.rs` | Test262 frontmatter parser, assertion prelude, `$262`/`$DONE`, harness resolution, runner/reporting. |
+| `crates/js_test262/src/main.rs` | Test262 CLI. |
+| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 55`). |
+
+## Runtime/Tooling Preferences
+
+- **Runtime**: Rust only; no Node/Bun/Deno or JS build tooling. Cargo workspace, edition 2021, resolver 2.
+- **Toolchain**: no `rust-toolchain.toml` or MSRV pin; CI uses `dtolnay/rust-toolchain@stable` (with clippy/rustfmt). Local dev uses Nix flake from `nixpkgs-unstable` (rustc/cargo/rustfmt/clippy/rust-analyzer + rust-src; `RUST_SRC_PATH`, `RUST_BACKTRACE=1`).
+- **Package manager**: Cargo; `Cargo.lock` (v4, requires Cargo ≥1.78) is committed. **Never add external crates** — zero-dependency policy is a core project constraint.
+- **Nix**: `flake.nix` supports `aarch64-darwin`, `x86_64-darwin`, `aarch64-linux`, `x86_64-linux`; default package `js-engine` (`mainProgram = "js_cli"`); default app `js_cli`; `.envrc` = `use flake`. `target/`, `result`, `result-*`, `.direnv/` are gitignored.
+- **Tooling constraints**: no `rustfmt.toml`/`clippy.toml`/`Makefile`/`justfile`/`scripts/`; `js_ffi` builds `rlib` + `staticlib` + `cdylib`; core crates are `#![forbid(unsafe_code)]`; no Rust async runtime; no coverage tooling.
+
+## Testing & QA
+
+- **Framework**: standard Rust `#[test]` only; no external test crates.
+- **Locations**:
+  - `crates/js_vm/tests/` — 49 integration tests across `integration.rs` and `stage1.rs` … `stage10_weakref_clone.rs` (architecture invariants: NaN boxing, SSO, Shape/PIC, GC, host objects, fuel/interrupt; one file per milestone/wave).
+  - `crates/js_ffi/src/lib.rs` — 2 inline C ABI tests.
+  - `crates/js_test262/src/lib.rs` — 2 inline runner/frontmatter tests (temp dirs under `std::env::temp_dir()`).
+  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (57 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 55`.
+  - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
+  - No tests in `js_common`, `js_syntax`, `js_bytecode`, `js_cli`.
+- **Test conventions**:
+  - Build a runtime with `Runtime::new(Box::new(BufferHostHooks::default()))`; get `rt.default_realm()`; call `rt.eval_script(realm, src, false)`; drain microtasks with `rt.drain_microtasks(realm)`; assert on `rt.format_value(val)`.
+  - For GC-sensitive changes, run both normal and stress-GC modes (`rt.set_stress_gc(true)` / `--stress-gc`); many stage tests do this.
+  - Test262 cases: frontmatter `/*--- ... ---*/` supports `description`, `flags` (`async`, `module`, `onlyStrict`, `raw`), `features`, `includes`, `negative` (`phase`: `parse`/`resolution`/`runtime`). Files ending `_FIXTURE.js` are excluded from collection. If no `harness/` directory exists, the runner injects `BUILTIN_PRELUDE` (`Test262Error`, `assert`, `assert.sameValue`, `assert.notSameValue`, `assert.throws`); tests declaring `includes` without a harness are skipped. `$262` (`gc`, `createRealm`, `global`) and `$DONE` are provided; default per-test fuel is 2,000,000.
+  - `js_test262` CLI always exits 0 even when tests fail/crash; parse the printed report or `--json` output instead of checking exit status.
+- **Coverage**: none configured and no thresholds; do not add coverage tooling.
+- **CI / full gate** (`.github/workflows/ci.yml`): `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix flake check`, `nix build`. CI installs rustfmt but does **not** run `cargo fmt --check`; run `cargo fmt --all -- --check` locally.
+- **Recommended full check before finishing**:
+  ```sh
+  cargo fmt --all -- --check && \
+  cargo test --workspace --all-targets && \
+  cargo run -p js_vm --example browser_dom && \
+  cargo clippy --workspace --all-targets -- -D warnings
+  ```
