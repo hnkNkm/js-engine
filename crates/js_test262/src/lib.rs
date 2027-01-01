@@ -331,6 +331,50 @@ fn install_dollar_262(rt: &mut Runtime, realm: RealmId) {
     rt.define_global_fn(realm, "$DONE", native_done);
 }
 
+fn format_thrown_value(rt: &Runtime, v: JsValue) -> String {
+    if let Some(obj_id) = v.as_object() {
+        let rec = rt.heap.objects.get(obj_id.0);
+        let is_error_exotic = rec.exotic != js_vm::ObjectRecord::NO_EXOTIC
+            && matches!(
+                rt.heap.exotics.get(rec.exotic),
+                js_vm::heap::ExoticData::Error { .. }
+            );
+        if is_error_exotic {
+            return rt.format_value(v);
+        }
+        if let (Some(name_atom), Some(message_atom)) =
+            (rt.atoms.lookup("name"), rt.atoms.lookup("message"))
+        {
+            let name = rt.heap.get_property(obj_id, name_atom);
+            let message = rt.heap.get_property(obj_id, message_atom);
+            if !name.is_undefined() || !message.is_undefined() {
+                let name_s = if name.is_undefined() {
+                    "Error".to_string()
+                } else {
+                    rt.format_value(name)
+                };
+                let msg_s = if message.is_undefined() {
+                    String::new()
+                } else {
+                    rt.format_value(message)
+                };
+                if msg_s.is_empty() {
+                    return name_s;
+                }
+                return format!("{name_s}: {msg_s}");
+            }
+        }
+    }
+    rt.format_value(v)
+}
+
+fn format_vm_error_detail(rt: &Runtime, err: &VmError) -> String {
+    match err {
+        VmError::Throw(v) => format_thrown_value(rt, *v),
+        _ => err.to_string(),
+    }
+}
+
 fn extract_error_name(rt: &Runtime, err: &VmError) -> String {
     match err {
         VmError::SyntaxError(_) => "SyntaxError".into(),
@@ -413,7 +457,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
                     if let Ok(code) = fs::read_to_string(&p) {
                         if let Err(e) = rt.eval_script(realm, &code, false) {
                             return (
-                                Outcome::Failed(format!("harness {default_inc} failed: {e}")),
+                                Outcome::Failed(format!(
+                                    "harness {default_inc} failed: {}",
+                                    format_vm_error_detail(&rt, &e)
+                                )),
                                 features,
                             );
                         }
@@ -426,7 +473,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
                     if let Ok(code) = fs::read_to_string(&p) {
                         if let Err(e) = rt.eval_script(realm, &code, false) {
                             return (
-                                Outcome::Failed(format!("include {inc} failed: {e}")),
+                                Outcome::Failed(format!(
+                                    "include {inc} failed: {}",
+                                    format_vm_error_detail(&rt, &e)
+                                )),
                                 features,
                             );
                         }
@@ -438,7 +488,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
         } else {
             if let Err(e) = rt.eval_script(realm, BUILTIN_PRELUDE, false) {
                 return (
-                    Outcome::Failed(format!("builtin prelude failed: {e}")),
+                    Outcome::Failed(format!(
+                        "builtin prelude failed: {}",
+                        format_vm_error_detail(&rt, &e)
+                    )),
                     features,
                 );
             }
@@ -476,7 +529,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
                 if !called.as_bool().unwrap_or(false) {
                     Outcome::Failed("async test did not call $DONE".into())
                 } else if !err_val.is_undefined() {
-                    Outcome::Failed(format!("$DONE error: {}", rt.format_value(err_val)))
+                    Outcome::Failed(format!(
+                        "$DONE error: {}",
+                        format_thrown_value(&rt, err_val)
+                    ))
                 } else {
                     Outcome::Passed
                 }
@@ -485,7 +541,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
             }
         }
         (None, Err(VmError::Interrupted)) => Outcome::TimedOut,
-        (None, Err(e)) => Outcome::Failed(format!("{}: {e}", extract_error_name(&rt, &e))),
+        (None, Err(e)) => match &e {
+            VmError::Throw(v) => Outcome::Failed(format_thrown_value(&rt, *v)),
+            _ => Outcome::Failed(format!("{}: {e}", extract_error_name(&rt, &e))),
+        },
         (Some(neg), Ok(_)) => Outcome::Failed(format!(
             "expected {:?} {}, but succeeded",
             neg.phase, neg.error_type
@@ -498,9 +557,13 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
             {
                 Outcome::Passed
             } else {
+                let detail = match &e {
+                    VmError::Throw(v) => format_thrown_value(&rt, *v),
+                    _ => format!("{} ({e})", actual_name),
+                };
                 Outcome::Failed(format!(
-                    "expected {} ({:?}), got {} ({e})",
-                    neg.error_type, neg.phase, actual_name
+                    "expected {} ({:?}), got {}",
+                    neg.error_type, neg.phase, detail
                 ))
             }
         }
@@ -885,5 +948,60 @@ assert.sameValue(answer, 42);
             ..SuiteReport::default()
         };
         assert_eq!(mixed.exit_code(), 1);
+    }
+
+    #[test]
+    fn failure_messages_format_thrown_errors() {
+        let dir = make_temp_dir("failure_format");
+        fs::write(dir.join("throw_error.js"), "throw new Error(\"boom\");\n").unwrap();
+        fs::write(dir.join("assert_fail.js"), "assert.sameValue(1, 2);\n").unwrap();
+        fs::write(
+            dir.join("neg_wrong.js"),
+            r#"/*---
+negative:
+  phase: runtime
+  type: TypeError
+---*/
+throw new RangeError("bad range");
+"#,
+        )
+        .unwrap();
+
+        let report = run_suite(&dir, &RunConfig::default());
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(report.failed, 3, "{}", format_report_text(&report));
+        let message_for = |suffix: &str| -> String {
+            report
+                .sample_failures
+                .iter()
+                .find(|(path, _)| path.ends_with(suffix))
+                .map(|(_, msg)| msg.clone())
+                .unwrap_or_else(|| panic!("missing failure for {suffix}"))
+        };
+
+        let error_message = message_for("throw_error.js");
+        assert!(error_message.contains("Error: boom"), "{error_message}");
+        assert!(!error_message.contains("Uncaught"), "{error_message}");
+        assert!(!error_message.contains("Error: Error:"), "{error_message}");
+
+        let assert_message = message_for("assert_fail.js");
+        assert!(assert_message.contains("Test262Error:"), "{assert_message}");
+        assert!(
+            !assert_message.contains("[object Object]"),
+            "{assert_message}"
+        );
+        assert!(!assert_message.contains("Uncaught"), "{assert_message}");
+
+        let negative_message = message_for("neg_wrong.js");
+        assert!(
+            negative_message.contains("expected TypeError"),
+            "{negative_message}"
+        );
+        assert!(
+            negative_message.contains("RangeError: bad range"),
+            "{negative_message}"
+        );
+        assert!(!negative_message.contains("Uncaught"), "{negative_message}");
     }
 }

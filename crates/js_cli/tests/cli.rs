@@ -80,7 +80,42 @@ fn thrown_error_exits_one() {
     let output = run_cli(&["-e", "throw new Error('boom')"]);
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(!stderr_of(&output).is_empty());
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("Error: boom"), "{stderr}");
+    assert!(stderr.contains("Uncaught Error: boom"), "{stderr}");
+    assert!(!stderr.contains("Uncaught Object"), "{stderr}");
+    assert!(!stderr.contains("Uncaught JsValue"), "{stderr}");
+}
+
+#[test]
+fn thrown_string_exits_one() {
+    let output = run_cli(&["-e", "throw 'boom'"]);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("Uncaught boom"), "{stderr}");
+}
+
+#[test]
+fn module_thrown_error_exits_one() {
+    let dir = temp_dir("module_error");
+    let main = write_file(&dir, "main.mjs", "throw new Error('module-boom');\n");
+
+    let output = run_cli(&["--module", main.to_str().unwrap()]);
+    let _ = fs::remove_dir_all(&dir);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("Uncaught Error: module-boom"), "{stderr}");
+}
+
+#[test]
+fn repl_reports_thrown_error() {
+    let output = run_cli_with_stdin(&[], "throw new Error('repl-boom')\n");
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("Uncaught Error: repl-boom"), "{stderr}");
 }
 
 #[test]

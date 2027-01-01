@@ -196,13 +196,13 @@ fn main() {
                 match rt.execute_chunk(realm, chunk) {
                     Ok(val) => {
                         if let Err(e) = rt.drain_microtasks(realm) {
-                            eprintln!("{e}");
+                            eprintln!("{}", rt.format_error(&e));
                         } else if !val.is_undefined() {
                             println!("{}", rt.format_value(val));
                         }
                     }
                     Err(e) => {
-                        eprintln!("{e}");
+                        eprintln!("{}", rt.format_error(&e));
                     }
                 }
             }
@@ -231,11 +231,11 @@ fn run_once(rt: &mut Runtime, realm: RealmId, source: &str, dump_bc: bool) {
         }
     }
     if let Err(e) = rt.execute_chunk(realm, chunk) {
-        eprintln!("{e}");
+        eprintln!("{}", rt.format_error(&e));
         process::exit(1);
     }
     if let Err(e) = rt.drain_microtasks(realm) {
-        eprintln!("{e}");
+        eprintln!("{}", rt.format_error(&e));
         process::exit(1);
     }
 }
@@ -248,11 +248,11 @@ fn run_module(rt: &mut Runtime, realm: RealmId, entry_id: &str, source: &str, du
         }
     }
     if let Err(e) = res {
-        eprintln!("{e}");
+        eprintln!("{}", rt.format_error(&e));
         process::exit(1);
     }
     if let Err(e) = rt.drain_microtasks(realm) {
-        eprintln!("{e}");
+        eprintln!("{}", rt.format_error(&e));
         process::exit(1);
     }
 }

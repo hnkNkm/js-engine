@@ -4382,6 +4382,13 @@ impl Runtime {
             "<accessor>".into()
         }
     }
+
+    pub fn format_error(&self, err: &VmError) -> String {
+        match err {
+            VmError::Throw(v) => format!("Uncaught {}", self.format_value(*v)),
+            _ => err.to_string(),
+        }
+    }
 }
 
 struct TempRootSink<'a>(&'a mut Vec<JsValue>);
@@ -4464,4 +4471,35 @@ fn numeric_mul(lhs: JsValue, rhs: JsValue) -> JsValue {
         return JsValue::from_f64(prod as f64);
     }
     JsValue::from_number(lhs.to_number_lossy() * rhs.to_number_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embedder::BufferHostHooks;
+
+    #[test]
+    fn format_error_formats_thrown_values_and_other_variants() {
+        let mut rt = Runtime::new(Box::new(BufferHostHooks::default()));
+        let realm = rt.default_realm();
+
+        let err = rt
+            .eval_script(realm, "throw new Error('boom')", false)
+            .expect_err("expected thrown error");
+        assert_eq!(rt.format_error(&err), "Uncaught Error: boom");
+
+        let err = rt
+            .eval_script(realm, "throw 'plain'", false)
+            .expect_err("expected thrown string");
+        assert_eq!(rt.format_error(&err), "Uncaught plain");
+
+        assert_eq!(
+            rt.format_error(&VmError::TypeError("bad".into())),
+            "TypeError: bad"
+        );
+        assert_eq!(
+            rt.format_error(&VmError::Interrupted),
+            "Error: execution interrupted"
+        );
+    }
 }
