@@ -11,7 +11,7 @@ fn curated_test262_compliance_suite_passes() {
     assert_eq!(report.crashed, 0, "Test262 panics:\n{summary}");
     assert_eq!(report.timed_out, 0, "Test262 timeouts:\n{summary}");
     assert!(
-        report.passed >= 25,
-        "Expected at least 25 passing Test262 cases:\n{summary}"
+        report.passed >= 55,
+        "Expected at least 55 passing Test262 cases:\n{summary}"
     );
 }

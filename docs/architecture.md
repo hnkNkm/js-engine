@@ -52,7 +52,7 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (28ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (57ケース)
 ```
 
 ---
@@ -113,7 +113,7 @@ pub struct ObjectRecord {
 }
 ```
 
-- `ExoticData` により `Error`, `Date`, `Promise`, `Generator`, `RegExp`, `Map`, `Set`, `WeakMap`, `WeakSet`, `Proxy`, `ArrayBuffer`, `TypedArray`, `DataView` の拡張データをホットパスから分離。
+- `ExoticData` により `Error`, `Date`, `Promise`, `Generator`, `RegExp`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Proxy`, `ArrayBuffer`, `TypedArray`, `DataView` の拡張データをホットパスから分離。
 - `Shape` のキーは `PropKey::{Atom(AtomId), Symbol(SymbolId)}` をサポート。クラス `#private` フィールド/メソッドはレキサ段階で先頭 `'\0'` 付き内部アトム (`"\0#name"`) として管理し、`Object.keys` / `getOwnPropertyNames` / `Reflect.ownKeys` / `for...in` / `Object.assign` / `CopyProps` / `JSON.stringify` から自動隠蔽。
 
 ### 5.3 4-way Polymorphic Inline Cache (PIC)
@@ -182,3 +182,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - **Wave 2**: `ToPrimitive` と Well-known Symbol (`@@toPrimitive`, `@@hasInstance`, `@@isConcatSpreadable`), `Object` 規格メソッド群 (`fromEntries`/`defineProperties`/`seal`/`preventExtensions`/`getOwnPropertyNames`/`getOwnPropertySymbols`), `WeakMap`/`WeakSet` (Ephemeron GC), `Proxy`/`Proxy.revocable`/`Reflect`。
    - **Wave 3**: 任意精度 `BigInt` (`JsValue` `TAG_BIGINT = 0x0037`, 全演算・`asIntN`/`asUintN`), 全11種 `TypedArray` (`Uint8Clamped` / `BigInt64` / `BigUint64` 含む), `DataView` (BE/LE 全20メソッド)。
    - **Wave 4**: Generators (`function*`, `*method()`, `yield`, `yield*`, `.next(v)`/`.return(v)`/`.throw(e)`), 論理代入 (`&&=`/`||=`/`??=`), クラス public / static / `#private` フィールド・メソッド + `#field in obj`, `arguments` (アロー関数継承含む), 動的 `import()`, 同梱 Test262 準拠スイート（28ケース）。
+6. **ECMAScript 規格準拠拡張 Waves 5–7（完了）**:
+   - **Wave 5**: ラベル付き文 (`label:`・`break`/`continue` 時の `finally` 実行), 分割代入式 (配列/オブジェクト/ホール/デフォルト/Rest/メンバーターゲット), タグ付きテンプレートリテラル (`InitTemplateObject`・frozen `cooked`/`raw`・`String.raw`・`\x`/`\u` エスケープ), クラス `static { ... }` 初期化ブロック + `#private` getter/setter, `Array` 名前付きプロパティ/`length`切詰め/`freeze`, `RegExp.exec`/非global `match` の `.index`/`.input`。
+   - **Wave 6**: 汎用 `collect_iterable` 対応, `AggregateError`, `Promise.{allSettled, any, withResolvers, try}`, ES2023 `Array.prototype.{flatMap, findLast, findLastIndex, toReversed, toSorted, toSpliced, with}`, `Object.groupBy`, `Map.groupBy`, ES2025 `Set.prototype.{union, intersection, difference, symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom}`, `String.{fromCodePoint, matchAll}` & 関数 replacer, `Number.{isSafeInteger, toExponential, toPrecision}` & 定数群。
+   - **Wave 7**: `WeakRef` (`deref` & GC自動クリア), `queueMicrotask`, 循環参照/バッファ共有対応 `structuredClone`, 同梱 Test262 準拠スイート拡充（57ケース）。

@@ -1,5 +1,6 @@
 pub mod array;
 pub mod bigint;
+pub mod clone;
 pub mod collections;
 pub mod date;
 pub mod error;
@@ -78,6 +79,7 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
     weak::install(rt, realm);
     proxy_reflect::install(rt, realm);
     typed_array::install(rt, realm);
+    clone::install(rt, realm);
 }
 
 fn native_console_log(

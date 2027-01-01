@@ -79,6 +79,7 @@ pub enum ExoticData {
     Set(SetRecord),
     WeakMap(Vec<(ObjectId, JsValue)>),
     WeakSet(Vec<ObjectId>),
+    WeakRef(Option<ObjectId>),
     Proxy {
         target: JsValue,
         handler: JsValue,

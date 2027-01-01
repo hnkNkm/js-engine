@@ -130,6 +130,7 @@ impl Runtime {
         let set_proto = self.heap.alloc_object(Some(object_proto));
         let weak_map_proto = self.heap.alloc_object(Some(object_proto));
         let weak_set_proto = self.heap.alloc_object(Some(object_proto));
+        let weak_ref_proto = self.heap.alloc_object(Some(object_proto));
         let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_proto = self.heap.alloc_object(Some(object_proto));
         let data_view_proto = self.heap.alloc_object(Some(object_proto));
@@ -160,6 +161,7 @@ impl Runtime {
             set_proto,
             weak_map_proto,
             weak_set_proto,
+            weak_ref_proto,
             array_buffer_proto,
             typed_array_proto,
             data_view_proto,
@@ -1248,6 +1250,7 @@ impl Runtime {
             tracer.mark_object(realm.set_proto);
             tracer.mark_object(realm.weak_map_proto);
             tracer.mark_object(realm.weak_set_proto);
+            tracer.mark_object(realm.weak_ref_proto);
             tracer.mark_object(realm.array_buffer_proto);
             tracer.mark_object(realm.typed_array_proto);
             tracer.mark_object(realm.data_view_proto);
@@ -1510,8 +1513,8 @@ impl Runtime {
                             tracer.mark_value(v);
                         }
                     }
-                    ExoticData::WeakMap(_) | ExoticData::WeakSet(_) => {
-                        // Weak keys are handled by mark_ephemerons() and pruned in sweep_all().
+                    ExoticData::WeakMap(_) | ExoticData::WeakSet(_) | ExoticData::WeakRef(_) => {
+                        // Weak keys/targets are handled by mark_ephemerons() and pruned in sweep_all().
                     }
                     ExoticData::Proxy {
                         target, handler, ..
@@ -1662,9 +1665,15 @@ impl Runtime {
             };
             let is_weak = matches!(
                 self.heap.exotics.get(ex_id),
-                ExoticData::WeakMap(_) | ExoticData::WeakSet(_)
+                ExoticData::WeakMap(_) | ExoticData::WeakSet(_) | ExoticData::WeakRef(_)
             );
             if !is_weak {
+                continue;
+            }
+            if let ExoticData::WeakRef(Some(target)) = self.heap.exotics.get(ex_id) {
+                if dead_obj(&self.heap, *target) {
+                    *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakRef(None);
+                }
                 continue;
             }
             let alive_map: Option<Vec<(ObjectId, JsValue)>> = match self.heap.exotics.get(ex_id) {
@@ -4166,6 +4175,7 @@ impl Runtime {
                     ExoticData::Set(_) => return "[object Set]".into(),
                     ExoticData::WeakMap(_) => return "[object WeakMap]".into(),
                     ExoticData::WeakSet(_) => return "[object WeakSet]".into(),
+                    ExoticData::WeakRef(_) => return "[object WeakRef]".into(),
                     ExoticData::Proxy { .. } => return "[object Object]".into(),
                     ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
                     ExoticData::DataView { .. } => return "[object DataView]".into(),

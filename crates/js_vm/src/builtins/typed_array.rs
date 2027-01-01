@@ -340,7 +340,7 @@ pub fn write_ta_elem(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize, val: J
     }
 }
 
-fn alloc_buffer_obj(rt: &mut Runtime, realm: RealmId, byte_len: usize) -> (ObjectId, BufferId) {
+pub(crate) fn alloc_buffer_obj(rt: &mut Runtime, realm: RealmId, byte_len: usize) -> (ObjectId, BufferId) {
     let buf_id = rt.heap.alloc_buffer(vec![0u8; byte_len]);
     let proto = rt.realms[realm.0 as usize].array_buffer_proto;
     let obj = rt
@@ -355,7 +355,7 @@ fn alloc_buffer_obj(rt: &mut Runtime, realm: RealmId, byte_len: usize) -> (Objec
     (obj, buf_id)
 }
 
-fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
+pub(crate) fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
     let proto = rt.realms[realm.0 as usize].typed_array_proto;
     let obj = rt
         .heap

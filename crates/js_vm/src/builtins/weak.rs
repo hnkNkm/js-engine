@@ -9,9 +9,9 @@ use crate::value::JsValue;
 use crate::vm::Runtime;
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let (obj_proto, wm_proto, ws_proto) = {
+    let (obj_proto, wm_proto, ws_proto, wr_proto) = {
         let r = &rt.realms[realm.0 as usize];
-        (r.object_proto, r.weak_map_proto, r.weak_set_proto)
+        (r.object_proto, r.weak_map_proto, r.weak_set_proto, r.weak_ref_proto)
     };
 
     // WeakMap
@@ -44,6 +44,19 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         PropertyFlags::NON_ENUM_CONST,
     );
     rt.set_global(realm, ws_atom, JsValue::from_native_fn(ws_ctor));
+
+    // WeakRef
+    define_method(rt, wr_proto, "deref", wr_deref);
+    let wr_atom = rt.intern("WeakRef");
+    let wr_ctor = rt.heap.register_native_ctor(wr_atom, ctor_weak_ref);
+    let wr_backing = rt.heap.ensure_native_backing_object(wr_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        wr_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(wr_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, wr_atom, JsValue::from_native_fn(wr_ctor));
 }
 
 fn require_object_key(val: JsValue) -> Result<ObjectId, VmError> {
@@ -253,4 +266,38 @@ fn ws_delete(rt: &mut Runtime, _r: RealmId, this: JsValue, args: &[JsValue]) -> 
         _ => false,
     };
     Ok(JsValue::from_bool(removed))
+}
+
+fn ctor_weak_ref(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let target = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let proto = rt.realms[realm.0 as usize].weak_ref_proto;
+    let obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::WeakRef(Some(target)));
+    Ok(JsValue::from_object(obj))
+}
+
+fn wr_deref(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into()));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex == ObjectRecord::NO_EXOTIC {
+        return Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into()));
+    }
+    match *rt.heap.exotics.get(ex) {
+        ExoticData::WeakRef(Some(target)) => Ok(JsValue::from_object(target)),
+        ExoticData::WeakRef(None) => Ok(JsValue::UNDEFINED),
+        _ => Err(VmError::TypeError("WeakRef.prototype.deref called on non-WeakRef".into())),
+    }
 }
