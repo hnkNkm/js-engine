@@ -98,7 +98,7 @@ nix develop
 cargo test --workspace --all-targets
 cargo run -p js_vm --example browser_dom
 cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check   # not in CI, but keep default rustfmt clean
+cargo fmt --all -- --check   # enforced in CI
 
 # Targeted tests
 cargo test -p js_vm --test integration
@@ -119,22 +119,23 @@ nix build
 nix flake check
 ./result/bin/js_cli -e 'console.log("hi")'
 
-# Test262 runner (binary exits 0 even on failures; inspect report/JSON)
+# Test262 runner (exits 1 on failures/crashes/timeouts; 2 on usage errors)
 cargo run -p js_test262 -- crates/js_test262/tests/cases
 cargo run -p js_test262 -- /path/to/test262/test --limit 500 --skip-feature BigInt --json report.json
 ```
 
 CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`, `--gc-stats` (stderr), `--max-fuel <n>`, `-h/--help`; errors exit 1, bad args exit 2.
-`js_test262` flags: `--filter <pattern>`, `--skip-feature <name>` (repeatable), `--limit <n>`, `--max-fuel <n>` (default `2000000`), `--harness-dir <path>`, `--json <path>`, `-h/--help`.
+`js_test262` flags: `--filter <pattern>`, `--skip-feature <name>` (repeatable), `--limit <n>`, `--max-fuel <n>` (default `2000000`), `--harness-dir <path>`, `--json <path>`, `-h/--help`; exits 1 when failed+crashed+timed_out > 0, 2 on usage errors.
 
 ## Code Conventions & Common Patterns
 
-- **Formatting/lint**: default `rustfmt` (no config); CI enforces `cargo clippy --workspace --all-targets -- -D warnings` (rustfmt installed but not checked in CI). Standard Rust naming: `UpperCamelCase` types, `snake_case` functions/fields, `SCREAMING_SNAKE_CASE` constants. Arena handles are `pub struct XId(pub u32)` newtypes (`ObjectId`, `ShapeId`, `RealmId`, etc. in `crates/js_vm/src/arena.rs`). Hot helpers use `#[inline]`. Source comments are mostly English; README/architecture docs are Japanese.
+- **Formatting/lint**: default `rustfmt` (no config); CI enforces both `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`. Standard Rust naming: `UpperCamelCase` types, `snake_case` functions/fields, `SCREAMING_SNAKE_CASE` constants. Arena handles are `pub struct XId(pub u32)` newtypes (`ObjectId`, `ShapeId`, `RealmId`, etc. in `crates/js_vm/src/arena.rs`). Hot helpers use `#[inline]`. Source comments are mostly English; README/architecture docs are Japanese.
 - **Dependencies/safety**: never add external crates; keep `#![forbid(unsafe_code)]` at crate roots and `browser_dom.rs`; keep `unsafe` only in `js_ffi` with `# Safety` docs.
 - **Error handling**:
   - Lexer/parser/compiler: `LexError` / `ParseError` / `CompileError` carry `{ message, span }`; `Runtime::compile`/`compile_module` return `Result<_, String>` formatted as `SyntaxError: ... (at start..end)`; `eval_script` maps compile errors to `VmError::SyntaxError`.
   - Built-ins return `Result<JsValue, VmError>`; use `VmError::TypeError(...)`, `RangeError(...)`, etc. `VmError::Throw(JsValue)` is for already-materialized JS throws; `Interrupted`/`OutOfMemory` must propagate uncatchably. `vm_error_to_thrown_public` converts errors to JS values for manual callback invocation (e.g. Promise combinators).
   - VM dispatch wraps opcode handlers in `try_vm!`, which converts `VmError` into a thrown JS value and invokes `handle_exception` (matching `ExceptionHandler`, closing upvalues, unwinding frames/async promises/generators).
+  - Host/CLI code should format VM errors via `Runtime::format_error(&err)` so `VmError::Throw` prints the formatted JS value instead of Debug; `js_test262` has `format_thrown_value` for Test262 error-like objects.
 - **Built-ins**:
   - Each family module exposes `pub fn install(rt: &mut Runtime, realm: RealmId)`; register methods with `define_method` / `define_method_atom` (`builtins/mod.rs`). Naming: `install`, `ctor_*`, `proto_*`, `static_*`, `native_*`.
   - Add stateful callbacks via `NativeKind` in `heap.rs`: update `call_native` and GC root tracing (`scan_roots`/heap tracing).
@@ -142,7 +143,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 - **GC discipline (critical)**:
   - Before allocating or calling back into JS while holding `JsValue`s, root them with `let mark = rt.push_root(v); ... rt.pop_roots(mark);` (pop on error paths too).
   - Call `rt.gc_safepoint()?` before allocations in new built-ins.
-  - Use `rt.write_barrier(...)` / `heap.write_barrier(...)` when mutating already-marked containers or host objects during incremental GC. `set_own_property_key` applies the barrier; `set_own_property_with_flags` does **not**.
+  - Use `rt.write_barrier(...)` / `heap.write_barrier(...)` when mutating already-marked containers or host objects during incremental GC. Property helpers (`set_own_property_key`, `set_own_property_with_flags`, `define_accessor`, `set_object_prototype`) and lazy backing-object/prototype allocation apply barriers; direct mutations of arrays/maps/sets/exotics/host objects still require explicit `write_barrier`.
   - `HostObject::trace` must mark every stored `JsValue`/`ObjectId`. Avoid holding a `RefCell` borrow across allocation/JS calls (snapshot references into roots first; see `host_set_prop` in `vm.rs`).
 - **Value/object semantics**:
   - `JsValue` `PartialEq` is bitwise. Use `Runtime::strict_eq`, `strings_equal`, `abstract_eq` for JS equality; SSO/atom/heap strings can represent equal strings differently.
@@ -166,9 +167,10 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 |---|---|
 | `Cargo.toml`, `Cargo.lock` | Workspace members, edition 2021, version 0.1.0, license; zero external crates. |
 | `README.md` | Japanese overview, workspace table, embedding example, commands, ECMAScript feature matrix. |
+| `LICENSE-MIT`, `LICENSE-APACHE` | MIT OR Apache-2.0 dual-license files. |
 | `docs/architecture.md` | Japanese normative design spec (NaN boxing, heap/GC, VM, embedder/C ABI, milestones/waves). |
 | `flake.nix`, `flake.lock`, `.envrc` | Nix devshell (`rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, rust-src), package (`js_cli`), direnv. |
-| `.github/workflows/ci.yml` | CI: workspace tests, `browser_dom` example, clippy `-D warnings`, `nix flake check`, `nix build`. |
+| `.github/workflows/ci.yml` | CI: `cargo fmt --all -- --check`, workspace tests, `browser_dom` example, clippy `-D warnings`, `nix flake check`, `nix build`. |
 | `crates/js_common/src/atom.rs` | `AtomId` constants, `WellKnownAtoms`, `AtomTable` interning. |
 | `crates/js_syntax/src/lexer.rs` | Lexer: ASI newline tracking, regex/division state, template brace stack, private-name mangling. |
 | `crates/js_syntax/src/parser.rs` | Recursive-descent parser (ES6+/ESM), ASI helpers, arrow backtracking. |
@@ -201,19 +203,23 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 
 - **Framework**: standard Rust `#[test]` only; no external test crates.
 - **Locations**:
-  - `crates/js_vm/tests/` — 49 integration tests across `integration.rs` and `stage1.rs` … `stage10_weakref_clone.rs` (architecture invariants: NaN boxing, SSO, Shape/PIC, GC, host objects, fuel/interrupt; one file per milestone/wave).
+  - `crates/js_common/src/{atom.rs,span.rs,string_util.rs}` — inline unit tests (atoms, spans/diagnostics incl. UTF-8 boundary clamping, string encoding).
+  - `crates/js_syntax/src/{lexer.rs,parser.rs}` — inline unit tests (14 tests: lexer/ASI/templates/regex/private names; parser precedence/ASI/arrows/destructuring/modules/classes/errors).
+  - `crates/js_bytecode/src/{isa.rs,compiler.rs}` — inline unit tests (8 tests: ISA encoding, compiler/upvalues/modules/errors, disassembler).
+  - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage10_weakref_clone.rs`; `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations.
+  - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
   - `crates/js_ffi/src/lib.rs` — 2 inline C ABI tests.
-  - `crates/js_test262/src/lib.rs` — 2 inline runner/frontmatter tests (temp dirs under `std::env::temp_dir()`).
+  - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
   - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (57 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 55`.
+  - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.
   - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
-  - No tests in `js_common`, `js_syntax`, `js_bytecode`, `js_cli`.
 - **Test conventions**:
   - Build a runtime with `Runtime::new(Box::new(BufferHostHooks::default()))`; get `rt.default_realm()`; call `rt.eval_script(realm, src, false)`; drain microtasks with `rt.drain_microtasks(realm)`; assert on `rt.format_value(val)`.
   - For GC-sensitive changes, run both normal and stress-GC modes (`rt.set_stress_gc(true)` / `--stress-gc`); many stage tests do this.
   - Test262 cases: frontmatter `/*--- ... ---*/` supports `description`, `flags` (`async`, `module`, `onlyStrict`, `raw`), `features`, `includes`, `negative` (`phase`: `parse`/`resolution`/`runtime`). Files ending `_FIXTURE.js` are excluded from collection. If no `harness/` directory exists, the runner injects `BUILTIN_PRELUDE` (`Test262Error`, `assert`, `assert.sameValue`, `assert.notSameValue`, `assert.throws`); tests declaring `includes` without a harness are skipped. `$262` (`gc`, `createRealm`, `global`) and `$DONE` are provided; default per-test fuel is 2,000,000.
-  - `js_test262` CLI always exits 0 even when tests fail/crash; parse the printed report or `--json` output instead of checking exit status.
+  - `js_test262` CLI exits 1 when `failed + crashed + timed_out > 0` (0 for pass/skip-only/zero tests), 2 on usage errors; still parse the printed report or `--json` output for details.
 - **Coverage**: none configured and no thresholds; do not add coverage tooling.
-- **CI / full gate** (`.github/workflows/ci.yml`): `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix flake check`, `nix build`. CI installs rustfmt but does **not** run `cargo fmt --check`; run `cargo fmt --all -- --check` locally.
+- **CI / full gate** (`.github/workflows/ci.yml`): `cargo fmt --all -- --check`, `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix flake check`, `nix build`. CI enforces both fmt and clippy.
 - **Recommended full check before finishing**:
   ```sh
   cargo fmt --all -- --check && \

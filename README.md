@@ -97,7 +97,8 @@ fn run() -> Result<(), VmError> {
 # 開発シェル（Nix Flake）
 nix develop
 
-# 全テスト・Clippy・DOM組み込みサンプル
+# フォーマット・全テスト・Clippy・DOM組み込みサンプル
+cargo fmt --all -- --check
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p js_vm --example browser_dom
@@ -113,6 +114,8 @@ cargo test -p js_test262 --test compliance_suite
 cargo run -p js_test262 -- /path/to/test262/test/language/statements --limit 500
 cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json report.json
 ```
+
+終了コード: 0 = 成功（skip を含む）、1 = 失敗・クラッシュ・タイムアウト、2 = 引数エラー。
 
 ---
 
