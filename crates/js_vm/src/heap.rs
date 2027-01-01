@@ -532,6 +532,7 @@ impl Heap {
         value: JsValue,
         flags: PropertyFlags,
     ) {
+        self.write_barrier(value);
         let rec = *self.objects.get(obj_id.0);
         let (next_shape, offset) = self.shapes.transition_with_flags(rec.shape, key, flags);
         let slots = self.prop_slots.get_mut(rec.slots.0);
@@ -559,6 +560,12 @@ impl Heap {
                 if let Some(acc_id) =
                     self.prop_slots.get(rec.slots.0).values[entry.offset as usize].as_accessor()
                 {
+                    if let Some(g) = getter {
+                        self.write_barrier(g);
+                    }
+                    if let Some(s) = setter {
+                        self.write_barrier(s);
+                    }
                     let pair = self.accessors.get_mut(acc_id.0);
                     if let Some(g) = getter {
                         pair.getter = g;

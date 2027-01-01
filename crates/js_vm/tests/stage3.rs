@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use js_vm::{HostHooks, Runtime};
+use js_vm::{HostHooks, JsValue, PropertyFlags, Runtime};
 
 struct MemoryModuleHooks {
     logs: Vec<String>,
@@ -308,4 +308,141 @@ fn incremental_gc_write_barriers_and_sweep() {
         )
         .expect("check failed");
     assert_eq!(rt.format_value(check), "1369");
+}
+
+fn step_until_black(rt: &mut Runtime, mut is_black: impl FnMut(&Runtime) -> bool) {
+    for _ in 0..100_000 {
+        if is_black(rt) {
+            return;
+        }
+        assert!(
+            !rt.gc_step(1),
+            "incremental GC completed before target became black"
+        );
+    }
+    panic!("target did not become black during incremental marking");
+}
+
+fn finish_incremental_gc(rt: &mut Runtime) {
+    let mut completed = false;
+    for _ in 0..100_000 {
+        if rt.gc_step(7) {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "incremental GC did not finish");
+    assert!(!rt.heap.incremental_active);
+}
+
+#[test]
+fn incremental_gc_define_property_value_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.holder = { keep: 'init' };", false)
+        .expect("setup failed");
+
+    let holder_id = rt
+        .eval_script(realm, "globalThis.holder", false)
+        .expect("holder lookup failed")
+        .as_object()
+        .expect("holder must be an object");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.objects.color(holder_id.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    let keep_atom = rt.atoms.intern("keep");
+    let survive_atom = rt.atoms.intern("survive");
+    let new_id = rt.heap.alloc_object(None);
+    rt.heap.set_own_property_with_flags(
+        new_id,
+        survive_atom.into(),
+        JsValue::from_int32(123),
+        PropertyFlags::DEFAULT_DATA,
+    );
+    rt.heap.set_own_property_with_flags(
+        holder_id,
+        keep_atom.into(),
+        JsValue::from_object(new_id),
+        PropertyFlags::DEFAULT_DATA,
+    );
+    assert!(
+        rt.heap.incremental_active,
+        "property definition unexpectedly completed incremental GC"
+    );
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.objects.is_live(new_id.0),
+        "value defined via set_own_property_with_flags was swept"
+    );
+    assert_eq!(
+        rt.heap.get_property(holder_id, keep_atom).as_object(),
+        Some(new_id)
+    );
+    let check = rt
+        .eval_script(realm, "globalThis.holder.keep.survive", false)
+        .expect("check failed");
+    assert_eq!(rt.format_value(check), "123");
+}
+
+#[test]
+fn incremental_gc_accessor_update_barrier() {
+    let mut rt = Runtime::new(Box::new(MemoryModuleHooks::new(vec![])));
+    let realm = rt.default_realm();
+    rt.set_stress_gc(false);
+    rt.heap.gc_threshold = usize::MAX;
+
+    rt.eval_script(realm, "globalThis.acc = {};", false)
+        .expect("setup failed");
+
+    let acc_id = rt
+        .eval_script(realm, "globalThis.acc", false)
+        .expect("acc lookup failed")
+        .as_object()
+        .expect("acc must be an object");
+    let x_atom = rt.atoms.intern("x");
+    rt.heap.define_accessor(acc_id, x_atom.into(), None, None);
+
+    let shape = rt.heap.objects.get(acc_id.0).shape;
+    let entry = rt
+        .heap
+        .shapes
+        .lookup_entry(shape, x_atom.into())
+        .expect("missing x property");
+    let slots_id = rt.heap.objects.get(acc_id.0).slots;
+    let stored = rt.heap.prop_slots.get(slots_id.0).values[entry.offset as usize];
+    let accessor_id = stored.as_accessor().expect("x must be an accessor");
+    step_until_black(&mut rt, |rt| {
+        rt.heap.objects.color(acc_id.0) == js_vm::arena::MarkColor::Black
+            && rt.heap.accessors.color(accessor_id.0) == js_vm::arena::MarkColor::Black
+    });
+    assert!(rt.heap.incremental_active);
+
+    let getter_val = rt
+        .eval_script(realm, "(function () { return 'new'; })", false)
+        .expect("getter allocation failed");
+    let getter_id = getter_val.as_function().expect("getter must be a function");
+    rt.heap
+        .define_accessor(acc_id, x_atom.into(), Some(getter_val), None);
+    assert!(
+        rt.heap.incremental_active,
+        "accessor update unexpectedly completed incremental GC"
+    );
+
+    finish_incremental_gc(&mut rt);
+
+    assert!(
+        rt.heap.functions.is_live(getter_id.0),
+        "updated accessor getter was swept"
+    );
+    let check = rt
+        .eval_script(realm, "globalThis.acc.x", false)
+        .expect("check failed");
+    assert_eq!(rt.format_value(check), "new");
 }
