@@ -220,6 +220,125 @@ pub struct JsArray {
     pub elements: Vec<JsValue>,
     pub props: Option<ObjectId>,
     pub frozen: bool,
+    /// Present-hole bitmap for sparse arrays. Empty for dense arrays; when
+    /// non-empty it is kept in lockstep with `elements`.
+    pub holes: Vec<bool>,
+}
+
+impl JsArray {
+    #[inline]
+    pub fn is_hole(&self, idx: usize) -> bool {
+        self.holes.get(idx).copied().unwrap_or(false)
+            && self
+                .elements
+                .get(idx)
+                .is_some_and(|value| value.is_undefined())
+    }
+
+    fn sync_holes(&mut self) {
+        if !self.holes.is_empty() && self.holes.len() < self.elements.len() {
+            self.holes.resize(self.elements.len(), false);
+        }
+    }
+
+    pub fn set_index(&mut self, idx: usize, val: JsValue) {
+        let old_len = self.elements.len();
+        if idx >= old_len {
+            if idx > old_len || !self.holes.is_empty() {
+                if self.holes.is_empty() {
+                    self.holes.resize(old_len, false);
+                } else {
+                    self.sync_holes();
+                }
+                if idx > old_len {
+                    self.holes.resize(idx, true);
+                }
+                self.elements.resize(idx + 1, JsValue::UNDEFINED);
+                self.holes.push(false);
+            } else {
+                self.elements.push(val);
+                return;
+            }
+        } else if !self.holes.is_empty() {
+            self.sync_holes();
+            self.holes[idx] = false;
+        }
+        self.elements[idx] = val;
+    }
+
+    pub fn set_len(&mut self, new_len: usize) {
+        let old_len = self.elements.len();
+        if new_len < old_len {
+            self.elements.truncate(new_len);
+            if !self.holes.is_empty() {
+                self.holes.truncate(new_len);
+            }
+        } else if new_len > old_len {
+            if self.holes.is_empty() {
+                self.holes.resize(old_len, false);
+            } else {
+                self.sync_holes();
+            }
+            self.holes.resize(new_len, true);
+            self.elements.resize(new_len, JsValue::UNDEFINED);
+        }
+    }
+
+    pub fn mark_hole(&mut self, idx: usize) {
+        if idx >= self.elements.len() {
+            return;
+        }
+        if self.holes.is_empty() {
+            self.holes.resize(self.elements.len(), false);
+        } else {
+            self.sync_holes();
+        }
+        self.holes[idx] = true;
+        self.elements[idx] = JsValue::UNDEFINED;
+    }
+
+    pub fn push_present(&mut self, val: JsValue) {
+        self.sync_holes();
+        if !self.holes.is_empty() {
+            self.holes.push(false);
+        }
+        self.elements.push(val);
+    }
+
+    pub fn push_hole(&mut self) {
+        if self.holes.is_empty() {
+            self.holes.resize(self.elements.len(), false);
+        } else {
+            self.sync_holes();
+        }
+        self.holes.push(true);
+        self.elements.push(JsValue::UNDEFINED);
+    }
+
+    pub fn extend_present(&mut self, values: &[JsValue]) {
+        self.sync_holes();
+        if !self.holes.is_empty() {
+            self.holes.resize(self.elements.len() + values.len(), false);
+        }
+        self.elements.extend_from_slice(values);
+    }
+}
+
+/// Parses a canonical non-negative array/string integer index key:
+/// decimal digits only, no leading zeros (except "0"), and at most 2^32 - 2.
+pub(crate) fn parse_canonical_index(key: &str) -> Option<usize> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
+        return None;
+    }
+    let value = key.parse::<u64>().ok()?;
+    if value > u32::MAX as u64 - 1 {
+        return None;
+    }
+    usize::try_from(value).ok()
 }
 
 #[derive(Clone, Debug)]
@@ -542,11 +661,16 @@ impl Heap {
     }
 
     pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> ArrayId {
+        self.alloc_array_with_holes(elements, Vec::new())
+    }
+
+    pub fn alloc_array_with_holes(&mut self, elements: Vec<JsValue>, holes: Vec<bool>) -> ArrayId {
         self.allocs_since_gc += 1;
         ArrayId(self.arrays.alloc(JsArray {
             elements,
             props: None,
             frozen: false,
+            holes,
         }))
     }
 

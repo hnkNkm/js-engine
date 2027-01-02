@@ -107,50 +107,15 @@ fn proto_has_own_property(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
     let key_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let key = rt.value_to_prop_key(key_val);
-    if let Some(obj_id) = this.as_object() {
-        let shape = rt.heap.objects.get(obj_id.0).shape;
-        return Ok(JsValue::from_bool(
-            rt.heap.shapes.lookup_entry(shape, key).is_some(),
-        ));
-    }
-    if let Some(fn_id) = this.as_function() {
-        if let Some(backing) = rt.heap.functions.get(fn_id.0).backing_object {
-            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
-                return Ok(JsValue::TRUE);
-            }
-        }
-        let func = rt.heap.functions.get(fn_id.0);
-        let present = match key {
-            PropKey::Atom(AtomId::PROTOTYPE) => rt.function_has_own_prototype(fn_id),
-            PropKey::Atom(AtomId::NAME) => !func.name_deleted,
-            PropKey::Atom(AtomId::LENGTH) => !func.length_deleted,
-            _ => false,
-        };
-        return Ok(JsValue::from_bool(present));
-    }
-    if let Some(nf_id) = this.as_native_fn() {
-        if matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH)) {
-            return Ok(JsValue::TRUE);
-        }
-        if let Some(backing) = rt
-            .heap
-            .native_fn(nf_id)
-            .and_then(|entry| entry.backing_object)
-        {
-            return Ok(JsValue::from_bool(
-                rt.heap.lookup_own_property_entry(backing, key).is_some(),
-            ));
-        }
-        return Ok(JsValue::FALSE);
-    }
-    if let Some(host_id) = this.as_host_object() {
-        return Ok(JsValue::from_bool(
-            rt.host_has_own_property(realm, host_id, key)?,
-        ));
-    }
-    Ok(JsValue::FALSE)
+    let exists = crate::builtins::proxy_reflect::target_own_desc(rt, realm, this, key)?.is_some();
+    Ok(JsValue::from_bool(exists))
 }
 
 fn proto_to_string(
@@ -171,6 +136,9 @@ fn proto_to_string(
         if tag_val.is_string() {
             let s = rt.format_value(tag_val);
             return Ok(rt.alloc_string_value(&format!("[object {s}]")));
+        }
+        if rt.string_wrapper_value(obj_id).is_some() {
+            return Ok(rt.alloc_string_value("[object String]"));
         }
         let ex = rt.heap.objects.get(obj_id.0).exotic;
         if ex != crate::heap::ObjectRecord::NO_EXOTIC {
@@ -236,19 +204,15 @@ fn proto_property_is_enumerable(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
     let key = rt.value_to_prop_key(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    if let Some(obj_id) = this.as_object() {
-        let shape = rt.heap.objects.get(obj_id.0).shape;
-        if let Some(entry) = rt.heap.shapes.lookup_entry(shape, key) {
-            return Ok(JsValue::from_bool(entry.flags.is_enumerable()));
-        }
-    }
-    if let Some(host_id) = this.as_host_object() {
-        if let Some(desc) = rt.host_own_property_descriptor(realm, host_id, key)? {
-            return Ok(JsValue::from_bool(desc.enumerable.unwrap_or(false)));
-        }
-    }
-    Ok(JsValue::FALSE)
+    let enumerable = crate::builtins::proxy_reflect::target_own_desc(rt, realm, this, key)?
+        .is_some_and(|desc| desc.enumerable);
+    Ok(JsValue::from_bool(enumerable))
 }
 
 fn proto_is_prototype_of(
@@ -365,6 +329,18 @@ fn object_create(
     Ok(obj_val)
 }
 
+fn shared_own_keys(
+    rt: &mut Runtime,
+    realm: RealmId,
+    target: JsValue,
+) -> Result<Vec<JsValue>, VmError> {
+    let keys = crate::builtins::proxy_reflect::own_property_keys(rt, realm, target)?;
+    for &k in &keys {
+        rt.push_root(k);
+    }
+    Ok(keys)
+}
+
 fn object_keys(
     rt: &mut Runtime,
     realm: RealmId,
@@ -372,68 +348,28 @@ fn object_keys(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let mut keys = Vec::new();
-    let root_mark = rt.push_root(target);
-    if let Some(host_id) = target.as_host_object() {
-        let res = (|| -> Result<JsValue, VmError> {
-            let pks = rt.host_enumerable_own_keys(realm, host_id, false)?;
-            for pk in pks {
-                let k = rt.prop_key_to_value(pk);
-                rt.push_root(k);
-                keys.push(k);
-            }
-            let _ = rt.gc_safepoint();
-            Ok(JsValue::from_array(rt.heap.alloc_array(keys)))
-        })();
-        rt.pop_roots(root_mark);
-        return res;
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
     }
-    if let Some(obj) = target.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
-            let all = proxy_enumerable_string_keys(rt, realm, obj)?;
-            for k in all {
-                rt.push_root(k);
-                keys.push(k);
-            }
-            let arr = JsValue::from_array(rt.heap.alloc_array(keys));
-            rt.pop_roots(root_mark);
-            return Ok(arr);
+    let root_mark = rt.push_root(target);
+    let keys = shared_own_keys(rt, realm, target)?;
+    let mut out_keys = Vec::new();
+    for k in keys {
+        if k.is_symbol() {
+            continue;
         }
-        let atoms = rt.heap.own_enumerable_atoms(obj);
-        for a in atoms {
-            let s = rt.atoms.get(a);
-            if s.starts_with('\0') {
-                continue;
-            }
-            let s = s.to_string();
-            let k = rt.alloc_string_value(&s);
-            rt.push_root(k);
-            keys.push(k);
-        }
-    } else if let Some(arr) = target.as_array() {
-        let len = rt.heap.arrays.get(arr.0).elements.len();
-        for i in 0..len {
-            let s = i.to_string();
-            let k = rt.alloc_string_value(&s);
-            rt.push_root(k);
-            keys.push(k);
-        }
-        if let Some(p) = rt.heap.arrays.get(arr.0).props {
-            let atoms = rt.heap.own_enumerable_atoms(p);
-            for a in atoms {
-                let s = rt.atoms.get(a);
-                if s.starts_with('\0') {
-                    continue;
-                }
-                let s = s.to_string();
-                let k = rt.alloc_string_value(&s);
-                rt.push_root(k);
-                keys.push(k);
+        let key = rt.value_to_prop_key(k);
+        if let Some(desc) = crate::builtins::proxy_reflect::target_own_desc(rt, realm, target, key)?
+        {
+            if desc.enumerable {
+                out_keys.push(k);
             }
         }
     }
     let _ = rt.gc_safepoint();
-    let arr = JsValue::from_array(rt.heap.alloc_array(keys));
+    let arr = JsValue::from_array(rt.heap.alloc_array(out_keys));
     rt.pop_roots(root_mark);
     Ok(arr)
 }
@@ -445,53 +381,32 @@ fn object_values(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    let root_mark = rt.push_root(target);
+    let keys = shared_own_keys(rt, realm, target)?;
     let mut values = Vec::new();
-    if let Some(host_id) = target.as_host_object() {
-        let root_mark = rt.push_root(target);
-        let res = (|| -> Result<JsValue, VmError> {
-            let pks = rt.host_enumerable_own_keys(realm, host_id, false)?;
-            for pk in pks {
-                let v = rt.host_get_prop(realm, host_id, pk)?;
+    for k in keys {
+        if k.is_symbol() {
+            continue;
+        }
+        let key = rt.value_to_prop_key(k);
+        if let Some(desc) = crate::builtins::proxy_reflect::target_own_desc(rt, realm, target, key)?
+        {
+            if desc.enumerable {
+                let v = rt.get_value_prop_with_getter_key(realm, target, key)?;
                 rt.push_root(v);
                 values.push(v);
             }
-            let _ = rt.gc_safepoint();
-            Ok(JsValue::from_array(rt.heap.alloc_array(values)))
-        })();
-        rt.pop_roots(root_mark);
-        return res;
-    }
-    if let Some(obj) = target.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
-            let all = proxy_enumerable_string_keys(rt, realm, obj)?;
-            let proxy_root = rt.push_root(target);
-            for k in all {
-                rt.push_root(k);
-                let key = rt.value_to_prop_key(k);
-                let v = rt.get_object_prop_with_getter(realm, obj, key)?;
-                rt.push_root(v);
-                values.push(v);
-            }
-            let _ = rt.gc_safepoint();
-            let arr = JsValue::from_array(rt.heap.alloc_array(values));
-            rt.pop_roots(proxy_root);
-            return Ok(arr);
         }
-        let atoms = rt.heap.own_enumerable_atoms(obj);
-        let root_mark = rt.push_root(target);
-        for a in atoms {
-            if rt.atoms.get(a).starts_with('\0') {
-                continue;
-            }
-            let v = rt.get_object_prop_with_getter(realm, obj, a.into())?;
-            values.push(v);
-        }
-        rt.pop_roots(root_mark);
-    } else if let Some(arr) = target.as_array() {
-        values = rt.heap.arrays.get(arr.0).elements.clone();
     }
-    rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(values)))
+    let _ = rt.gc_safepoint();
+    let arr = JsValue::from_array(rt.heap.alloc_array(values));
+    rt.pop_roots(root_mark);
+    Ok(arr)
 }
 
 fn object_entries(
@@ -501,59 +416,34 @@ fn object_entries(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let mut entries = Vec::new();
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
     let root_mark = rt.push_root(target);
-    if let Some(host_id) = target.as_host_object() {
-        let res = (|| -> Result<JsValue, VmError> {
-            let pks = rt.host_enumerable_own_keys(realm, host_id, false)?;
-            for pk in pks {
-                let k = rt.prop_key_to_value(pk);
-                rt.push_root(k);
-                let v = rt.host_get_prop(realm, host_id, pk)?;
+    let keys = shared_own_keys(rt, realm, target)?;
+    let mut entries = Vec::new();
+    for k in keys {
+        if k.is_symbol() {
+            continue;
+        }
+        let key = rt.value_to_prop_key(k);
+        if let Some(desc) = crate::builtins::proxy_reflect::target_own_desc(rt, realm, target, key)?
+        {
+            if desc.enumerable {
+                let v = rt.get_value_prop_with_getter_key(realm, target, key)?;
                 rt.push_root(v);
                 let pair = JsValue::from_array(rt.heap.alloc_array(vec![k, v]));
                 rt.push_root(pair);
                 entries.push(pair);
             }
-            let _ = rt.gc_safepoint();
-            Ok(JsValue::from_array(rt.heap.alloc_array(entries)))
-        })();
-        rt.pop_roots(root_mark);
-        return res;
-    }
-    if let Some(obj) = target.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
-            let all = proxy_enumerable_string_keys(rt, realm, obj)?;
-            for k in all {
-                rt.push_root(k);
-                let key = rt.value_to_prop_key(k);
-                let v = rt.get_object_prop_with_getter(realm, obj, key)?;
-                rt.push_root(v);
-                let pair = JsValue::from_array(rt.heap.alloc_array(vec![k, v]));
-                rt.push_root(pair);
-                entries.push(pair);
-            }
-            let arr = JsValue::from_array(rt.heap.alloc_array(entries));
-            rt.pop_roots(root_mark);
-            return Ok(arr);
-        }
-        let atoms = rt.heap.own_enumerable_atoms(obj);
-        for a in atoms {
-            if rt.atoms.get(a).starts_with('\0') {
-                continue;
-            }
-            let ks = rt.atoms.get(a).to_string();
-            let k = rt.alloc_string_value(&ks);
-            let v = rt.get_object_prop_with_getter(realm, obj, a.into())?;
-            let pair = rt.heap.alloc_array(vec![k, v]);
-            let pair_val = JsValue::from_array(pair);
-            rt.push_root(pair_val);
-            entries.push(pair_val);
         }
     }
+    let _ = rt.gc_safepoint();
+    let arr = JsValue::from_array(rt.heap.alloc_array(entries));
     rt.pop_roots(root_mark);
-    rt.gc_safepoint()?;
-    Ok(JsValue::from_array(rt.heap.alloc_array(entries)))
+    Ok(arr)
 }
 
 fn resolve_backing_object(rt: &Runtime, val: JsValue) -> Option<crate::arena::ObjectId> {
@@ -613,33 +503,6 @@ fn proxy_enumerable_keys(
             crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(rt, realm, obj, key)?;
         rt.push_root(desc);
         if descriptor_is_enumerable(rt, desc) {
-            out.push(k);
-        }
-    }
-    rt.pop_roots(root_mark);
-    Ok(out)
-}
-
-fn proxy_enumerable_string_keys(
-    rt: &mut Runtime,
-    realm: RealmId,
-    obj: crate::arena::ObjectId,
-) -> Result<Vec<JsValue>, VmError> {
-    proxy_enumerable_keys(rt, realm, obj, true)
-}
-
-fn proxy_filtered_own_keys(
-    rt: &mut Runtime,
-    realm: RealmId,
-    obj: crate::arena::ObjectId,
-    want_symbols: bool,
-) -> Result<Vec<JsValue>, VmError> {
-    let all = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj)?;
-    let root_mark = rt.roots.len();
-    let mut out = Vec::new();
-    for k in all {
-        if k.is_symbol() == want_symbols {
-            rt.push_root(k);
             out.push(k);
         }
     }
@@ -760,105 +623,27 @@ fn object_define_property(
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    if let Some(proxy_obj) = target_val.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, proxy_obj).is_some() {
-            let key = rt.value_to_prop_key(key_val);
-            let parsed =
-                crate::builtins::proxy_reflect::parse_property_descriptor(rt, realm, desc_val)?;
-            let root_mark = rt.roots.len();
-            rt.push_root(target_val);
-            rt.push_root(parsed.value);
-            rt.push_root(parsed.get);
-            rt.push_root(parsed.set);
-            let res = crate::builtins::proxy_reflect::proxy_define_property(
-                rt, realm, proxy_obj, key, &parsed,
-            );
-            rt.pop_roots(root_mark);
-            if !res? {
-                return Err(VmError::TypeError(
-                    "Proxy defineProperty trap returned false".into(),
-                ));
-            }
-            return Ok(target_val);
-        }
-    }
-    if let Some(host_id) = target_val.as_host_object() {
-        let key = rt.value_to_prop_key(key_val);
-        let parsed =
-            crate::builtins::proxy_reflect::parse_property_descriptor(rt, realm, desc_val)?;
-        let host_desc =
-            crate::builtins::proxy_reflect::host_descriptor_from_prop_descriptor(&parsed);
-        let root_mark = rt.roots.len();
-        rt.push_root(target_val);
-        rt.push_root(parsed.value);
-        rt.push_root(parsed.get);
-        rt.push_root(parsed.set);
-        let res = rt.host_define_own_property(realm, host_id, key, &host_desc);
-        rt.pop_roots(root_mark);
-        if !res? {
-            return Err(VmError::TypeError(
-                "Cannot define property on host object".into(),
-            ));
-        }
-        return Ok(target_val);
-    }
-    let Some(target) = ensure_backing_object(rt, realm, target_val) else {
+    if target_val.is_nullish() {
         return Err(VmError::TypeError(
             "Object.defineProperty called on non-object".into(),
         ));
-    };
-    let Some(desc) = desc_val.as_object() else {
-        return Err(VmError::TypeError(
-            "property description must be an object".into(),
-        ));
-    };
+    }
+    let parsed = crate::builtins::proxy_reflect::parse_property_descriptor(rt, realm, desc_val)?;
     let key = rt.value_to_prop_key(key_val);
-
-    let get_atom = AtomId::GET;
-    let set_atom = rt.atoms.intern("set");
-    let getter = rt.heap.get_property(desc, get_atom);
-    let setter = rt.heap.get_property(desc, set_atom);
-    if !getter.is_undefined() || !setter.is_undefined() {
-        let g = if getter.is_undefined() {
-            None
-        } else {
-            Some(getter)
-        };
-        let s = if setter.is_undefined() {
-            None
-        } else {
-            Some(setter)
-        };
-        let mut flags = PropertyFlags::ACCESSOR;
-        let e = rt.heap.get_property(desc, AtomId::ENUMERABLE);
-        let c = rt.heap.get_property(desc, AtomId::CONFIGURABLE);
-        if rt.is_truthy(e) {
-            flags |= PropertyFlags::ENUMERABLE;
-        }
-        if rt.is_truthy(c) {
-            flags |= PropertyFlags::CONFIGURABLE;
-        }
-        rt.heap
-            .define_accessor_with_flags(target, key, g, s, PropertyFlags(flags));
-        return Ok(target_val);
+    let root_mark = rt.roots.len();
+    rt.push_root(target_val);
+    rt.push_root(parsed.value);
+    rt.push_root(parsed.get);
+    rt.push_root(parsed.set);
+    let res = crate::builtins::proxy_reflect::define_property_on_target(
+        rt, realm, target_val, key, &parsed,
+    );
+    rt.pop_roots(root_mark);
+    if !res? {
+        return Err(VmError::TypeError(
+            "Object.defineProperty called on non-object or failed to define property".into(),
+        ));
     }
-
-    let val = rt.heap.get_property(desc, AtomId::VALUE);
-    let mut flags = 0u8;
-    let w = rt.heap.get_property(desc, AtomId::WRITABLE);
-    let e = rt.heap.get_property(desc, AtomId::ENUMERABLE);
-    let c = rt.heap.get_property(desc, AtomId::CONFIGURABLE);
-    if rt.is_truthy(w) {
-        flags |= PropertyFlags::WRITABLE;
-    }
-    if rt.is_truthy(e) {
-        flags |= PropertyFlags::ENUMERABLE;
-    }
-    if rt.is_truthy(c) {
-        flags |= PropertyFlags::CONFIGURABLE;
-    }
-    rt.heap
-        .set_own_property_with_flags(target, key, val, PropertyFlags(flags));
     Ok(target_val)
 }
 
@@ -870,171 +655,25 @@ fn object_get_own_property_descriptor(
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if target_val.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
     let key = rt.value_to_prop_key(key_val);
-    if let Some(proxy_obj) = target_val.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, proxy_obj).is_some() {
-            return crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(
-                rt, realm, proxy_obj, key,
-            );
-        }
-    }
-    if let Some(host_id) = target_val.as_host_object() {
-        let Some(desc) = rt.host_own_property_descriptor(realm, host_id, key)? else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        let root_mark = rt.roots.len();
-        rt.push_root(target_val);
-        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
-            rt.push_root(value);
-        }
-        let res =
-            crate::builtins::proxy_reflect::host_descriptor_to_js(rt, realm, host_id, key, &desc);
-        rt.pop_roots(root_mark);
-        return res;
-    }
-    if let Some(fn_id) = target_val.as_function() {
-        if key == PropKey::Atom(AtomId::PROTOTYPE) && rt.function_has_own_prototype(fn_id) {
-            let proto_obj = rt.ensure_function_prototype(realm, fn_id);
-            return Ok(build_data_descriptor(
-                rt,
-                realm,
-                JsValue::from_object(proto_obj),
-                true,
-                false,
-                false,
-            ));
-        }
-        if let Some(backing) = rt.heap.functions.get(fn_id.0).backing_object {
-            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
-                return Ok(build_property_descriptor(rt, realm, backing, key));
-            }
-        }
-        if key == PropKey::Atom(AtomId::NAME) {
-            let func = rt.heap.functions.get(fn_id.0);
-            if func.name_deleted {
-                return Ok(JsValue::UNDEFINED);
-            }
-            let name_atom = func
-                .name_override
-                .or(rt.heap.protos[func.proto_id as usize].name);
-            let name = name_atom
-                .map(|a| rt.atoms.get(a).to_string())
-                .unwrap_or_default();
-            let value = rt.alloc_string_value(&name);
-            return Ok(build_data_descriptor(rt, realm, value, false, false, true));
-        }
-        if key == PropKey::Atom(AtomId::LENGTH) {
-            let func = rt.heap.functions.get(fn_id.0);
-            if func.length_deleted {
-                return Ok(JsValue::UNDEFINED);
-            }
-            let count = rt.heap.protos[func.proto_id as usize].function_length as i32;
-            return Ok(build_data_descriptor(
-                rt,
-                realm,
-                JsValue::from_int32(count),
-                false,
-                false,
-                true,
-            ));
-        }
-        return Ok(JsValue::UNDEFINED);
-    }
-    if let Some(nf_id) = target_val.as_native_fn() {
-        let Some(entry) = rt.heap.native_fn(nf_id) else {
-            return Ok(JsValue::UNDEFINED);
-        };
-        if let Some(backing) = entry.backing_object {
-            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
-                return Ok(build_property_descriptor(rt, realm, backing, key));
-            }
-        }
-        if key == PropKey::Atom(AtomId::NAME) {
-            let name = rt.atoms.get(entry.name).to_string();
-            let value = rt.alloc_string_value(&name);
-            return Ok(build_data_descriptor(rt, realm, value, false, false, true));
-        }
-        if key == PropKey::Atom(AtomId::LENGTH) {
-            return Ok(build_data_descriptor(
-                rt,
-                realm,
-                JsValue::from_int32(0),
-                false,
-                false,
-                true,
-            ));
-        }
-        return Ok(JsValue::UNDEFINED);
-    }
-    let Some(target) = resolve_backing_object(rt, target_val) else {
-        return Ok(JsValue::UNDEFINED);
+    let root_mark = rt.roots.len();
+    rt.push_root(target_val);
+    rt.push_root(key_val);
+    let desc = crate::builtins::proxy_reflect::target_own_desc(rt, realm, target_val, key);
+    let result = match desc {
+        Ok(Some(desc)) => Ok(crate::builtins::proxy_reflect::descriptor_to_js(
+            rt, realm, &desc,
+        )),
+        Ok(None) => Ok(JsValue::UNDEFINED),
+        Err(err) => Err(err),
     };
-    Ok(build_property_descriptor(rt, realm, target, key))
-}
-
-fn build_data_descriptor(
-    rt: &mut Runtime,
-    realm: RealmId,
-    value: JsValue,
-    writable: bool,
-    enumerable: bool,
-    configurable: bool,
-) -> JsValue {
-    let proto = rt.realms[realm.0 as usize].object_proto;
-    let desc = rt.heap.alloc_object(Some(proto));
-    let root = rt.push_root(JsValue::from_object(desc));
-    rt.push_root(value);
-    rt.heap.set_own_property(desc, AtomId::VALUE, value);
-    rt.heap
-        .set_own_property(desc, AtomId::WRITABLE, JsValue::from_bool(writable));
-    rt.heap
-        .set_own_property(desc, AtomId::ENUMERABLE, JsValue::from_bool(enumerable));
-    rt.heap
-        .set_own_property(desc, AtomId::CONFIGURABLE, JsValue::from_bool(configurable));
-    rt.pop_roots(root);
-    JsValue::from_object(desc)
-}
-
-fn build_property_descriptor(
-    rt: &mut Runtime,
-    realm: RealmId,
-    target: crate::arena::ObjectId,
-    key: PropKey,
-) -> JsValue {
-    let shape = rt.heap.objects.get(target.0).shape;
-    let Some(entry) = rt.heap.shapes.lookup_entry(shape, key) else {
-        return JsValue::UNDEFINED;
-    };
-    let slots_id = rt.heap.objects.get(target.0).slots;
-    let stored = rt.heap.prop_slots.get(slots_id.0).values[entry.offset as usize];
-    let proto = rt.realms[realm.0 as usize].object_proto;
-    let desc = rt.heap.alloc_object(Some(proto));
-    let root = rt.push_root(JsValue::from_object(desc));
-    if entry.flags.is_accessor() {
-        let pair = *rt.heap.accessors.get(stored.as_accessor().unwrap().0);
-        let set_atom = rt.atoms.intern("set");
-        rt.heap.set_own_property(desc, AtomId::GET, pair.getter);
-        rt.heap.set_own_property(desc, set_atom, pair.setter);
-    } else {
-        rt.heap.set_own_property(desc, AtomId::VALUE, stored);
-        rt.heap.set_own_property(
-            desc,
-            AtomId::WRITABLE,
-            JsValue::from_bool(entry.flags.is_writable()),
-        );
-    }
-    rt.heap.set_own_property(
-        desc,
-        AtomId::ENUMERABLE,
-        JsValue::from_bool(entry.flags.is_enumerable()),
-    );
-    rt.heap.set_own_property(
-        desc,
-        AtomId::CONFIGURABLE,
-        JsValue::from_bool(entry.flags.is_configurable()),
-    );
-    rt.pop_roots(root);
-    JsValue::from_object(desc)
+    rt.pop_roots(root_mark);
+    result
 }
 
 fn object_get_own_property_descriptors(
@@ -1054,68 +693,17 @@ fn object_get_own_property_descriptors(
     let out_val = JsValue::from_object(out);
     let root = rt.push_root(target_val);
     rt.push_root(out_val);
-    if let Some(proxy_obj) = target_val.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, proxy_obj).is_some() {
-            let keys = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, proxy_obj)?;
-            for k in keys {
-                rt.push_root(k);
-                let key = rt.value_to_prop_key(k);
-                let desc = crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(
-                    rt, realm, proxy_obj, key,
-                )?;
-                if !desc.is_undefined() {
-                    rt.push_root(desc);
-                    rt.heap.set_own_property_key(out, key, desc);
-                }
-            }
-            rt.pop_roots(root);
-            return Ok(out_val);
-        }
-    }
-    if let Some(host_id) = target_val.as_host_object() {
-        let res = (|| -> Result<JsValue, VmError> {
-            let keys = rt.host_own_keys(realm, host_id)?;
-            for key in &keys {
-                if let PropKey::Symbol(sym) = key {
-                    rt.push_root(JsValue::from_symbol(*sym));
-                }
-            }
-            for key in keys {
-                let Some(desc) = rt.host_own_property_descriptor(realm, host_id, key)? else {
-                    continue;
-                };
-                for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
-                    rt.push_root(value);
-                }
-                let desc_js = crate::builtins::proxy_reflect::host_descriptor_to_js(
-                    rt, realm, host_id, key, &desc,
-                )?;
-                rt.push_root(desc_js);
-                rt.heap.set_own_property_key(out, key, desc_js);
-            }
-            Ok(out_val)
-        })();
-        rt.pop_roots(root);
-        return res;
-    }
-    if let Some(target) = resolve_backing_object(rt, target_val) {
-        let atoms = rt.heap.own_all_atoms(target);
-        for a in atoms {
-            if rt.atoms.get(a).starts_with('\0') {
-                continue;
-            }
-            let desc = build_property_descriptor(rt, realm, target, a.into());
-            if !desc.is_undefined() {
-                rt.heap.set_own_property_key(out, a.into(), desc);
-            }
-        }
-        let syms = rt.heap.own_symbol_keys(target);
-        for s in syms {
-            let desc = build_property_descriptor(rt, realm, target, s.into());
-            if !desc.is_undefined() {
-                rt.heap.set_own_property_key(out, s.into(), desc);
-            }
-        }
+    let keys = shared_own_keys(rt, realm, target_val)?;
+    for k in keys {
+        let key = rt.value_to_prop_key(k);
+        let Some(desc) =
+            crate::builtins::proxy_reflect::target_own_desc(rt, realm, target_val, key)?
+        else {
+            continue;
+        };
+        let desc_val = crate::builtins::proxy_reflect::descriptor_to_js(rt, realm, &desc);
+        rt.push_root(desc_val);
+        rt.heap.set_own_property_key(out, key, desc_val);
     }
     rt.pop_roots(root);
     Ok(out_val)
@@ -1295,20 +883,15 @@ fn object_has_own(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let key: PropKey = rt.value_to_prop_key(key_val);
-    if let Some(obj) = resolve_backing_object(rt, target) {
-        let shape = rt.heap.objects.get(obj.0).shape;
-        return Ok(JsValue::from_bool(
-            rt.heap.shapes.lookup_entry(shape, key).is_some(),
-        ));
-    }
-    if let Some(host_id) = target.as_host_object() {
-        return Ok(JsValue::from_bool(
-            rt.host_has_own_property(realm, host_id, key)?,
-        ));
-    }
-    Ok(JsValue::FALSE)
+    let exists = crate::builtins::proxy_reflect::target_own_desc(rt, realm, target, key)?.is_some();
+    Ok(JsValue::from_bool(exists))
 }
 
 fn object_from_entries(
@@ -1461,70 +1044,17 @@ fn object_get_own_property_names(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let mut names = Vec::new();
-    let root_mark = rt.push_root(target);
-    if let Some(host_id) = target.as_host_object() {
-        let res = (|| -> Result<JsValue, VmError> {
-            let keys = rt.host_own_keys(realm, host_id)?;
-            for key in &keys {
-                if let PropKey::Symbol(sym) = key {
-                    rt.push_root(JsValue::from_symbol(*sym));
-                }
-            }
-            for key in keys {
-                if matches!(key, PropKey::Symbol(_)) {
-                    continue;
-                }
-                let k = rt.prop_key_to_value(key);
-                rt.push_root(k);
-                names.push(k);
-            }
-            Ok(JsValue::from_array(rt.heap.alloc_array(names)))
-        })();
-        rt.pop_roots(root_mark);
-        return res;
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
     }
-    if let Some(obj) = target.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
-            let all = proxy_filtered_own_keys(rt, realm, obj, false)?;
-            for k in all {
-                rt.push_root(k);
-                names.push(k);
-            }
-            let arr = JsValue::from_array(rt.heap.alloc_array(names));
-            rt.pop_roots(root_mark);
-            return Ok(arr);
-        }
-        let atoms = rt.heap.own_all_atoms(obj);
-        for a in atoms {
-            if rt.atoms.get(a).starts_with('\0') {
-                continue;
-            }
-            let s = rt.atoms.get(a).to_string();
-            let k = rt.alloc_string_value(&s);
-            rt.push_root(k);
+    let root_mark = rt.push_root(target);
+    let keys = shared_own_keys(rt, realm, target)?;
+    let mut names = Vec::new();
+    for k in keys {
+        if !k.is_symbol() {
             names.push(k);
-        }
-    } else if let Some(arr) = target.as_array() {
-        let len = rt.heap.arrays.get(arr.0).elements.len();
-        for i in 0..len {
-            let s = i.to_string();
-            let k = rt.alloc_string_value(&s);
-            rt.push_root(k);
-            names.push(k);
-        }
-        names.push(JsValue::try_from_inline_ascii("length").unwrap());
-        if let Some(p) = rt.heap.arrays.get(arr.0).props {
-            let atoms = rt.heap.own_all_atoms(p);
-            for a in atoms {
-                if rt.atoms.get(a).starts_with('\0') {
-                    continue;
-                }
-                let s = rt.atoms.get(a).to_string();
-                let k = rt.alloc_string_value(&s);
-                rt.push_root(k);
-                names.push(k);
-            }
         }
     }
     let arr = JsValue::from_array(rt.heap.alloc_array(names));
@@ -1539,40 +1069,22 @@ fn object_get_own_property_symbols(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    let root_mark = rt.push_root(target);
+    let keys = shared_own_keys(rt, realm, target)?;
     let mut syms = Vec::new();
-    if let Some(host_id) = target.as_host_object() {
-        let root_mark = rt.push_root(target);
-        let res = (|| -> Result<JsValue, VmError> {
-            let keys = rt.host_own_keys(realm, host_id)?;
-            for key in keys {
-                if let PropKey::Symbol(sym) = key {
-                    let value = JsValue::from_symbol(sym);
-                    rt.push_root(value);
-                    syms.push(value);
-                }
-            }
-            Ok(JsValue::from_array(rt.heap.alloc_array(syms)))
-        })();
-        rt.pop_roots(root_mark);
-        return res;
-    }
-    if let Some(obj) = target.as_object() {
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj).is_some() {
-            let root_mark = rt.push_root(target);
-            let all = proxy_filtered_own_keys(rt, realm, obj, true)?;
-            for k in all {
-                rt.push_root(k);
-                syms.push(k);
-            }
-            let arr = JsValue::from_array(rt.heap.alloc_array(syms));
-            rt.pop_roots(root_mark);
-            return Ok(arr);
-        }
-        for s in rt.heap.own_symbol_keys(obj) {
-            syms.push(JsValue::from_symbol(s));
+    for k in keys {
+        if k.is_symbol() {
+            syms.push(k);
         }
     }
-    Ok(JsValue::from_array(rt.heap.alloc_array(syms)))
+    let arr = JsValue::from_array(rt.heap.alloc_array(syms));
+    rt.pop_roots(root_mark);
+    Ok(arr)
 }
 
 fn object_seal(

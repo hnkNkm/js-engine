@@ -4668,7 +4668,7 @@ impl FnCompiler {
                         match el {
                             ArrayElem::Hole => {
                                 self.emit(Instruction::abx(
-                                    OpCode::LoadUndefined,
+                                    OpCode::LoadTdz,
                                     start_reg + i as u8,
                                     0,
                                 ));
@@ -4702,7 +4702,7 @@ impl FnCompiler {
                     for el in elems {
                         match el {
                             ArrayElem::Hole => {
-                                self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+                                self.emit(Instruction::abx(OpCode::LoadTdz, tmp, 0));
                                 self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
                             }
                             ArrayElem::Expr(e) => {

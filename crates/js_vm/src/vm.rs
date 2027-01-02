@@ -118,6 +118,7 @@ pub struct Runtime {
     in_rejection_tracker: bool,
     native_call_is_construct: bool,
     pending_generator_return: Option<JsValue>,
+    pub(crate) string_object_atom: AtomId,
 }
 
 impl Default for Runtime {
@@ -128,8 +129,10 @@ impl Default for Runtime {
 
 impl Runtime {
     pub fn new(hooks: Box<dyn HostHooks>) -> Self {
+        let mut atoms = AtomTable::new();
+        let string_object_atom = atoms.intern("\0string");
         let mut rt = Self {
-            atoms: AtomTable::new(),
+            atoms,
             heap: Heap::new(),
             realms: Vec::new(),
             hooks,
@@ -151,6 +154,7 @@ impl Runtime {
             in_rejection_tracker: false,
             native_call_is_construct: false,
             pending_generator_return: None,
+            string_object_atom,
         };
         let _default_realm = rt.create_realm();
         rt
@@ -3288,13 +3292,73 @@ impl Runtime {
             ));
         };
         let kind = entry.kind.clone();
+        let is_string_ctor = is_construct
+            && entry.is_constructor
+            && entry.name == AtomId::STRING
+            && matches!(&kind, NativeKind::Plain(_));
+        let is_array_ctor = entry.is_constructor
+            && entry.name == AtomId::ARRAY
+            && matches!(&kind, NativeKind::Plain(_));
         let root = self.push_root(JsValue::from_native_fn(nf_id));
         let previous_construct = self.native_call_is_construct;
         self.native_call_is_construct = is_construct;
-        let result = self.call_native_kind(kind, realm, this_val, args);
+        let result = if is_string_ctor {
+            self.construct_string_wrapper(realm, args)
+        } else {
+            let out = self.call_native_kind(kind, realm, this_val, args);
+            if is_array_ctor && args.len() == 1 && args[0].is_number() {
+                match out {
+                    Ok(value) => {
+                        if let Some(arr_id) = value.as_array() {
+                            let arr = self.heap.arrays.get_mut(arr_id.0);
+                            arr.holes = vec![true; arr.elements.len()];
+                        }
+                        Ok(value)
+                    }
+                    Err(err) => Err(err),
+                }
+            } else {
+                out
+            }
+        };
         self.native_call_is_construct = previous_construct;
         self.pop_roots(root);
         result
+    }
+
+    fn construct_string_wrapper(
+        &mut self,
+        realm: RealmId,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        let prim = if let Some(&first) = args.first() {
+            if first.is_object() {
+                self.to_primitive(realm, first, "string")?
+            } else {
+                first
+            }
+        } else {
+            JsValue::EMPTY_STR
+        };
+        let string_val = if prim.is_string() {
+            prim
+        } else {
+            let text = self.format_value(prim);
+            self.alloc_string_value(&text)
+        };
+        let root = self.push_root(string_val);
+        let str_proto = self.realms[realm.0 as usize].string_proto;
+        let obj = self.heap.alloc_object(Some(str_proto));
+        let obj_val = JsValue::from_object(obj);
+        self.push_root(obj_val);
+        self.heap.set_own_property_with_flags(
+            obj,
+            self.string_object_atom.into(),
+            string_val,
+            PropertyFlags(0),
+        );
+        self.pop_roots(root);
+        Ok(obj_val)
     }
 
     pub(crate) fn is_native_construct_call(&self) -> bool {
@@ -4377,6 +4441,12 @@ impl Runtime {
         let root = self.push_root(val);
         let to_prim_key = PropKey::Symbol(SymbolId::TO_PRIMITIVE);
         let method = self.get_object_prop_with_getter(realm, obj_id, to_prim_key)?;
+        if method.is_nullish() {
+            if let Some(s) = self.string_wrapper_value(obj_id) {
+                self.pop_roots(root);
+                return Ok(s);
+            }
+        }
         if !method.is_nullish() {
             if !method.is_function() {
                 self.pop_roots(root);
@@ -4436,6 +4506,11 @@ impl Runtime {
     ) -> Result<JsValue, VmError> {
         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
             return crate::builtins::proxy_reflect::proxy_get(self, realm, obj_id, key, receiver);
+        }
+        if let Some(s) = self.string_wrapper_value(obj_id) {
+            if let Some(v) = self.string_own_value(s, key) {
+                return Ok(v);
+            }
         }
         let Some((val, flags)) = self.heap.lookup_property_entry(obj_id, key) else {
             return Ok(JsValue::UNDEFINED);
@@ -4519,6 +4594,16 @@ impl Runtime {
         value: JsValue,
         strict: bool,
     ) -> Result<bool, VmError> {
+        if let Some(s) = self.string_wrapper_value(obj_id) {
+            if self.string_own_key_exists(s, key) {
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+        }
         if let Some((existing, flags)) = self.heap.lookup_own_property_entry(obj_id, key) {
             if flags.is_accessor() {
                 let setter = existing
@@ -5963,8 +6048,24 @@ impl Runtime {
                     try_vm!(realm, self.gc_safepoint());
                     let start = reg_base + inst.b() as usize;
                     let count = inst.c() as usize;
-                    let elems = self.regs[start..start + count].to_vec();
-                    let arr = self.heap.alloc_array(elems);
+                    let raw = self.regs[start..start + count].to_vec();
+                    let mut elems = Vec::with_capacity(count);
+                    let mut holes = Vec::new();
+                    for (i, value) in raw.into_iter().enumerate() {
+                        if value.is_tdz() {
+                            if holes.is_empty() {
+                                holes.resize(i, false);
+                            }
+                            holes.push(true);
+                            elems.push(JsValue::UNDEFINED);
+                        } else {
+                            if !holes.is_empty() {
+                                holes.push(false);
+                            }
+                            elems.push(value);
+                        }
+                    }
+                    let arr = self.heap.alloc_array_with_holes(elems, holes);
                     self.regs[reg_base + a] = JsValue::from_array(arr);
                 }
                 OpCode::GetProp => {
@@ -6113,10 +6214,33 @@ impl Runtime {
                             let key = self.value_to_prop_key(key_val);
                             if key == PropKey::Atom(AtomId::LENGTH) {
                                 false
-                            } else if let Some(props) = self.heap.arrays.get(arr_id.0).props {
-                                self.heap.delete_own_property(props, key)
                             } else {
-                                true
+                                let idx = match key {
+                                    PropKey::Atom(atom) => {
+                                        crate::heap::parse_canonical_index(self.atoms.get(atom))
+                                    }
+                                    PropKey::Symbol(_) => None,
+                                };
+                                if let Some(idx) = idx {
+                                    let arr = self.heap.arrays.get_mut(arr_id.0);
+                                    if idx < arr.elements.len() {
+                                        if arr.is_hole(idx) {
+                                            true
+                                        } else {
+                                            arr.mark_hole(idx);
+                                            true
+                                        }
+                                    } else if let Some(props) = self.heap.arrays.get(arr_id.0).props
+                                    {
+                                        self.heap.delete_own_property(props, key)
+                                    } else {
+                                        true
+                                    }
+                                } else if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+                                    self.heap.delete_own_property(props, key)
+                                } else {
+                                    true
+                                }
                             }
                         }
                     } else if let Some(fn_id) = obj_val.as_function() {
@@ -6318,21 +6442,25 @@ impl Runtime {
                     let is_single = inst.c() != 0;
                     if let Some(arr_id) = arr_val.as_array() {
                         if is_single {
-                            self.heap.write_barrier(item);
-                            self.heap.arrays.get_mut(arr_id.0).elements.push(item);
+                            if item.is_tdz() {
+                                self.heap.arrays.get_mut(arr_id.0).push_hole();
+                            } else {
+                                self.heap.write_barrier(item);
+                                self.heap.arrays.get_mut(arr_id.0).push_present(item);
+                            }
                         } else if let Some(src_arr) = item.as_array() {
                             let cloned = self.heap.arrays.get(src_arr.0).elements.clone();
                             for &v in &cloned {
                                 self.heap.write_barrier(v);
                             }
-                            self.heap.arrays.get_mut(arr_id.0).elements.extend(cloned);
+                            self.heap.arrays.get_mut(arr_id.0).extend_present(&cloned);
                         } else if item.is_string() {
                             let s = self.format_value(item);
                             for ch in s.chars() {
                                 let mut buf = [0u8; 4];
                                 let v = self.alloc_string_value(ch.encode_utf8(&mut buf));
                                 self.heap.write_barrier(v);
-                                self.heap.arrays.get_mut(arr_id.0).elements.push(v);
+                                self.heap.arrays.get_mut(arr_id.0).push_present(v);
                             }
                         } else {
                             let iter = try_vm!(realm, self.create_iterator(realm, item));
@@ -6342,7 +6470,7 @@ impl Runtime {
                                     break;
                                 }
                                 self.heap.write_barrier(v);
-                                self.heap.arrays.get_mut(arr_id.0).elements.push(v);
+                                self.heap.arrays.get_mut(arr_id.0).push_present(v);
                             }
                         }
                     }
@@ -7605,6 +7733,11 @@ impl Runtime {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
                 return crate::builtins::proxy_reflect::proxy_has(self, realm, obj_id, key);
             }
+            if let Some(s) = self.string_wrapper_value(obj_id) {
+                if self.string_own_key_exists(s, key) {
+                    return Ok(true);
+                }
+            }
             return Ok(self.heap.has_property(obj_id, key));
         }
         if let Some(host_id) = val.as_host_object() {
@@ -7620,8 +7753,9 @@ impl Runtime {
                 if atom == AtomId::LENGTH {
                     return Ok(true);
                 }
-                if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
-                    if idx < self.heap.arrays.get(arr_id.0).elements.len() {
+                if let Some(idx) = crate::heap::parse_canonical_index(self.atoms.get(atom)) {
+                    let arr = self.heap.arrays.get(arr_id.0);
+                    if idx < arr.elements.len() && !arr.is_hole(idx) {
                         return Ok(true);
                     }
                 }
@@ -7687,9 +7821,10 @@ impl Runtime {
                 ));
             }
             if let PropKey::Atom(atom) = pk {
-                if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
-                    if let Some(&v) = self.heap.arrays.get(arr_id.0).elements.get(idx) {
-                        return Ok(v);
+                if let Some(idx) = crate::heap::parse_canonical_index(self.atoms.get(atom)) {
+                    let arr = self.heap.arrays.get(arr_id.0);
+                    if idx < arr.elements.len() && !arr.is_hole(idx) {
+                        return Ok(arr.elements[idx]);
                     }
                 }
             }
@@ -7702,8 +7837,8 @@ impl Runtime {
             return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk);
         }
         if obj_val.is_string() {
-            if pk == PropKey::Atom(AtomId::LENGTH) {
-                return Ok(JsValue::from_int32(self.string_len_utf16(obj_val) as i32));
+            if let Some(v) = self.string_own_value(obj_val, pk) {
+                return Ok(v);
             }
             let str_proto = self.realms[realm.0 as usize].string_proto;
             return self.get_object_prop_with_receiver(realm, str_proto, obj_val, pk);
@@ -7810,6 +7945,9 @@ impl Runtime {
                     );
                 }
             }
+            if self.string_wrapper_value(obj_id).is_some() {
+                return self.get_object_prop_with_getter(realm, obj_id, pk);
+            }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
                 self.heap.ic_hits += 1;
                 let val = self.heap.prop_slots.get(rec.slots.0).values[offset as usize];
@@ -7896,11 +8034,7 @@ impl Runtime {
                 if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
                     return Err(VmError::RangeError("Invalid array length".into()));
                 }
-                self.heap
-                    .arrays
-                    .get_mut(arr_id.0)
-                    .elements
-                    .resize(n as usize, JsValue::UNDEFINED);
+                self.heap.arrays.get_mut(arr_id.0).set_len(n as usize);
                 return Ok(());
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
@@ -7938,22 +8072,27 @@ impl Runtime {
         if let Some(arr_id) = obj_val.as_array() {
             if let Some(idx) = key_val.as_int32() {
                 if idx >= 0 {
-                    return Ok(self
-                        .heap
-                        .arrays
-                        .get(arr_id.0)
-                        .elements
-                        .get(idx as usize)
-                        .copied()
-                        .unwrap_or(JsValue::UNDEFINED));
+                    let arr = self.heap.arrays.get(arr_id.0);
+                    if (idx as usize) < arr.elements.len() && !arr.is_hole(idx as usize) {
+                        return Ok(arr.elements[idx as usize]);
+                    }
+                } else {
+                    return Ok(JsValue::UNDEFINED);
                 }
-                return Ok(JsValue::UNDEFINED);
             }
             let key = self.value_to_prop_key(key_val);
             if key == PropKey::Atom(AtomId::LENGTH) {
                 return Ok(JsValue::from_int32(
                     self.heap.arrays.get(arr_id.0).elements.len() as i32,
                 ));
+            }
+            if let PropKey::Atom(atom) = key {
+                if let Some(idx) = crate::heap::parse_canonical_index(self.atoms.get(atom)) {
+                    let arr = self.heap.arrays.get(arr_id.0);
+                    if idx < arr.elements.len() && !arr.is_hole(idx) {
+                        return Ok(arr.elements[idx]);
+                    }
+                }
             }
             if let Some(p) = self.heap.arrays.get(arr_id.0).props {
                 if self.heap.has_property(p, key) {
@@ -8032,11 +8171,7 @@ impl Runtime {
                 if idx >= 0 {
                     let i = idx as usize;
                     self.heap.write_barrier(val);
-                    let arr = self.heap.arrays.get_mut(arr_id.0);
-                    if i >= arr.elements.len() {
-                        arr.elements.resize(i + 1, JsValue::UNDEFINED);
-                    }
-                    arr.elements[i] = val;
+                    self.heap.arrays.get_mut(arr_id.0).set_index(i, val);
                 }
                 return Ok(());
             }
@@ -8046,12 +8181,15 @@ impl Runtime {
                 if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > u32::MAX as f64 {
                     return Err(VmError::RangeError("Invalid array length".into()));
                 }
-                self.heap
-                    .arrays
-                    .get_mut(arr_id.0)
-                    .elements
-                    .resize(n as usize, JsValue::UNDEFINED);
+                self.heap.arrays.get_mut(arr_id.0).set_len(n as usize);
                 return Ok(());
+            }
+            if let PropKey::Atom(atom) = key {
+                if let Some(i) = crate::heap::parse_canonical_index(self.atoms.get(atom)) {
+                    self.heap.write_barrier(val);
+                    self.heap.arrays.get_mut(arr_id.0).set_index(i, val);
+                    return Ok(());
+                }
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
             let _ = self.ordinary_set_property(realm, backing, obj_val, key, val, strict)?;
@@ -8317,17 +8455,6 @@ impl Runtime {
         })();
         self.pop_roots(mark);
         res
-    }
-
-    pub(crate) fn host_has_own_property(
-        &mut self,
-        realm: RealmId,
-        host_id: HostObjectId,
-        key: PropKey,
-    ) -> Result<bool, VmError> {
-        Ok(self
-            .host_own_property_descriptor(realm, host_id, key)?
-            .is_some())
     }
 
     pub(crate) fn host_delete_property(
@@ -8742,6 +8869,45 @@ impl Runtime {
         self.string_len_utf16(v) > 0
     }
 
+    pub(crate) fn string_wrapper_value(&self, obj_id: ObjectId) -> Option<JsValue> {
+        self.heap
+            .lookup_own_property_entry(obj_id, self.string_object_atom.into())
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) fn string_own_key_exists(&self, string_val: JsValue, key: PropKey) -> bool {
+        match key {
+            PropKey::Atom(AtomId::LENGTH) => true,
+            PropKey::Atom(atom) => {
+                let Some(idx) = crate::heap::parse_canonical_index(self.atoms.get(atom)) else {
+                    return false;
+                };
+                idx < self.string_len_utf16(string_val)
+            }
+            PropKey::Symbol(_) => false,
+        }
+    }
+
+    pub(crate) fn string_own_value(
+        &mut self,
+        string_val: JsValue,
+        key: PropKey,
+    ) -> Option<JsValue> {
+        match key {
+            PropKey::Atom(AtomId::LENGTH) => {
+                Some(JsValue::from_int32(self.string_len_utf16(string_val) as i32))
+            }
+            PropKey::Atom(atom) => {
+                let idx = crate::heap::parse_canonical_index(self.atoms.get(atom))?;
+                let units = crate::string::js_string_utf16(self, string_val)
+                    .unwrap_or_else(|| self.format_value(string_val).encode_utf16().collect());
+                let &unit = units.get(idx)?;
+                Some(crate::string::alloc_js_string_utf16(self, &[unit]))
+            }
+            PropKey::Symbol(_) => None,
+        }
+    }
+
     pub fn string_len_utf16(&self, v: JsValue) -> usize {
         if let Some((_, len)) = v.as_inline_ascii_bytes() {
             len
@@ -8985,6 +9151,9 @@ impl Runtime {
         } else if let Some(sid) = v.as_heap_str() {
             self.heap.strings.get(sid.0).to_utf8_string()
         } else if let Some(obj_id) = v.as_object() {
+            if let Some(s) = self.string_wrapper_value(obj_id) {
+                return self.format_value(s);
+            }
             let rec = self.heap.objects.get(obj_id.0);
             if rec.exotic != ObjectRecord::NO_EXOTIC {
                 match self.heap.exotics.get(rec.exotic) {
