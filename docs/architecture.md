@@ -264,3 +264,11 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `GetAsyncIterator`/`CallIteratorNext`/`RequireObject` を追加し、`for await...of` を async 関数/generator と module top-level await でサポート。async iterable 優先・sync iterable フォールバック、next 結果と value の await、sync 文脈/`for await...in`/`for await (;;)` のパースエラーを実装。
    - `RealmData.async_iterator_proto`/`async_generator_proto` と GC トレース (リクエストキュー/`current_request`/async frame の `generator_id`/`raw_args`) を追加。`stage21_async_generators.rs` (7 tests) と Test262 の async-generator/for-await-of ケースで検証。
    - 制約: `yield*` の next/throw/return 引数転送なし、sync/async `for-of` の IteratorClose なし、suspended-yield async generator の `return(v)` は pending `finally` を実行せず即完了、`await` をまたぐ open upvalue の同期なし、完全な `AsyncFromSyncIterator` なし、開始が `next()` 内で同期実行され得る (microtask timing の近似)。
+
+---
+
+## 9. Test262 準拠テスト
+
+- **必須ゲート（同梱 curated スイート）**: `crates/js_test262/tests/cases/` の 105 `.js` ファイルから `_FIXTURE.js` 7件を除いた 98 collected ケースを `cargo run -p js_test262 -- crates/js_test262/tests/cases` および `cargo test -p js_test262 --test compliance_suite`（`passed >= 98`、failed/crashed/timed_out 0）で検証する。`.github/workflows/ci.yml` の `cargo-check-and-test` が必須ゲートとして実行する。
+- **公式 `tc39/test262`（情報提供・非ブロッキング）**: `.github/workflows/test262-external.yml`（ワークフロー名 `test262-external`、`workflow_dispatch` と週次 `schedule` のみ）が固定コミット `3bdf15a6e251c469fea90cc613486b84272785a7` を sparse checkout し、100% 通過する小規模ディレクトリ（`test/language/statements/throw`, `test/built-ins/Object/internals`, `test/language/expressions/this`, `test/language/statements/expression`, `test/language/statements/empty`）と `--limit 30` の限定スモーク（`async-generator`, `for-await-of`, `Promise`, `let`, `addition`）のみを外部 `timeout 60s` 付きで実行する。`continue-on-error: true` で通常の `pull_request`/`push` CI はブロックせず、JSON レポートは artifact、結果は `$GITHUB_STEP_SUMMARY` に出力する。フルスイートは実行しない。
+- **プローブ時の知見（参考）**: 公式スイートで 100% 通過するのはごく小規模なディレクトリのみで、`Promise`/`Object` 全体はハングすることがあるため `--limit` と外部 `timeout` が必要。プローブ時点のランナー/ハーネス側の制約には、`propertyHelper.js` の非互換（TypedArray prototype descriptor）、strict/sloppy 二重実行なし、最小限の `$262`、テストごとの wall-clock タイムアウトなし（パニックはクラッシュ扱い）、簡略化された frontmatter、lexer の NBSP ギャップなどがある。これらはプローブ時点の制約であり、公式 Test262 全体の準拠や 100% 通過を主張しない。

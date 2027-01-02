@@ -103,6 +103,21 @@ or `.direnv/`.
   pass-count floor only when adding cases, never to hide a regression.
   `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
   and `--help` behaviour.
+- The official `tc39/test262` suite is run only as informational, non-blocking CI via
+  `.github/workflows/test262-external.yml` (`workflow_dispatch` or weekly `schedule`,
+  pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7`). It sparse-checks out
+  `harness` plus a few directories, runs tiny 100% directories and `--limit 30` smoke
+  sets under `timeout 60s`, and never gates pull requests. To run the same way locally:
+  ```sh
+  git clone --no-checkout --filter=blob:none --depth 1 https://github.com/tc39/test262.git /tmp/test262
+  git -C /tmp/test262 fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7
+  git -C /tmp/test262 sparse-checkout init --cone
+  git -C /tmp/test262 sparse-checkout set harness test/language/statements/throw
+  git -C /tmp/test262 checkout --detach FETCH_HEAD
+  timeout 60s cargo run -p js_test262 -- /tmp/test262/test/language/statements/throw --harness-dir /tmp/test262/harness
+  ```
+  The curated in-repo suite (`cargo run -p js_test262 -- crates/js_test262/tests/cases`)
+  remains the required gate; do not add the full external suite to required CI.
 
 ## Benchmarks
 

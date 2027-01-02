@@ -156,6 +156,25 @@ cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json re
 
 終了コード: 0 = 成功（skip・`--help` を含む）、1 = 失敗・クラッシュ・タイムアウト・存在しないパス・JSON 書き込み失敗、2 = 引数エラー。同梱スイートは `.js` 全体105件のうち `_FIXTURE.js` 7件を除いた98件を収集し、`compliance_suite` は `passed >= 98` を要求します。ワークスペースの Rust テストは全231件（`#[test]`）です。
 
+### 外部 Test262（情報提供・非ブロッキング）
+
+リポジトリ同梱の curated スイート（98 collected）は `.github/workflows/ci.yml` が実行する必須の CI ゲートです。一方、公式 `tc39/test262` 全体の実行は情報提供として別ワークフロー `test262-external`（`.github/workflows/test262-external.yml`）で行います。
+
+- トリガーは手動の `workflow_dispatch` と週次の `schedule`（月曜 04:00 UTC）のみで、`pull_request` / `push` では実行されません。ジョブは `continue-on-error: true` のため通常 CI をブロックしません。
+- 固定コミット `3bdf15a6e251c469fea90cc613486b84272785a7` を sparse checkout し、100% 通過する小規模ディレクトリ（`test/language/statements/throw`, `test/built-ins/Object/internals`, `test/language/expressions/this`, `test/language/statements/expression`, `test/language/statements/empty`）と `--limit 30` の限定スモーク（`async-generator`, `for-await-of`, `Promise`, `let`, `addition`）のみを外部 `timeout 60s` 付きで実行します。フルスイートは実行せず、公式 Test262 全体の準拠を主張するものではありません（既知のハーネス非互換・制限は [docs/architecture.md](docs/architecture.md) §9 を参照）。
+- ローカルで同様に実行する例:
+
+```sh
+git clone --no-checkout --filter=blob:none --depth 1 https://github.com/tc39/test262.git /tmp/test262
+git -C /tmp/test262 fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7
+git -C /tmp/test262 sparse-checkout init --cone
+git -C /tmp/test262 sparse-checkout set harness test/language/statements/throw
+git -C /tmp/test262 checkout --detach FETCH_HEAD
+
+timeout 60s cargo run -p js_test262 -- /tmp/test262/test/language/statements/throw --harness-dir /tmp/test262/harness
+timeout 60s cargo run -p js_test262 -- /tmp/test262/test/language/expressions/async-generator --harness-dir /tmp/test262/harness --limit 30
+```
+
 ---
 
 ## ECMAScript 対応状況マトリクス

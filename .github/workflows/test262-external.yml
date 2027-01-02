@@ -1,0 +1,131 @@
+name: test262-external
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  external-test262:
+    name: External Test262 (informational)
+    runs-on: ubuntu-latest
+    # Informational only: never block the overall workflow or normal CI.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Sparse-clone pinned tc39/test262
+        shell: bash
+        run: |
+          set -euo pipefail
+          T262="$RUNNER_TEMP/test262"
+          rm -rf "$T262"
+          git clone --no-checkout --filter=blob:none --depth 1 \
+            https://github.com/tc39/test262.git "$T262"
+          git -C "$T262" fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7
+          git -C "$T262" sparse-checkout init --cone
+          git -C "$T262" sparse-checkout set \
+            harness \
+            test/language/statements/throw \
+            test/built-ins/Object/internals \
+            test/language/expressions/this \
+            test/language/expressions/addition \
+            test/language/statements/for-await-of \
+            test/language/expressions/async-generator \
+            test/built-ins/Promise \
+            test/language/statements/let \
+            test/language/statements/expression \
+            test/language/statements/empty
+          git -C "$T262" checkout --detach FETCH_HEAD
+          git -C "$T262" rev-parse HEAD
+
+      - name: Build js_test262
+        run: cargo build -p js_test262
+
+      - name: Tiny 100% directories (informational smoke)
+        shell: bash
+        run: |
+          set +e
+          T262="$RUNNER_TEMP/test262"
+          BIN="target/debug/js_test262"
+          REPORTS="$RUNNER_TEMP/test262-reports"
+          mkdir -p "$REPORTS"
+          {
+            echo "## External Test262 (informational)"
+            echo ""
+            echo "Pinned tc39/test262 commit: 3bdf15a6e251c469fea90cc613486b84272785a7"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          status=0
+          for dir in \
+            test/language/statements/throw \
+            test/built-ins/Object/internals \
+            test/language/expressions/this \
+            test/language/statements/expression \
+            test/language/statements/empty; do
+            name=$(echo "$dir" | tr '/' '_')
+            out=$(timeout 60s "$BIN" "$T262/$dir" \
+              --harness-dir "$T262/harness" \
+              --json "$REPORTS/tiny_$name.json" 2>&1)
+            code=$?
+            echo "--- $dir (exit $code)"
+            echo "$out"
+            {
+              echo "### tiny: $dir (exit $code)"
+              echo '```text'
+              echo "$out"
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$code" -ne 0 ]; then
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Limited smoke sets (informational, non-blocking)
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          T262="$RUNNER_TEMP/test262"
+          BIN="target/debug/js_test262"
+          REPORTS="$RUNNER_TEMP/test262-reports"
+          mkdir -p "$REPORTS"
+          for dir in \
+            test/language/expressions/async-generator \
+            test/language/statements/for-await-of \
+            test/built-ins/Promise \
+            test/language/statements/let \
+            test/language/expressions/addition; do
+            name=$(echo "$dir" | tr '/' '_')
+            out=$(timeout 60s "$BIN" "$T262/$dir" \
+              --harness-dir "$T262/harness" \
+              --limit 30 \
+              --json "$REPORTS/smoke_$name.json" 2>&1)
+            code=$?
+            echo "--- $dir (exit $code)"
+            echo "$out"
+            {
+              echo "### smoke: $dir (--limit 30, exit $code)"
+              echo '```text'
+              echo "$out"
+              echo '```'
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit 0
+
+      - name: Upload JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: external-test262-reports
+          path: ${{ runner.temp }}/test262-reports/*.json
+          if-no-files-found: ignore
+          retention-days: 14

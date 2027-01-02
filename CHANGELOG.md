@@ -8,6 +8,13 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- **Informational external Test262 CI**: added `.github/workflows/test262-external.yml`
+  (`workflow_dispatch` and weekly `schedule` only, job-level `continue-on-error: true`)
+  that sparse-clones `tc39/test262` at pinned commit
+  `3bdf15a6e251c469fea90cc613486b84272785a7`, runs tiny 100% directories plus
+  `--limit 30` smoke sets under `timeout 60s`, writes summaries to
+  `$GITHUB_STEP_SUMMARY`, and uploads JSON reports as artifacts. The curated in-repo
+  suite remains the required CI gate.
 - **Expanded `HostObject` API** (backward-compatible defaults): key-aware
   `get_prop_key`/`set_prop_key` with symbol support, `own_keys`,
   `get_own_property_descriptor`/`define_own_property` with public

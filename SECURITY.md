@@ -126,7 +126,11 @@ custom browser. Its security posture is deliberately conservative:
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
   ES6+ compatibility and a curated Test262 suite (98 collected cases from 105 `.js` files
   at this revision); treat conformance gaps as correctness issues, not as sandbox
-  guarantees.
+  guarantees. Official `tc39/test262` runs are informational only
+  (`.github/workflows/test262-external.yml`, non-blocking); the runner's harness support
+  is incomplete (limited `$262`, no dual strict/sloppy execution, simplified frontmatter,
+  no per-test wall-clock timeout, and known harness-file incompatibilities), so passing
+  external subsets do not imply full conformance.
 
 ## Supported versions
 

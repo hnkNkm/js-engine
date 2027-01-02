@@ -98,7 +98,8 @@ UTF-8 source
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
 | `crates/js_test262/tests/` | `compliance_suite.rs`, `cli_exit_codes.rs`, + `cases/` curated suite (105 `.js` files total; 7 `_FIXTURE.js` helpers are excluded, leaving 98 collected cases under `built-ins/` and `language/`). |
 | `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, resource limits, milestone/wave progress. |
-| `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates (multi-OS test matrix + release-check + Nix), Nix devshell/package, direnv (`use flake`). |
+| `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | Required CI gates (multi-OS test matrix + release-check + Nix), Nix devshell/package, direnv (`use flake`). |
+| `.github/workflows/test262-external.yml` | Informational external Test262 workflow (`workflow_dispatch` + weekly `schedule`, `continue-on-error: true`, pinned `tc39/test262` commit, sparse checkout, tiny 100% dirs + `--limit 30` smoke sets). |
 
 ## Development Commands
 
@@ -145,6 +146,9 @@ nix flake check
 # Test262 runner (exits 0 on pass/skip/--help; 1 on failures/crashes/timeouts/nonexistent path/JSON write failure; 2 on usage errors)
 cargo run -p js_test262 -- crates/js_test262/tests/cases
 cargo run -p js_test262 -- /path/to/test262/test --limit 500 --skip-feature BigInt --json report.json
+
+# External official Test262 (informational only; use --limit and an external timeout for subsets)
+timeout 60s cargo run -p js_test262 -- /path/to/test262/test/language/expressions/async-generator --harness-dir /path/to/test262/harness --limit 30
 ```
 
 CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`, `--gc-stats` (stderr), `--max-fuel <n>`, `-h/--help`; errors exit 1, bad args exit 2.
@@ -200,6 +204,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 | `include/js_engine.h` | Public C header: opaque handle, version/ABI macros, `JS_ERR_*` codes, ownership/threading contract. |
 | `flake.nix`, `flake.lock`, `.envrc` | Nix devshell (`rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, rust-src), package (`js_cli`), direnv. |
 | `.github/workflows/ci.yml` | CI: multi-OS (`ubuntu-latest`, `macos-latest`) fmt, C header syntax check, workspace tests, `browser_dom`, curated Test262 CLI, clippy; release-check job (`cargo test --release --workspace --all-targets`, `bench quick`, release `js_cli`); Nix flake check/build. |
+| `.github/workflows/test262-external.yml` | Informational external Test262 workflow: `workflow_dispatch` + weekly `schedule` only, `continue-on-error: true`; sparse-clones `tc39/test262` at pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7`, runs tiny 100% directories and `--limit 30` smoke sets under `timeout 60s`, writes summaries to `$GITHUB_STEP_SUMMARY`, uploads JSON reports as artifacts. |
 | `crates/js_common/src/atom.rs` | `AtomId` constants, `WellKnownAtoms`, `AtomTable` interning. |
 | `crates/js_syntax/src/lexer.rs` | Lexer: ASI newline tracking, regex/division state, template brace stack, private-name mangling. |
 | `crates/js_syntax/src/parser.rs` | Recursive-descent parser (ES6+/ESM), script/module contexts, directive prologue/strict early-error validation, ASI helpers, arrow backtracking. |
@@ -256,6 +261,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
   - `js_test262` CLI exits 0 for pass/skip-only/zero/`--help`, 1 when `failed + crashed + timed_out > 0` or when the target path does not exist or the `--json` report cannot be written, and 2 on usage errors; still parse the printed report or `--json` output for details.
 - **Coverage**: none configured and no thresholds; do not add coverage tooling.
 - **CI / full gate** (`.github/workflows/ci.yml`): the `cargo-check-and-test` matrix runs on `ubuntu-latest` and `macos-latest` with `cargo fmt --all -- --check`, `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c`, `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo run -p js_test262 -- crates/js_test262/tests/cases`, and `cargo clippy --workspace --all-targets -- -D warnings`. The `release-check` job runs `cargo test --release --workspace --all-targets`, `cargo run --release -p js_vm --example bench quick`, and `cargo build --release -p js_cli`. `nix-flake-check` runs `nix flake check` and `nix build`. CI enforces both fmt and clippy.
+- **External Test262 (informational, non-blocking)** (`.github/workflows/test262-external.yml`): runs only on `workflow_dispatch` and weekly `schedule` (`0 4 * * 1`), never on `pull_request`/`push`, with job-level `continue-on-error: true`. It sparse-clones `https://github.com/tc39/test262.git` at pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7` (harness plus selected directories), builds `js_test262`, and wraps each run in `timeout 60s`: tiny 100% directories (`throw`, `Object/internals`, `this`, `expression`, `empty`) as a smoke check and `--limit 30 --json` smoke sets for `async-generator`, `for-await-of`, `Promise`, `let`, and `addition` (nonzero exits allowed). Summaries go to `$GITHUB_STEP_SUMMARY` and JSON reports are uploaded as artifacts. Known gaps at probe time: full `Promise`/`Object` runs can hang without `--limit`/`timeout`; harness limitations include `propertyHelper.js` incompatibility, no dual strict/sloppy execution, minimal `$262`, no wall-clock per-test timeout (panics count as crashes), simplified frontmatter, and a lexer NBSP gap. The curated in-repo suite remains the required blocking gate.
 - **Recommended full check before finishing**:
   ```sh
   cargo fmt --all -- --check && \
