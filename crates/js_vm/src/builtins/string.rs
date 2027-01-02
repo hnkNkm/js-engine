@@ -645,6 +645,100 @@ fn proto_pad_end(
     Ok(rt.alloc_string_value(&out))
 }
 
+fn replacement_expand(
+    repl: &str,
+    s: &str,
+    re: Option<&crate::regexp::CompiledRegExp>,
+    groups: &[Option<(usize, usize)>],
+) -> String {
+    let mut out = String::with_capacity(repl.len());
+    let bytes = repl.as_bytes();
+    let num_groups = re.map_or(groups.len(), |r| r.num_groups);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    out.push('$');
+                    i += 2;
+                    continue;
+                }
+                b'&' => {
+                    if let Some(Some((sb, eb))) = groups.first() {
+                        out.push_str(&s[*sb..*eb]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'`' => {
+                    if let Some(Some((sb, _))) = groups.first() {
+                        out.push_str(&s[..*sb]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'\'' => {
+                    if let Some(Some((_, eb))) = groups.first() {
+                        out.push_str(&s[*eb..]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'<' => {
+                    if let Some(re) = re {
+                        if let Some(close_rel) = repl[i + 2..].find('>') {
+                            let end = i + 2 + close_rel;
+                            let name = &repl[i + 2..end];
+                            if re.has_named_groups() {
+                                if let Some((_, gidx)) =
+                                    re.named_groups().iter().find(|(n, _)| n == name)
+                                {
+                                    if let Some(Some((sb, eb))) = groups.get(*gidx) {
+                                        out.push_str(&s[*sb..*eb]);
+                                    }
+                                }
+                            } else {
+                                out.push_str(&repl[i..=end]);
+                            }
+                            i = end + 1;
+                            continue;
+                        }
+                    }
+                }
+                b'0'..=b'9' => {
+                    let d1 = (bytes[i + 1] - b'0') as usize;
+                    let mut gidx = d1;
+                    let mut consumed = 2usize;
+                    if i + 2 < bytes.len() {
+                        let b2 = bytes[i + 2];
+                        if b2.is_ascii_digit() {
+                            let two = d1 * 10 + (b2 - b'0') as usize;
+                            if two > 0 && two < num_groups {
+                                gidx = two;
+                                consumed = 3;
+                            }
+                        }
+                    }
+                    if gidx > 0 && gidx < num_groups {
+                        if let Some(Some((sb, eb))) = groups.get(gidx) {
+                            out.push_str(&s[*sb..*eb]);
+                        }
+                        i += consumed;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(ch) = repl[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn proto_split(
     rt: &mut Runtime,
     _r: RealmId,
@@ -652,18 +746,40 @@ fn proto_split(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
-    let mut parts = Vec::new();
+    let mut parts: Vec<JsValue> = Vec::new();
     if let Some(sep_val) = args.first().copied() {
         if let Some((_, re)) = crate::builtins::regexp::get_compiled_regexp(rt, sep_val) {
+            let root = rt.roots.len();
             let mut cursor_b = 0usize;
             while cursor_b <= s.len() {
                 let start_u16 = s[..cursor_b].encode_utf16().count();
-                let Some(groups) = re.exec(&s, start_u16) else {
-                    parts.push(rt.alloc_string_value(&s[cursor_b..]));
-                    break;
+                let groups = match crate::builtins::regexp::exec_compiled(&re, &s, start_u16) {
+                    Ok(Some(groups)) => groups,
+                    Ok(None) => {
+                        let tail = rt.alloc_string_value(&s[cursor_b..]);
+                        rt.push_root(tail);
+                        parts.push(tail);
+                        break;
+                    }
+                    Err(err) => {
+                        rt.pop_roots(root);
+                        return Err(err);
+                    }
                 };
                 let (sb, eb) = groups[0].unwrap();
-                parts.push(rt.alloc_string_value(&s[cursor_b..sb]));
+                let piece = rt.alloc_string_value(&s[cursor_b..sb]);
+                rt.push_root(piece);
+                parts.push(piece);
+                for g in &groups[1..] {
+                    match g {
+                        Some((gs, ge)) => {
+                            let v = rt.alloc_string_value(&s[*gs..*ge]);
+                            rt.push_root(v);
+                            parts.push(v);
+                        }
+                        None => parts.push(JsValue::UNDEFINED),
+                    }
+                }
                 if eb == cursor_b {
                     if let Some(ch) = s[cursor_b..].chars().next() {
                         cursor_b += ch.len_utf8();
@@ -674,8 +790,9 @@ fn proto_split(
                     cursor_b = eb;
                 }
             }
-            let _ = rt.gc_safepoint();
-            return Ok(JsValue::from_array(rt.heap.alloc_array(parts)));
+            let arr = JsValue::from_array(rt.heap.alloc_array(parts));
+            rt.pop_roots(root);
+            return Ok(arr);
         }
     }
     match args.first().copied() {
@@ -704,10 +821,11 @@ fn invoke_replacer(
     realm: RealmId,
     repl_fn: JsValue,
     s: &str,
+    re: Option<&crate::regexp::CompiledRegExp>,
     groups: &[Option<(usize, usize)>],
 ) -> Result<String, VmError> {
     let root = rt.push_root(repl_fn);
-    let mut call_args = Vec::with_capacity(groups.len() + 2);
+    let mut call_args = Vec::with_capacity(groups.len() + 3);
     for g in groups {
         match g {
             Some((sb, eb)) => {
@@ -725,6 +843,25 @@ fn invoke_replacer(
     let full_val = rt.alloc_string_value(s);
     rt.push_root(full_val);
     call_args.push(full_val);
+    if let Some(re) = re {
+        if re.has_named_groups() {
+            let groups_obj = rt.heap.alloc_object(None);
+            let groups_val = JsValue::from_object(groups_obj);
+            rt.push_root(groups_val);
+            for (name, gidx) in re.named_groups() {
+                let val = if let Some(Some((sb, eb))) = groups.get(*gidx) {
+                    let v = rt.alloc_string_value(&s[*sb..*eb]);
+                    rt.push_root(v);
+                    v
+                } else {
+                    JsValue::UNDEFINED
+                };
+                let atom = rt.atoms.intern(name);
+                rt.heap.set_own_property(groups_obj, atom, val);
+            }
+            call_args.push(groups_val);
+        }
+    }
     let res = rt.call_value(realm, repl_fn, JsValue::UNDEFINED, &call_args);
     rt.pop_roots(root);
     Ok(rt.format_value(res?))
@@ -742,13 +879,13 @@ fn proto_replace(
     let repl_fn = repl_val.is_function().then_some(repl_val);
     if let Some((_, re)) = crate::builtins::regexp::get_compiled_regexp(rt, search_val) {
         if !re.global {
-            let Some(groups) = re.exec(&s, 0) else {
+            let Some(groups) = crate::builtins::regexp::exec_compiled(&re, &s, 0)? else {
                 return Ok(rt.alloc_string_value(&s));
             };
             let (sb, eb) = groups[0].unwrap();
             let repl = match repl_fn {
-                Some(f) => invoke_replacer(rt, realm, f, &s, &groups)?,
-                None => rt.format_value(repl_val),
+                Some(f) => invoke_replacer(rt, realm, f, &s, Some(&re), &groups)?,
+                None => replacement_expand(&rt.format_value(repl_val), &s, Some(&re), &groups),
             };
             let mut out = String::with_capacity(s.len());
             out.push_str(&s[..sb]);
@@ -761,9 +898,10 @@ fn proto_replace(
     }
     let search = rt.format_value(search_val);
     if let Some(pos) = s.find(&search) {
+        let groups = [Some((pos, pos + search.len()))];
         let repl = match repl_fn {
-            Some(f) => invoke_replacer(rt, realm, f, &s, &[Some((pos, pos + search.len()))])?,
-            None => rt.format_value(repl_val),
+            Some(f) => invoke_replacer(rt, realm, f, &s, None, &groups)?,
+            None => replacement_expand(&rt.format_value(repl_val), &s, None, &groups),
         };
         let mut out = String::with_capacity(s.len() + repl.len());
         out.push_str(&s[..pos]);
@@ -794,17 +932,18 @@ fn proto_replace_all(
         let mut cursor = 0usize;
         if search.is_empty() {
             for (pos, ch) in s.char_indices() {
-                let rep = invoke_replacer(rt, realm, f, &s, &[Some((pos, pos))])?;
+                let rep = invoke_replacer(rt, realm, f, &s, None, &[Some((pos, pos))])?;
                 out.push_str(&rep);
                 out.push(ch);
             }
-            let rep = invoke_replacer(rt, realm, f, &s, &[Some((s.len(), s.len()))])?;
+            let rep = invoke_replacer(rt, realm, f, &s, None, &[Some((s.len(), s.len()))])?;
             out.push_str(&rep);
         } else {
             while let Some(rel) = s[cursor..].find(&search) {
                 let pos = cursor + rel;
                 out.push_str(&s[cursor..pos]);
-                let rep = invoke_replacer(rt, realm, f, &s, &[Some((pos, pos + search.len()))])?;
+                let rep =
+                    invoke_replacer(rt, realm, f, &s, None, &[Some((pos, pos + search.len()))])?;
                 out.push_str(&rep);
                 cursor = pos + search.len();
             }
@@ -834,7 +973,7 @@ fn regex_replace_all_fn(
     let mut cursor_b = 0usize;
     while cursor_b <= s.len() {
         let start_u16 = s[..cursor_b].encode_utf16().count();
-        let Some(groups) = re.exec(s, start_u16) else {
+        let Some(groups) = crate::builtins::regexp::exec_compiled(re, s, start_u16)? else {
             out.push_str(&s[cursor_b..]);
             break;
         };
@@ -842,10 +981,14 @@ fn regex_replace_all_fn(
         out.push_str(&s[cursor_b..sb]);
         match repl_fn {
             Some(f) => {
-                let rep = invoke_replacer(rt, realm, f, s, &groups)?;
+                let rep = invoke_replacer(rt, realm, f, s, Some(re), &groups)?;
                 out.push_str(&rep);
             }
-            None => out.push_str(fixed_repl.as_deref().unwrap_or("")),
+            None => {
+                let expanded =
+                    replacement_expand(fixed_repl.as_deref().unwrap_or(""), s, Some(re), &groups);
+                out.push_str(&expanded);
+            }
         }
         if eb == sb {
             if let Some(ch) = s[sb..].chars().next() {
@@ -876,62 +1019,44 @@ fn proto_match(
         crate::regexp::CompiledRegExp::compile(&pat, "").map_err(VmError::SyntaxError)?
     };
     if re.global {
+        let root = rt.roots.len();
         let mut matches = Vec::new();
         let mut cursor_b = 0usize;
         while cursor_b <= s.len() {
             let start_u16 = s[..cursor_b].encode_utf16().count();
-            let Some(groups) = re.exec(&s, start_u16) else {
-                break;
+            let groups = match crate::builtins::regexp::exec_compiled(&re, &s, start_u16) {
+                Ok(Some(groups)) => groups,
+                Ok(None) => break,
+                Err(err) => {
+                    rt.pop_roots(root);
+                    return Err(err);
+                }
             };
             let (sb, eb) = groups[0].unwrap();
-            matches.push(rt.alloc_string_value(&s[sb..eb]));
+            let v = rt.alloc_string_value(&s[sb..eb]);
+            rt.push_root(v);
+            matches.push(v);
             if eb == sb {
-                if let Some(ch) = s[sb..].chars().next() {
-                    cursor_b = sb + ch.len_utf8();
-                } else {
+                let Some(ch) = s[sb..].chars().next() else {
                     break;
-                }
+                };
+                cursor_b = sb + ch.len_utf8();
             } else {
                 cursor_b = eb;
             }
         }
         if matches.is_empty() {
+            rt.pop_roots(root);
             return Ok(JsValue::NULL);
         }
-        let _ = rt.gc_safepoint();
-        return Ok(JsValue::from_array(rt.heap.alloc_array(matches)));
+        let arr = JsValue::from_array(rt.heap.alloc_array(matches));
+        rt.pop_roots(root);
+        return Ok(arr);
     }
-    match re.exec(&s, 0) {
-        Some(groups) => {
-            let root = rt.push_root(this);
-            let mut vals = Vec::with_capacity(groups.len());
-            for g in &groups {
-                match g {
-                    Some((sb, eb)) => {
-                        let v = rt.alloc_string_value(&s[*sb..*eb]);
-                        rt.push_root(v);
-                        vals.push(v);
-                    }
-                    None => vals.push(JsValue::UNDEFINED),
-                }
-            }
-            let _ = rt.gc_safepoint();
-            let arr_id = rt.heap.alloc_array(vals);
-            let arr_val = JsValue::from_array(arr_id);
-            rt.push_root(arr_val);
-            let idx_u16 = groups[0]
-                .map(|(sb, _)| s[..sb].encode_utf16().count() as i32)
-                .unwrap_or(0);
-            let input_val = rt.alloc_string_value(&s);
-            let backing = rt.heap.ensure_array_backing_object(arr_id);
-            let idx_atom = rt.atoms.intern("index");
-            let input_atom = rt.atoms.intern("input");
-            rt.heap
-                .set_own_property(backing, idx_atom, JsValue::from_int32(idx_u16));
-            rt.heap.set_own_property(backing, input_atom, input_val);
-            rt.pop_roots(root);
-            Ok(arr_val)
-        }
+    match crate::builtins::regexp::exec_compiled(&re, &s, 0)? {
+        Some(groups) => Ok(crate::builtins::regexp::build_match_result(
+            rt, &s, &re, &groups,
+        )),
         None => Ok(JsValue::NULL),
     }
 }
@@ -955,57 +1080,36 @@ fn proto_match_all(
         let pat = rt.format_value(arg);
         crate::regexp::CompiledRegExp::compile(&pat, "g").map_err(VmError::SyntaxError)?
     };
-    let root = rt.push_root(this);
+    let root = rt.roots.len();
     let mut results = Vec::new();
     let mut cursor_b = 0usize;
     while cursor_b <= s.len() {
         let start_u16 = s[..cursor_b].encode_utf16().count();
-        let Some(groups) = re.exec(&s, start_u16) else {
-            break;
+        let groups = match crate::builtins::regexp::exec_compiled(&re, &s, start_u16) {
+            Ok(Some(groups)) => groups,
+            Ok(None) => break,
+            Err(err) => {
+                rt.pop_roots(root);
+                return Err(err);
+            }
         };
         let (sb, eb) = groups[0].unwrap();
-        let mut vals = Vec::with_capacity(groups.len());
-        let group_root = rt.roots.len();
-        for g in &groups {
-            match g {
-                Some((gs, ge)) => {
-                    let v = rt.alloc_string_value(&s[*gs..*ge]);
-                    rt.push_root(v);
-                    vals.push(v);
-                }
-                None => vals.push(JsValue::UNDEFINED),
-            }
-        }
-        let arr_id = rt.heap.alloc_array(vals);
-        let arr_val = JsValue::from_array(arr_id);
-        rt.push_root(arr_val);
-        let idx_u16 = s[..sb].encode_utf16().count() as i32;
-        let input_val = rt.alloc_string_value(&s);
-        let backing = rt.heap.ensure_array_backing_object(arr_id);
-        let idx_atom = rt.atoms.intern("index");
-        let input_atom = rt.atoms.intern("input");
-        rt.heap
-            .set_own_property(backing, idx_atom, JsValue::from_int32(idx_u16));
-        rt.heap.set_own_property(backing, input_atom, input_val);
-        rt.pop_roots(group_root);
+        let arr_val = crate::builtins::regexp::build_match_result(rt, &s, &re, &groups);
         rt.push_root(arr_val);
         results.push(arr_val);
         if eb == sb {
-            if let Some(ch) = s[sb..].chars().next() {
-                cursor_b = sb + ch.len_utf8();
-            } else {
+            let Some(ch) = s[sb..].chars().next() else {
                 break;
-            }
+            };
+            cursor_b = sb + ch.len_utf8();
         } else {
             cursor_b = eb;
         }
     }
-    let arr = rt.heap.alloc_array(results);
-    let arr_val = JsValue::from_array(arr);
-    rt.push_root(arr_val);
+    let arr = JsValue::from_array(rt.heap.alloc_array(results));
     let proto = rt.realms[realm.0 as usize].object_proto;
     let iter_obj = rt.heap.alloc_object(Some(proto));
-    rt.heap.set_own_property(iter_obj, AtomId::VALUE, arr_val);
+    rt.heap.set_own_property(iter_obj, AtomId::VALUE, arr);
     let idx_atom = rt.atoms.intern("__idx");
     rt.heap
         .set_own_property(iter_obj, idx_atom, JsValue::from_int32(0));
@@ -1044,7 +1148,7 @@ fn proto_search(
         let pat = rt.format_value(arg);
         crate::regexp::CompiledRegExp::compile(&pat, "").map_err(VmError::SyntaxError)?
     };
-    match re.exec(&s, 0) {
+    match crate::builtins::regexp::exec_compiled(&re, &s, 0)? {
         Some(groups) => {
             let (sb, _) = groups[0].unwrap();
             let u16_pos = s[..sb].encode_utf16().count();

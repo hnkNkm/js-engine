@@ -45,7 +45,7 @@ js-engine/
     ├── js_vm/                 # JsValue(NaN-boxing), 型別Arena Heap, Shape/4-way PIC,
     │                          # Incremental Tri-color Mark & Sweep GC (Mark/Sweep分割・
     │                          # Ephemeron・native fn/Symbol GC・Realm破棄・write barrier),
-    │                          # PikeVM RegExp,
+    │                          # RegExp (PikeVM + bounded backtracking),
     │                          # Register VM (Generators/async-await/arguments/dynamic import),
     │                          # Built-ins (Object/Function/Array/String/Number/BigInt/Math/Date/
     │                          #            URI/Error/Symbol/JSON/Promise/RegExp/Map/Set/
@@ -54,7 +54,7 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (72ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (75ケース)
 ```
 
 ---
@@ -147,7 +147,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - ゼロコスト例外テーブル (`ExceptionHandler`) による `try / catch / finally` 実装。
 - Lua方式の **Open / Closed Upvalue** クロージャ、`SuspendedAsyncFrame` による `async / await`。
 - レキシカルに隔離された **ES Modules** (`compile_module` + `ImportModule` / `ExportBinding` + `module_cache` による循環参照対応)。
-- **PikeVM 正規表現エンジン** (`crates/js_vm/src/regexp.rs`): AST からの前方ワンパスコンパイル + ステップ単位定数世代重複排除により `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。
+- **正規表現エンジン** (`crates/js_vm/src/regexp.rs`): 通常パターンは AST からの前方ワンパスコンパイル + 入力位置ごとの定数世代重複排除 + 非アンカー検索の開始位置同時シードにより `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。後方参照 (`\1`…, `\k<name>`) と後読み (`(?<=...)`/`(?<!...)`) を含むパターンはステップ上限付きバックトラッカで実行し、上限超過時は `RangeError` を返す。
 
 ### 6.3 Fuel ベースの中断制御（ブラウザフリーズ防止）
 後方ジャンプ（ループ先頭）および関数呼び出し時に `fuel: u64` をデクリメントし、`fuel` 枯渇または `InterruptHandle` (`AtomicBool`) 検知で `VmError::Interrupted` を安全に返却。
@@ -207,3 +207,8 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `Runtime::destroy_realm` による Realm 破棄（レキシカル・モジュールキャッシュ・拒否トラッカー・GC ルートの解放）と `create_realm` の破棄スロット再利用。デフォルト Realm の破棄は拒否。
    - `gc_step(work_budget)` のスイープをアリーナカーソル方式で分割実行し、スイープ中の新規確保をスイープモードで保護。Promise 状態/reaction と microtask queue の write barrier を追加。
    - `stage14_gc_retention.rs` で Promise/bind/Symbol のソーク回収、Realm 破棄・再利用、インクリメンタルスイープ、Promise reaction の stress GC を検証。`ShapeTree` / `protos` / `feedback` / `AtomTable` の単調増加は既知の残存制約として文書化。
+9. **高度な RegExp 機能（完了）**:
+   - 先読み/後読み (`(?=...)`/`(?!...)`/`(?<=...)`/`(?<!...)`)、数値/名前付き後方参照 (`\1`…/`\k<name>`)、名前付きキャプチャグループと `match.groups`、`d` フラグの `match.indices`/`indices.groups`、`RegExp.prototype.compile`、`source`/`flags`/`global`/`ignoreCase`/`multiline`/`dotAll`/`sticky`/`unicode`/`unicodeSets`/`hasIndices`/`lastIndex` の自前プロパティを実装。
+   - `u` はコードポイント単位のマッチ、`\u{...}` とサロゲートペアエスケープ、限定 `\p{...}`/`\P{...}`（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`、`ASCII`、`White_Space`、`Script=Latin/Greek/Cyrillic`）を提供。`v` は `u` 相当の基本動作と `unicodeSets` プロパティを提供し、集合演算 (`--`/`&&`)、ネストクラス、`\q{...}` は未対応として SyntaxError を返す。未対応の Unicode プロパティも SyntaxError とする。
+   - `String.prototype.{match,matchAll,replace,replaceAll,search,split}` は名前付きグループ・`indices`・キャプチャ付き `split`・置換パターン (`$1`/`$&`/`$<name>`) を処理する。`RegExp.prototype[Symbol.match/replace/search/split]` は未提供で、String 側メソッドが組み込み RegExp を直接処理する。文字列は UTF-8 内部表現のスカラー値単位で照合し、`index`/`indices`/`lastIndex` は UTF-16 コード単位へ変換する。
+   - `stage15_regexp_advanced.rs` と Test262 ケース (`built-ins/RegExp/{lookbehind-backrefs,named-groups-indices,flags-unicode}.js`) で検証。

@@ -10,7 +10,7 @@ Core constraints:
 - **Embedder-oriented**: engine core performs no OS I/O/timers; `HostHooks` / `HostObject` inject host behavior. `Runtime` (per thread) and `Realm` (per tab/iframe) are separated.
 - **Single-threaded runtime**: `Rc`/`RefCell` state; no Rust async runtime; JS async uses an explicit microtask queue driven by the embedder.
 
-Capabilities: ES6+ syntax (classes, private fields/methods, destructuring, templates, optional chaining, etc.), strict mode (`"use strict"` directive prologues, module/class strictness, parser context validation and early errors, strict `this`/assignment/`delete` runtime semantics), ES modules, generators, async/await + Promises, BigInt, scratch PikeVM RegExp, Map/Set/WeakMap/WeakSet/WeakRef, Proxy/Reflect, ArrayBuffer/TypedArray/DataView, structuredClone, and a broad built-in library. `README.md` (Japanese) has the feature matrix; `docs/architecture.md` (Japanese) is the design spec and milestone/wave history.
+Capabilities: ES6+ syntax (classes, private fields/methods, destructuring, templates, optional chaining, etc.), strict mode (`"use strict"` directive prologues, module/class strictness, parser context validation and early errors, strict `this`/assignment/`delete` runtime semantics), ES modules, generators, async/await + Promises, BigInt, RegExp (linear-time PikeVM for ordinary patterns plus step-limited backtracking for backreferences and lookbehind), Map/Set/WeakMap/WeakSet/WeakRef, Proxy/Reflect, ArrayBuffer/TypedArray/DataView, structuredClone, and a broad built-in library. `README.md` (Japanese) has the feature matrix; `docs/architecture.md` (Japanese) is the design spec and milestone/wave history.
 
 ## Architecture & Data Flow
 
@@ -78,14 +78,14 @@ UTF-8 source
 | `crates/js_bytecode/src/` | `isa.rs` (opcodes, 32-bit instruction), `chunk.rs` (constants/protos/exception handlers), `compiler.rs` (scope/TDZ/upvalue/class/module compiler), `disasm.rs`. |
 | `crates/js_vm/src/` | Core VM: `vm.rs` (`Runtime`, dispatch loop, exceptions, GC, async/generators, property access), `heap.rs`, `shape.rs`, `arena.rs`, `value.rs`, `gc.rs`, `embedder.rs`, `string.rs`, `bigint.rs`, `regexp.rs`, `lib.rs`. |
 | `crates/js_vm/src/builtins/` | One file per built-in family (`object.rs`, `array.rs`, `string.rs`, `number_math.rs`, `promise.rs`, `collections.rs`, `typed_array.rs`, `proxy_reflect.rs`, `weak.rs`, `clone.rs`, etc.); `mod.rs` defines `install_default_builtins` and `define_method` helpers. |
-| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage14_*.rs` (`stage12_global_environment.rs` covers globalThis unification, ReferenceError/typeof, script lexical TDZ/const, redeclaration, GC roots, and module isolation; `stage13_strict_mode.rs` covers strict directives, early errors, strict `this`/assignment/`delete`, class/module strictness, eval strictness, and parser context validation; `stage14_builtins.rs` covers extended Math, generic array-like Array methods, TypedArray methods, Error `cause`, valueOf, and Date UTC helpers; `stage14_gc_retention.rs` covers native fn/symbol soak reclamation, realm teardown/reuse, incremental-sweep allocation safety, and promise reaction barriers). |
+| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage15_*.rs` (`stage12_global_environment.rs` covers globalThis unification, ReferenceError/typeof, script lexical TDZ/const, redeclaration, GC roots, and module isolation; `stage13_strict_mode.rs` covers strict directives, early errors, strict `this`/assignment/`delete`, class/module strictness, eval strictness, and parser context validation; `stage14_builtins.rs` covers extended Math, generic array-like Array methods, TypedArray methods, Error `cause`, valueOf, and Date UTC helpers; `stage14_gc_retention.rs` covers native fn/symbol soak reclamation, realm teardown/reuse, incremental-sweep allocation safety, and promise reaction barriers; `stage15_regexp_advanced.rs` covers lookbehind, backreferences, named groups, `d` indices, `u`/`v` behavior, flag properties, String regex integration, ReDoS step limits, and stress GC). |
 | `crates/js_vm/examples/browser_dom.rs` | Reference embedder: DOM-like `HostObject`s, prototypes, `instanceof`, events, promises, GC tracing. |
 | `crates/js_cli/src/main.rs` | Standalone CLI/REPL, `CliHostHooks` file module loader, execution flags. |
 | `crates/js_ffi/src/lib.rs` | C ABI (`rlib`/`staticlib`/`cdylib`) + inline ABI tests; sole `unsafe` site. |
 | `include/js_engine.h` | Public C header (`js_runtime_t`, ABI/version macros, `JS_ERR_*` codes, threading/ownership docs). |
 | `crates/js_ffi/tests/c_smoke.c` | C header syntax-check consumer compiled with `cc -fsyntax-only` in CI. |
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
-| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (72 `.js` files under `built-ins/` and `language/`). |
+| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (75 `.js` files under `built-ins/` and `language/`). |
 | `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
 | `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates, Nix devshell/package, direnv (`use flake`). |
 
@@ -192,7 +192,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 | `crates/js_ffi/src/lib.rs` | C ABI boundary and inline ABI tests (only `unsafe`). |
 | `crates/js_test262/src/lib.rs` | Test262 frontmatter parser, assertion prelude, `$262`/`$DONE`, harness resolution, runner/reporting. |
 | `crates/js_test262/src/main.rs` | Test262 CLI. |
-| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 66`). |
+| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 72`). |
 
 ## Runtime/Tooling Preferences
 
@@ -213,7 +213,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
   - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
   - `crates/js_ffi/src/lib.rs` — inline C ABI tests (ABI version, errors, limits, interrupts, module eval, null/invalid UTF-8 handling); `crates/js_ffi/tests/c_smoke.c` is header-checked via `cc`.
   - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
-  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (72 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 66`.
+  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (75 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 72`.
   - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.
   - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
 - **Test conventions**:
