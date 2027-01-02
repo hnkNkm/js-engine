@@ -175,3 +175,121 @@ fn module_namespace_reexports_are_sorted_and_live() {
         "a|bump|\u{10000}|\u{E000}|1|6|true|true|false"
     );
 }
+
+#[test]
+fn cyclic_star_reexports_resolve_without_losing_exports() {
+    let hooks = ModuleHooks::new(&[
+        (
+            "./a.js",
+            r#"
+            export * from "./b.js";
+            export const a = "A";
+            "#,
+        ),
+        (
+            "./b.js",
+            r#"
+            export * from "./a.js";
+            export const b = "B";
+            "#,
+        ),
+        (
+            "./x.js",
+            r#"
+            export * from "./y.js";
+            "#,
+        ),
+        (
+            "./y.js",
+            r#"
+            export * from "./z.js";
+            "#,
+        ),
+        (
+            "./z.js",
+            r#"
+            export * from "./x.js";
+            export const z = "Z";
+            "#,
+        ),
+    ]);
+    let mut rt = Runtime::new(Box::new(hooks));
+    let realm = rt.default_realm();
+    let entry = r#"
+        import * as a from "./a.js";
+        import * as b from "./b.js";
+        import * as x from "./x.js";
+        import * as z from "./z.js";
+        export const out = [
+            Object.keys(a).join(","),
+            a.a,
+            a.b,
+            Object.keys(b).join(","),
+            b.a,
+            b.b,
+            Object.keys(x).join(","),
+            x.z,
+            z.z,
+        ].join("|");
+        "#;
+    let ns = rt
+        .eval_module(realm, "", "./entry.js", Some(entry), false)
+        .expect("entry module");
+    rt.drain_microtasks(realm).expect("drain");
+    assert_eq!(eval_out(&mut rt, ns, "out"), "a,b|A|B|a,b|A|B|z|Z|Z");
+}
+
+#[test]
+fn cyclic_specifier_reexport_errors_and_cyclic_ambiguity_is_omitted() {
+    // A pure specifier cycle with no underlying binding must report a linking
+    // error rather than recursing forever.
+    let hooks = ModuleHooks::new(&[
+        (
+            "./a.js",
+            r#"export { x } from "./b.js"; export const a = 1;"#,
+        ),
+        (
+            "./b.js",
+            r#"export { x } from "./a.js"; export const b = 2;"#,
+        ),
+    ]);
+    let mut rt = Runtime::new(Box::new(hooks));
+    let realm = rt.default_realm();
+    let res = rt.eval_module(
+        realm,
+        "",
+        "./entry.js",
+        Some(r#"import * as a from "./a.js"; export const out = Object.keys(a).join(",");"#),
+        false,
+    );
+    assert!(res.is_err(), "pure cyclic re-export should fail linking");
+
+    // Two star paths in a cycle provide different bindings for `x`, so the
+    // cyclic star must mark it ambiguous and omit it from both namespaces.
+    let hooks = ModuleHooks::new(&[
+        ("./a.js", r#"export * from "./b.js"; export const a = 1;"#),
+        (
+            "./b.js",
+            r#"export * from "./a.js"; export * from "./c.js"; export * from "./d.js";"#,
+        ),
+        ("./c.js", r#"export const x = "c";"#),
+        ("./d.js", r#"export const x = "d";"#),
+    ]);
+    let mut rt = Runtime::new(Box::new(hooks));
+    let realm = rt.default_realm();
+    let entry = r#"
+        import * as a from "./a.js";
+        import * as b from "./b.js";
+        export const out = [
+            Object.keys(a).join(","),
+            Object.keys(b).join(","),
+            "x" in a,
+            "x" in b,
+        ].join("|");
+        "#;
+    let ns = rt
+        .eval_module(realm, "", "./entry.js", Some(entry), false)
+        .expect("entry module");
+    rt.drain_microtasks(realm).expect("drain");
+    assert_eq!(eval_out(&mut rt, ns, "out"), "a|a|false|false");
+}
