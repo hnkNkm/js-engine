@@ -61,7 +61,7 @@ js-engine/
     └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (105 `.js` / 7 `_FIXTURE.js` 除外で98 collected)
 ```
 
-補足: 現在のワークスペースは7クレート（`js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_ffi` / `js_cli` / `js_test262`）。テストは `crates/js_vm/tests/`（`integration.rs` + `stage1`〜`stage21`）、`crates/js_vm/examples/bench.rs`、`crates/js_vm/tests/stage16_fuzz_smoke.rs`、`crates/js_test262/tests/cli_exit_codes.rs` を参照。関連ドキュメントは [README.md](../README.md), [AGENTS.md](../AGENTS.md), [CHANGELOG.md](../CHANGELOG.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [include/js_engine.h](../include/js_engine.h)。
+補足: 現在のワークスペースは7クレート（`js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_ffi` / `js_cli` / `js_test262`）。テストは `crates/js_vm/tests/`（`integration.rs` + `stage1`〜`stage22`）、`crates/js_vm/examples/bench.rs`、`crates/js_vm/tests/stage16_fuzz_smoke.rs`、`crates/js_test262/tests/cli_exit_codes.rs` を参照。関連ドキュメントは [README.md](../README.md), [AGENTS.md](../AGENTS.md), [CHANGELOG.md](../CHANGELOG.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [include/js_engine.h](../include/js_engine.h)。
 
 ---
 
@@ -255,7 +255,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - builtin ループに 1024 回ごとの work checkpoint (`work_step`/`alloc_work_step`) を追加し、`tick_work` で fuel/中断フラグ/`HostHooks::check_interrupt` を確認。`max_fuel == 0` でも中断ポーリングは継続する。
    - RegExp に `StepLimiter`（4096 ステップごとのポーリング）と `MAX_PIKE_STEPS`/`MAX_BACKTRACK_STEPS` を導入し、超過を `RangeError` 化。`drain_microtasks` の燃料リセットと generator/async 再開の呼び出し深さチェックを追加。
    - パーサ 128 / コンパイラ 70 / JSON 128 / clone 128 のネスト上限、`ensure_heap_bytes` と 512 MiB 単一割り当て上限、法外な配列/文字列/BigInt/Promise 結果長のチェックを追加。`approx_heap_bytes` に BigInt limbs・プロパティスロット値・protos/shapes を反映。
-   - `stage20_limits.rs` で検証。ワークスペースのテストは全231件（`#[test]`）、同梱 Test262 は 105 `.js` 中 98 collected（`_FIXTURE.js` 7件除外）、`compliance_suite` は `passed >= 98` を要求する。
+   - `stage20_limits.rs` で検証。ワークスペースのテストは全239件（`#[test]`）、同梱 Test262 は 105 `.js` 中 98 collected（`_FIXTURE.js` 7件除外）、`compliance_suite` は `passed >= 98` を要求する。
 15. **グローバル環境統一とブラウザ埋め込み（完了）**:
    - グローバルオブジェクトを単一の真実の源とし、`globalThis` を追加。script トップレベル `let`/`const`/`class` は `global_lexicals` に置き、TDZ・const 代入・再宣言を検査。未宣言識別子の読み出しは `ReferenceError`、`typeof` は `GetGlobalOrUndef` で未宣言名を `"undefined"` にする。
    - `Runtime::new` / `HostObject` / `HostHooks` によるブラウザ埋め込み API（`stage11_browser_embed.rs`）、strict mode（`stage13_strict_mode.rs`）、拡張組み込み（`stage14_builtins.rs`）を検証。
@@ -263,7 +263,10 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `async function*` (宣言/式・オブジェクト/クラスの async generator メソッド)、Promise を返す `next`/`return`/`throw`、FIFO 同時リクエストキュー、`Symbol.asyncIterator`/`[object AsyncGenerator]`、`await`/`yield` (yield オペランドの await、reject 時の throw 注入)、async `yield*` を実装。
    - `GetAsyncIterator`/`CallIteratorNext`/`RequireObject` を追加し、`for await...of` を async 関数/generator と module top-level await でサポート。async iterable 優先・sync iterable フォールバック、next 結果と value の await、sync 文脈/`for await...in`/`for await (;;)` のパースエラーを実装。
    - `RealmData.async_iterator_proto`/`async_generator_proto` と GC トレース (リクエストキュー/`current_request`/async frame の `generator_id`/`raw_args`) を追加。`stage21_async_generators.rs` (7 tests) と Test262 の async-generator/for-await-of ケースで検証。
-   - 制約: `yield*` の next/throw/return 引数転送なし、sync/async `for-of` の IteratorClose なし、suspended-yield async generator の `return(v)` は pending `finally` を実行せず即完了、`await` をまたぐ open upvalue の同期なし、完全な `AsyncFromSyncIterator` なし、開始が `next()` 内で同期実行され得る (microtask timing の近似)。
+   - 制約: `yield*` の next/throw/return 引数転送なし、sync/async `for-of`/`for await` のループ本体 abrupt 時の IteratorClose なし（分割代入時の IteratorClose は対応）、suspended-yield async generator の `return(v)` は pending `finally` を実行せず即完了、`await` をまたぐ open upvalue の同期なし、完全な `AsyncFromSyncIterator` なし、開始が `next()` 内で同期実行され得る (microtask timing の近似)。
+17. **Test262 修正（完了）**:
+   - `for await` の分割代入パターン（配列/オブジェクトの宣言・代入・デフォルト・Rest）と分割代入時の IteratorClose、`switch` 内 lexical 宣言の hoisting と単文宣言エラー、`Promise.all`/`allSettled`/`any`/`race` のストリーミング反復とエラー時の iterator close、TypedArray 共有 prototype accessor と constructor chain、Unicode 空白/行終端、async generator 自身の `prototype` オブジェクトと `SetFunctionName` を修正。`stage22_test262_fixes.rs` (8 tests) で検証。
+   - 残課題: async generator のパラメータ評価順序/デフォルト TDZ/`length`、for-of/for-await のループ本体 abrupt 時の iterator close、async-from-sync の tick 順序の一部、sloppy arguments/eval バインディング、strict/再宣言のパース検証、エスケープ識別子、for-let の per-iteration freshness、Promise capability/subclass constructors。
 
 ---
 
@@ -271,4 +274,4 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 - **必須ゲート（同梱 curated スイート）**: `crates/js_test262/tests/cases/` の 105 `.js` ファイルから `_FIXTURE.js` 7件を除いた 98 collected ケースを `cargo run -p js_test262 -- crates/js_test262/tests/cases` および `cargo test -p js_test262 --test compliance_suite`（`passed >= 98`、failed/crashed/timed_out 0）で検証する。`.github/workflows/ci.yml` の `cargo-check-and-test` が必須ゲートとして実行する。
 - **公式 `tc39/test262`（情報提供・非ブロッキング）**: `.github/workflows/test262-external.yml`（ワークフロー名 `test262-external`、`workflow_dispatch` と週次 `schedule` のみ）が固定コミット `3bdf15a6e251c469fea90cc613486b84272785a7` を sparse checkout し、100% 通過する小規模ディレクトリ（`test/language/statements/throw`, `test/built-ins/Object/internals`, `test/language/expressions/this`, `test/language/statements/expression`, `test/language/statements/empty`）と `--limit 30` の限定スモーク（`async-generator`, `for-await-of`, `Promise`, `let`, `addition`）のみを外部 `timeout 60s` 付きで実行する。`continue-on-error: true` で通常の `pull_request`/`push` CI はブロックせず、JSON レポートは artifact、結果は `$GITHUB_STEP_SUMMARY` に出力する。フルスイートは実行しない。
-- **プローブ時の知見（参考）**: 公式スイートで 100% 通過するのはごく小規模なディレクトリのみで、`Promise`/`Object` 全体はハングすることがあるため `--limit` と外部 `timeout` が必要。プローブ時点のランナー/ハーネス側の制約には、`propertyHelper.js` の非互換（TypedArray prototype descriptor）、strict/sloppy 二重実行なし、最小限の `$262`、テストごとの wall-clock タイムアウトなし（パニックはクラッシュ扱い）、簡略化された frontmatter、lexer の NBSP ギャップなどがある。これらはプローブ時点の制約であり、公式 Test262 全体の準拠や 100% 通過を主張しない。
+- **プローブ時の知見（参考）**: 公式スイートで 100% 通過するのはごく小規模なディレクトリのみで、`Promise`/`Object` 全体はハングすることがあるため `--limit` と外部 `timeout` が必要。プローブ時点のランナー/ハーネス側の制約には、`propertyHelper.js` の非互換（TypedArray prototype descriptor）、strict/sloppy 二重実行なし、最小限の `$262`、テストごとの wall-clock タイムアウトなし（パニックはクラッシュ扱い）、簡略化された frontmatter、lexer の NBSP ギャップなどがある（Unicode 空白/行終端はその後修正済み）。直近のローカルプローブ（参考値）: `for-await-of` 1221/1234 (98.95%)、`let` 139/145 (95.86%)、`async-generator` 478/631 (75.75%)、`Promise/all` 75/98、`allSettled` 78/104、`any` 71/94、`race` 78/94、`TypedArray` 392/1453。残課題は async generator のパラメータ評価順序/デフォルト TDZ/`length`、for-of/for-await のループ本体 abrupt 時の iterator close、async-from-sync の tick 順序の一部、sloppy arguments/eval バインディング、strict/再宣言のパース検証、エスケープ識別子、for-let の per-iteration freshness、Promise capability/subclass constructors。これらは情報提供値であり、公式 Test262 全体の準拠や 100% 通過を主張しない。

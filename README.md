@@ -154,7 +154,7 @@ cargo run -p js_test262 -- /path/to/test262/test/language/statements --limit 500
 cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json report.json
 ```
 
-終了コード: 0 = 成功（skip・`--help` を含む）、1 = 失敗・クラッシュ・タイムアウト・存在しないパス・JSON 書き込み失敗、2 = 引数エラー。同梱スイートは `.js` 全体105件のうち `_FIXTURE.js` 7件を除いた98件を収集し、`compliance_suite` は `passed >= 98` を要求します。ワークスペースの Rust テストは全231件（`#[test]`）です。
+終了コード: 0 = 成功（skip・`--help` を含む）、1 = 失敗・クラッシュ・タイムアウト・存在しないパス・JSON 書き込み失敗、2 = 引数エラー。同梱スイートは `.js` 全体105件のうち `_FIXTURE.js` 7件を除いた98件を収集し、`compliance_suite` は `passed >= 98` を要求します。ワークスペースの Rust テストは全239件（`#[test]`）です。
 
 ### 外部 Test262（情報提供・非ブロッキング）
 
@@ -193,7 +193,8 @@ timeout 60s cargo run -p js_test262 -- /tmp/test262/test/language/expressions/as
 
 ### 既知の制約
 
-- **非同期ジェネレータ / `for await`**: async/sync `yield*` は委譲先へ受け取った `next`/`throw`/`return` 引数を転送しない。sync/async `for-of` の abrupt な `break`/`continue`/`throw`/`return` で iterator の `return()` を呼ぶ IteratorClose は未実装。suspended-yield の async generator への `return(v)` は sync と同様に pending `finally` を実行せず即完了する。`await` をまたぐ open upvalue は既存の async-frame 制約を引き継ぎ、closure が変更した outer local は再開後のフレームへ同期されない。sync fallback 用の完全な `AsyncFromSyncIterator` オブジェクト/プロトタイプ（throw/return 転送）は持たず sync iterator を直接使う。async generator の開始は `next()` 内で最初の await/yield まで同期実行され得る（microtask timing は近似）。
+- **非同期ジェネレータ / `for await`**: async/sync `yield*` は委譲先へ受け取った `next`/`throw`/`return` 引数を転送しない。sync/async `for-of`/`for await` のループ本体からの abrupt な `break`/`continue`/`throw`/`return` で iterator の `return()` を呼ぶ IteratorClose は未実装（分割代入時の IteratorClose は対応）。suspended-yield の async generator への `return(v)` は sync と同様に pending `finally` を実行せず即完了する。`await` をまたぐ open upvalue は既存の async-frame 制約を引き継ぎ、closure が変更した outer local は再開後のフレームへ同期されない。sync fallback 用の完全な `AsyncFromSyncIterator` オブジェクト/プロトタイプ（throw/return 転送）は持たず sync iterator を直接使う。async generator の開始は `next()` 内で最初の await/yield まで同期実行され得る（microtask timing は近似）。
+- **Test262 準拠の残課題**: async generator のパラメータ評価順序/デフォルト TDZ/`length`、for-of/for-await のループ本体 abrupt 時の iterator close、async-from-sync の tick 順序の一部、sloppy arguments/eval バインディング、strict/再宣言のパース検証、エスケープ識別子、for-let の per-iteration freshness、Promise capability/subclass constructors。公式 Test262 全体の完全準拠は主張しない。
 
 - **RegExp**: 通常パターンは PikeVM（`MAX_PIKE_STEPS = 50_000_000`）、後方参照/後読みはバックトラッカ（`MAX_BACKTRACK_STEPS = 500_000`）で、上限超過は catchable な `RangeError`。`\p{...}` は限定サブセット（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`・`ASCII`・`White_Space`・`Script=Latin/Greek/Cyrillic`）のみ。`v` は集合演算 (`--`/`&&`)・ネストクラス・`\q{...}` を `SyntaxError` で拒否。`RegExp.prototype[Symbol.match/replace/search/split]` は未実装で、`String.prototype` 側が組み込み RegExp を直接処理する。
 - **Proxy**: `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap を経由しない。ホストオブジェクトは Proxy target にできない。

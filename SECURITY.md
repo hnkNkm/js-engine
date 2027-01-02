@@ -130,7 +130,9 @@ custom browser. Its security posture is deliberately conservative:
   (`.github/workflows/test262-external.yml`, non-blocking); the runner's harness support
   is incomplete (limited `$262`, no dual strict/sloppy execution, simplified frontmatter,
   no per-test wall-clock timeout, and known harness-file incompatibilities), so passing
-  external subsets do not imply full conformance.
+  external subsets do not imply full conformance. Recent local external subsets remain
+  partial (for example `async-generator` 478/631 and `TypedArray` 392/1453); remaining
+  gaps are tracked in `docs/architecture.md` §9.
 
 ## Supported versions
 

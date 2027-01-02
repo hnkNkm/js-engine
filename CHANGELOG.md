@@ -87,6 +87,16 @@ All notable changes to this project are documented in this file. The format is b
   allocations, and parser/JSON/clone depth caps. `browser_dom.rs` demonstrates
   `own_keys`/descriptors and a stateful traced `HostFunction`.
 
+### Fixed
+
+- **Test262-driven fixes**: `for await` destructuring binding/assignment patterns
+  and destructuring iterator close; `switch` lexical hoisting and single-statement
+  declaration errors; `Promise.all`/`allSettled`/`any`/`race` streaming iteration and
+  iterator close on error; TypedArray shared prototype accessors and constructor
+  chain; Unicode whitespace/line terminators in the lexer; async generator own
+  `prototype` object and function name. Covered by `stage22_test262_fixes.rs`
+  (8 tests).
+
 ### Changed
 
 - Host property paths in the VM now dispatch through descriptor-aware
@@ -104,9 +114,10 @@ All notable changes to this project are documented in this file. The format is b
 ### Known limitations
 
 - **Async generators / `for await`**: sync and async `yield*` do not forward
-  received `next`/`throw`/`return` arguments to the delegated iterator; iterator
-  close (`return()`) on abrupt `break`/`continue`/`throw`/`return` is not
-  implemented for sync or async `for-of`; `return(v)` on a suspended-yield async
+  received `next`/`throw`/`return` arguments to the delegated iterator; loop-body
+  iterator close (`return()`) on abrupt `break`/`continue`/`throw`/`return` is not
+  implemented for sync or async `for-of`/`for await` (destructuring iterator close
+  is covered); `return(v)` on a suspended-yield async
   generator completes immediately without running pending `finally` blocks
   (mirrors sync generators); open upvalues across `await` are closed at
   suspension and closure-mutated outer locals are not synced back on resume; the
@@ -114,6 +125,12 @@ All notable changes to this project are documented in this file. The format is b
   `AsyncFromSyncIterator` object/prototype with `throw`/`return` forwarding;
   async generator execution may start synchronously inside `next()` up to the
   first await/yield (microtask timing approximation).
+- **Test262 conformance gaps**: async generator parameter timing/default TDZ/`length`,
+  loop-body abrupt iterator close for `for-of`/`for await`, some async-from-sync
+  tick ordering, sloppy arguments/eval bindings, strict/redeclaration parse
+  validation, escaped identifiers, per-iteration for-let freshness, and Promise
+  capability/subclass constructors remain. External official Test262 subsets are
+  informational only; see `docs/architecture.md` §9.
 
 ## [0.1.0] - 2027-01-02
 
