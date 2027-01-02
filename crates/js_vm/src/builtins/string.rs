@@ -31,6 +31,193 @@ fn regex_match_step(rt: &mut Runtime, count: &mut usize) -> Result<(), VmError> 
     Ok(())
 }
 
+fn push_char_utf16(units: &mut Vec<u16>, ch: char) {
+    let mut buf = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+/// Decodes one Unicode code point starting at `i`, returning the code point and
+/// the number of UTF-16 code units consumed. Lone surrogates are returned as
+/// their own code point with width 1.
+fn next_code_point(units: &[u16], i: usize) -> (u32, usize) {
+    let unit = units[i];
+    if (0xD800..=0xDBFF).contains(&unit) {
+        if let Some(&low) = units.get(i + 1) {
+            if (0xDC00..=0xDFFF).contains(&low) {
+                let cp = 0x1_0000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                return (cp, 2);
+            }
+        }
+    }
+    (unit as u32, 1)
+}
+
+fn prev_code_point(units: &[u16], end: usize) -> (u32, usize) {
+    let unit = units[end - 1];
+    if (0xDC00..=0xDFFF).contains(&unit) && end >= 2 {
+        let high = units[end - 2];
+        if (0xD800..=0xDBFF).contains(&high) {
+            let cp = 0x1_0000 + (((high - 0xD800) as u32) << 10) + (unit - 0xDC00) as u32;
+            return (cp, 2);
+        }
+    }
+    (unit as u32, 1)
+}
+
+fn is_js_whitespace(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x0009..=0x000D
+            | 0x0020
+            | 0x00A0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+    )
+}
+
+fn trim_units(units: &[u16], trim_start: bool, trim_end: bool) -> (usize, usize) {
+    let mut start = 0usize;
+    let mut end = units.len();
+    if trim_start {
+        while start < end {
+            let (cp, width) = next_code_point(units, start);
+            if is_js_whitespace(cp) {
+                start += width;
+            } else {
+                break;
+            }
+        }
+    }
+    if trim_end {
+        while end > start {
+            let (cp, width) = prev_code_point(units, end);
+            if is_js_whitespace(cp) {
+                end -= width;
+            } else {
+                break;
+            }
+        }
+    }
+    (start, end)
+}
+
+fn find_units_from(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(start.min(hay.len()));
+    }
+    if start > hay.len() || needle.len() > hay.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    (start..=last).find(|&i| hay[i..i + needle.len()] == *needle)
+}
+
+fn map_case_units(units: &[u16], upper: bool) -> Vec<u16> {
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let (cp, width) = next_code_point(units, i);
+        if let Some(ch) = char::from_u32(cp) {
+            if upper {
+                for mapped in ch.to_uppercase() {
+                    push_char_utf16(&mut out, mapped);
+                }
+            } else {
+                for mapped in ch.to_lowercase() {
+                    push_char_utf16(&mut out, mapped);
+                }
+            }
+        } else {
+            out.extend_from_slice(&units[i..i + width]);
+        }
+        i += width;
+    }
+    out
+}
+
+fn split_limit(args: &[JsValue]) -> usize {
+    match args.get(1) {
+        None => usize::MAX,
+        Some(v) if v.is_undefined() => usize::MAX,
+        Some(v) => {
+            let n = v.to_number_lossy();
+            if !n.is_finite() || n == 0.0 {
+                return 0;
+            }
+            n.trunc().rem_euclid(4_294_967_296.0) as usize
+        }
+    }
+}
+
+fn invoke_string_replacer_units(
+    rt: &mut Runtime,
+    realm: RealmId,
+    repl_fn: JsValue,
+    s_units: &[u16],
+    start: usize,
+    end: usize,
+) -> Result<Vec<u16>, VmError> {
+    let root = rt.push_root(repl_fn);
+    let matched = alloc_js_string_utf16(rt, &s_units[start..end]);
+    rt.push_root(matched);
+    let full = alloc_js_string_utf16(rt, s_units);
+    rt.push_root(full);
+    let call_args = [matched, JsValue::from_int32(start as i32), full];
+    let res = rt.call_value(realm, repl_fn, JsValue::UNDEFINED, &call_args);
+    rt.pop_roots(root);
+    let val = res?;
+    Ok(string_units(rt, val))
+}
+
+fn expand_string_replacement(
+    rt: &mut Runtime,
+    repl: &[u16],
+    s_units: &[u16],
+    match_start: usize,
+    match_end: usize,
+) -> Result<Vec<u16>, VmError> {
+    let mut out = Vec::with_capacity(repl.len());
+    let mut i = 0usize;
+    let mut work = 0usize;
+    while i < repl.len() {
+        rt.work_step(&mut work)?;
+        if repl[i] == b'$' as u16 && i + 1 < repl.len() {
+            match repl[i + 1] {
+                0x24 => {
+                    out.push(0x24);
+                    i += 2;
+                    continue;
+                }
+                0x26 => {
+                    out.extend_from_slice(&s_units[match_start..match_end]);
+                    i += 2;
+                    continue;
+                }
+                0x60 => {
+                    out.extend_from_slice(&s_units[..match_start]);
+                    i += 2;
+                    continue;
+                }
+                0x27 => {
+                    out.extend_from_slice(&s_units[match_end..]);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(repl[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
 pub fn install(rt: &mut Runtime, realm: RealmId) {
     let (obj_proto, str_proto) = {
         let r = &rt.realms[realm.0 as usize];
@@ -195,8 +382,12 @@ fn static_raw(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    let mut out = String::new();
+    let mut out: Vec<u16> = Vec::new();
     let subs = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut_append = |rt: &mut Runtime, out: &mut Vec<u16>, val: JsValue| {
+        let units = string_units(rt, val);
+        out.extend_from_slice(&units);
+    };
     let mut work = 0usize;
     if let Some(raw_arr) = raw_val.as_array() {
         let elems = rt.heap.arrays.get(raw_arr.0).elements.clone();
@@ -204,12 +395,12 @@ fn static_raw(
         for (i, el) in elems.into_iter().enumerate() {
             rt.work_step(&mut work)?;
             if (work & 1023) == 0 {
-                ensure_string_output(rt, out.len(), "Invalid string length")?;
+                ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
             }
-            out.push_str(&rt.format_value(el));
+            mut_append(rt, &mut out, el);
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    out.push_str(&rt.format_value(sub));
+                    mut_append(rt, &mut out, sub);
                 }
             }
         }
@@ -219,36 +410,35 @@ fn static_raw(
         for i in 0..len {
             rt.work_step(&mut work)?;
             if (work & 1023) == 0 {
-                ensure_string_output(rt, out.len(), "Invalid string length")?;
+                ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
             }
             let k_atom = rt.atoms.intern(&i.to_string());
             let el = rt.get_object_prop_with_getter(realm, raw_obj, k_atom.into())?;
-            out.push_str(&rt.format_value(el));
+            mut_append(rt, &mut out, el);
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    out.push_str(&rt.format_value(sub));
+                    mut_append(rt, &mut out, sub);
                 }
             }
         }
     } else if raw_val.is_string() {
-        let s = rt.format_value(raw_val);
-        let chars: Vec<char> = s.chars().collect();
-        let len = chars.len();
-        for (i, ch) in chars.into_iter().enumerate() {
+        let units = string_units(rt, raw_val);
+        let len = units.len();
+        for (i, unit) in units.into_iter().enumerate() {
             rt.work_step(&mut work)?;
             if (work & 1023) == 0 {
-                ensure_string_output(rt, out.len(), "Invalid string length")?;
+                ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
             }
-            out.push(ch);
+            out.push(unit);
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    out.push_str(&rt.format_value(sub));
+                    mut_append(rt, &mut out, sub);
                 }
             }
         }
     }
-    ensure_string_output(rt, out.len(), "Invalid string length")?;
-    Ok(rt.alloc_string_value(&out))
+    ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn proto_to_string(
@@ -465,23 +655,56 @@ fn proto_substr(
     Ok(alloc_js_string_utf16(rt, &units[s_idx..e_idx]))
 }
 
+fn arg_string_units(rt: &Runtime, args: &[JsValue], index: usize) -> Vec<u16> {
+    match args.get(index) {
+        Some(&v) => string_units(rt, v),
+        None => "undefined".encode_utf16().collect(),
+    }
+}
+
+fn clamp_start_position(args: &[JsValue], index: usize, len: usize) -> usize {
+    match args.get(index) {
+        None => 0,
+        Some(v) if v.is_undefined() => 0,
+        Some(v) => {
+            let n = v.to_number_lossy();
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n == f64::INFINITY || n >= len as f64 {
+                len
+            } else {
+                n.trunc() as usize
+            }
+        }
+    }
+}
+
+fn clamp_end_position(args: &[JsValue], index: usize, len: usize) -> usize {
+    match args.get(index) {
+        None => len,
+        Some(v) if v.is_undefined() => len,
+        Some(v) => {
+            let n = v.to_number_lossy();
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else if n == f64::INFINITY || n >= len as f64 {
+                len
+            } else {
+                n.trunc() as usize
+            }
+        }
+    }
+}
+
 fn proto_index_of(
     rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay = rt.format_value(this);
-    let needle = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    let from = args
-        .get(1)
-        .map(|v| v.to_number_lossy().max(0.0) as usize)
-        .unwrap_or(0);
-    let hay_units: Vec<u16> = hay.encode_utf16().collect();
-    let needle_units: Vec<u16> = needle.encode_utf16().collect();
+    let hay_units = string_units(rt, this);
+    let needle_units = arg_string_units(rt, args, 0);
+    let from = clamp_start_position(args, 1, hay_units.len());
     if needle_units.is_empty() {
         return Ok(JsValue::from_int32(from.min(hay_units.len()) as i32));
     }
@@ -504,21 +727,37 @@ fn proto_last_index_of(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay = rt.format_value(this);
-    let needle = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    let hay_units: Vec<u16> = hay.encode_utf16().collect();
-    let needle_units: Vec<u16> = needle.encode_utf16().collect();
+    let hay_units = string_units(rt, this);
+    let needle_units = arg_string_units(rt, args, 0);
+    let pos = match args.get(1) {
+        None => f64::INFINITY,
+        Some(v) if v.is_undefined() => f64::INFINITY,
+        Some(v) => {
+            let n = v.to_number_lossy();
+            if n.is_nan() {
+                f64::INFINITY
+            } else {
+                n.trunc()
+            }
+        }
+    };
+    if pos < 0.0 {
+        return Ok(JsValue::from_int32(-1));
+    }
+    let max_pos = if pos.is_infinite() {
+        hay_units.len()
+    } else {
+        (pos as usize).min(hay_units.len())
+    };
     if needle_units.is_empty() {
-        return Ok(JsValue::from_int32(hay_units.len() as i32));
+        return Ok(JsValue::from_int32(max_pos as i32));
     }
     if needle_units.len() > hay_units.len() {
         return Ok(JsValue::from_int32(-1));
     }
+    let last_start = (hay_units.len() - needle_units.len()).min(max_pos);
     let mut work = 0usize;
-    for i in (0..=(hay_units.len() - needle_units.len())).rev() {
+    for i in (0..=last_start).rev() {
         rt.work_step(&mut work)?;
         if hay_units[i..i + needle_units.len()] == needle_units[..] {
             return Ok(JsValue::from_int32(i as i32));
@@ -533,12 +772,15 @@ fn proto_includes(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay = rt.format_value(this);
-    let needle = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    Ok(JsValue::from_bool(hay.contains(&needle)))
+    let hay_units = string_units(rt, this);
+    let needle_units = arg_string_units(rt, args, 0);
+    let from = clamp_start_position(args, 1, hay_units.len());
+    if from > hay_units.len() {
+        return Ok(JsValue::from_bool(false));
+    }
+    Ok(JsValue::from_bool(
+        find_units_from(&hay_units, &needle_units, from).is_some(),
+    ))
 }
 
 fn proto_starts_with(
@@ -547,12 +789,12 @@ fn proto_starts_with(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay = rt.format_value(this);
-    let needle = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    Ok(JsValue::from_bool(hay.starts_with(&needle)))
+    let hay_units = string_units(rt, this);
+    let needle_units = arg_string_units(rt, args, 0);
+    let start = clamp_start_position(args, 1, hay_units.len());
+    let matches = start + needle_units.len() <= hay_units.len()
+        && hay_units[start..start + needle_units.len()] == needle_units[..];
+    Ok(JsValue::from_bool(matches))
 }
 
 fn proto_ends_with(
@@ -561,12 +803,22 @@ fn proto_ends_with(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay = rt.format_value(this);
-    let needle = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    Ok(JsValue::from_bool(hay.ends_with(&needle)))
+    let hay_units = string_units(rt, this);
+    let needle_units = arg_string_units(rt, args, 0);
+    let end = clamp_end_position(args, 1, hay_units.len());
+    let matches =
+        needle_units.len() <= end && hay_units[end - needle_units.len()..end] == needle_units[..];
+    Ok(JsValue::from_bool(matches))
+}
+
+fn trim_with(rt: &mut Runtime, this: JsValue, start: bool, end: bool) -> Result<JsValue, VmError> {
+    let units = string_units(rt, this);
+    let (from, to) = trim_units(&units, start, end);
+    if from >= to {
+        Ok(JsValue::EMPTY_STR)
+    } else {
+        Ok(alloc_js_string_utf16(rt, &units[from..to]))
+    }
 }
 
 fn proto_trim(
@@ -575,8 +827,7 @@ fn proto_trim(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    Ok(rt.alloc_string_value(s.trim()))
+    trim_with(rt, this, true, true)
 }
 
 fn proto_trim_start(
@@ -585,8 +836,7 @@ fn proto_trim_start(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    Ok(rt.alloc_string_value(s.trim_start()))
+    trim_with(rt, this, true, false)
 }
 
 fn proto_trim_end(
@@ -595,8 +845,7 @@ fn proto_trim_end(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    Ok(rt.alloc_string_value(s.trim_end()))
+    trim_with(rt, this, false, true)
 }
 
 fn proto_to_lower(
@@ -605,8 +854,9 @@ fn proto_to_lower(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this).to_lowercase();
-    Ok(rt.alloc_string_value(&s))
+    let units = string_units(rt, this);
+    let mapped = map_case_units(&units, false);
+    Ok(alloc_js_string_utf16(rt, &mapped))
 }
 
 fn proto_to_upper(
@@ -615,8 +865,9 @@ fn proto_to_upper(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this).to_uppercase();
-    Ok(rt.alloc_string_value(&s))
+    let units = string_units(rt, this);
+    let mapped = map_case_units(&units, true);
+    Ok(alloc_js_string_utf16(rt, &mapped))
 }
 
 fn proto_repeat(
@@ -625,12 +876,12 @@ fn proto_repeat(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
+    let units = string_units(rt, this);
     let n = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !n.is_finite() || n < 0.0 {
         return Err(VmError::RangeError("invalid repeat count".into()));
     }
-    if s.is_empty() || n == 0.0 {
+    if units.is_empty() || n == 0.0 {
         return Ok(JsValue::EMPTY_STR);
     }
     let count_f = n.trunc();
@@ -638,21 +889,21 @@ fn proto_repeat(
         return Err(VmError::RangeError("Invalid string length".into()));
     }
     let count = count_f as usize;
-    let byte_len = s
+    let total_units = units
         .len()
         .checked_mul(count)
         .ok_or_else(|| VmError::RangeError("Invalid string length".into()))?;
-    if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+    if total_units > crate::vm::MAX_SINGLE_ALLOC_BYTES {
         return Err(VmError::RangeError("Invalid string length".into()));
     }
-    ensure_string_output(rt, byte_len, "Invalid string length")?;
-    let mut out = String::with_capacity(byte_len);
+    ensure_string_output(rt, total_units, "Invalid string length")?;
+    let mut out = Vec::with_capacity(total_units);
     let mut work = 0usize;
     for _ in 0..count {
         rt.work_step(&mut work)?;
-        out.push_str(&s);
+        out.extend_from_slice(&units);
     }
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn pad_target(args: &[JsValue]) -> Result<usize, VmError> {
@@ -671,21 +922,17 @@ fn build_padding(
     rt: &mut Runtime,
     target: usize,
     cur_len: usize,
-    fill: &str,
-) -> Result<String, VmError> {
-    if cur_len >= target || fill.is_empty() {
-        return Ok(String::new());
+    fill_units: &[u16],
+) -> Result<Vec<u16>, VmError> {
+    if cur_len >= target || fill_units.is_empty() {
+        return Ok(Vec::new());
     }
     let pad_needed = target - cur_len;
     ensure_string_output(rt, target.saturating_mul(2), "Invalid string length")?;
-    let fill_units: Vec<u16> = fill.encode_utf16().collect();
-    if fill_units.is_empty() {
-        return Ok(String::new());
-    }
     let mut pad = Vec::with_capacity(pad_needed);
     let mut work = 0usize;
     while pad.len() < pad_needed {
-        for &u in &fill_units {
+        for &u in fill_units {
             if pad.len() >= pad_needed {
                 break;
             }
@@ -693,7 +940,7 @@ fn build_padding(
             pad.push(u);
         }
     }
-    Ok(String::from_utf16_lossy(&pad))
+    Ok(pad)
 }
 
 fn proto_pad_start(
@@ -702,21 +949,21 @@ fn proto_pad_start(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
+    let units = string_units(rt, this);
     let target = pad_target(args)?;
-    let fill = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_else(|| " ".into());
-    let cur_len = s.encode_utf16().count();
-    if cur_len >= target || fill.is_empty() {
-        return Ok(rt.alloc_string_value(&s));
+    let fill_units = match args.get(1) {
+        Some(v) if !v.is_undefined() => string_units(rt, *v),
+        _ => vec![u16::from(b' ')],
+    };
+    let cur_len = units.len();
+    if cur_len >= target || fill_units.is_empty() {
+        return Ok(alloc_js_string_utf16(rt, &units));
     }
-    let pad = build_padding(rt, target, cur_len, &fill)?;
-    let mut out = pad;
-    out.push_str(&s);
-    Ok(rt.alloc_string_value(&out))
+    let pad = build_padding(rt, target, cur_len, &fill_units)?;
+    let mut out = Vec::with_capacity(pad.len() + units.len());
+    out.extend_from_slice(&pad);
+    out.extend_from_slice(&units);
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn proto_pad_end(
@@ -725,21 +972,21 @@ fn proto_pad_end(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
+    let units = string_units(rt, this);
     let target = pad_target(args)?;
-    let fill = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_else(|| " ".into());
-    let cur_len = s.encode_utf16().count();
-    if cur_len >= target || fill.is_empty() {
-        return Ok(rt.alloc_string_value(&s));
+    let fill_units = match args.get(1) {
+        Some(v) if !v.is_undefined() => string_units(rt, *v),
+        _ => vec![u16::from(b' ')],
+    };
+    let cur_len = units.len();
+    if cur_len >= target || fill_units.is_empty() {
+        return Ok(alloc_js_string_utf16(rt, &units));
     }
-    let pad = build_padding(rt, target, cur_len, &fill)?;
-    let mut out = s;
-    out.push_str(&pad);
-    Ok(rt.alloc_string_value(&out))
+    let pad = build_padding(rt, target, cur_len, &fill_units)?;
+    let mut out = Vec::with_capacity(units.len() + pad.len());
+    out.extend_from_slice(&units);
+    out.extend_from_slice(&pad);
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn replacement_expand(
@@ -840,20 +1087,43 @@ fn replacement_expand(
     Ok(out)
 }
 
+fn push_split_part(
+    rt: &mut Runtime,
+    parts: &mut Vec<JsValue>,
+    work: &mut usize,
+    units: &[u16],
+) -> Result<(), VmError> {
+    rt.alloc_work_step(work)?;
+    if (*work & 1023) == 0 {
+        let extra = parts.len().saturating_mul(std::mem::size_of::<JsValue>());
+        rt.ensure_heap_bytes(extra)?;
+    }
+    let v = alloc_js_string_utf16(rt, units);
+    rt.push_root(v);
+    parts.push(v);
+    Ok(())
+}
+
 fn proto_split(
     rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    let mut parts: Vec<JsValue> = Vec::new();
+    let limit = split_limit(args);
+    if limit == 0 {
+        return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
+    }
     if let Some(sep_val) = args.first().copied() {
         if let Some((_, re)) = crate::builtins::regexp::get_compiled_regexp(rt, sep_val) {
+            // RegExp execution in regexp.rs operates on `&str`, so this path
+            // remains lossy for strings containing lone surrogates.
+            let s = rt.format_value(this);
             let root = rt.roots.len();
+            let mut parts: Vec<JsValue> = Vec::new();
             let mut cursor_b = 0usize;
             let mut match_count = 0usize;
-            while cursor_b <= s.len() {
+            'outer: while cursor_b <= s.len() && parts.len() < limit {
                 if let Err(err) = regex_match_step(rt, &mut match_count) {
                     rt.pop_roots(root);
                     return Err(err);
@@ -876,7 +1146,13 @@ fn proto_split(
                 let piece = rt.alloc_string_value(&s[cursor_b..sb]);
                 rt.push_root(piece);
                 parts.push(piece);
+                if parts.len() >= limit {
+                    break 'outer;
+                }
                 for g in &groups[1..] {
+                    if parts.len() >= limit {
+                        break 'outer;
+                    }
                     match g {
                         Some((gs, ge)) => {
                             let v = rt.alloc_string_value(&s[*gs..*ge]);
@@ -901,48 +1177,53 @@ fn proto_split(
             return Ok(arr);
         }
     }
+    let s_units = string_units(rt, this);
     let root = rt.roots.len();
+    let mut parts: Vec<JsValue> = Vec::new();
     let mut work = 0usize;
     match args.first().copied() {
         None => {
-            let v = rt.alloc_string_value(&s);
+            let v = alloc_js_string_utf16(rt, &s_units);
             rt.push_root(v);
             parts.push(v);
         }
         Some(v) if v.is_undefined() => {
-            let v = rt.alloc_string_value(&s);
+            let v = alloc_js_string_utf16(rt, &s_units);
             rt.push_root(v);
             parts.push(v);
         }
         Some(sep_val) => {
-            let sep = rt.format_value(sep_val);
-            if sep.is_empty() {
-                for ch in s.chars() {
-                    if let Err(err) = rt.alloc_work_step(&mut work) {
+            let sep_units = string_units(rt, sep_val);
+            if sep_units.is_empty() {
+                for &unit in &s_units {
+                    if parts.len() >= limit {
+                        break;
+                    }
+                    if let Err(err) = push_split_part(rt, &mut parts, &mut work, &[unit]) {
                         rt.pop_roots(root);
                         return Err(err);
                     }
-                    let mut buf = [0u8; 4];
-                    let v = rt.alloc_string_value(ch.encode_utf8(&mut buf));
-                    rt.push_root(v);
-                    parts.push(v);
                 }
             } else {
-                for piece in s.split(&sep) {
-                    if let Err(err) = rt.alloc_work_step(&mut work) {
-                        rt.pop_roots(root);
-                        return Err(err);
-                    }
-                    if (work & 1023) == 0 {
-                        let extra = parts.len().saturating_mul(std::mem::size_of::<JsValue>());
-                        if let Err(err) = rt.ensure_heap_bytes(extra) {
+                let mut cursor = 0usize;
+                while parts.len() < limit {
+                    if let Some(pos) = find_units_from(&s_units, &sep_units, cursor) {
+                        if let Err(err) =
+                            push_split_part(rt, &mut parts, &mut work, &s_units[cursor..pos])
+                        {
                             rt.pop_roots(root);
                             return Err(err);
                         }
+                        cursor = pos + sep_units.len();
+                    } else {
+                        if let Err(err) =
+                            push_split_part(rt, &mut parts, &mut work, &s_units[cursor..])
+                        {
+                            rt.pop_roots(root);
+                            return Err(err);
+                        }
+                        break;
                     }
-                    let v = rt.alloc_string_value(piece);
-                    rt.push_root(v);
-                    parts.push(v);
                 }
             }
         }
@@ -1013,11 +1294,13 @@ fn proto_replace(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let repl_fn = repl_val.is_function().then_some(repl_val);
     if let Some((_, re)) = crate::builtins::regexp::get_compiled_regexp(rt, search_val) {
+        // RegExp execution in regexp.rs operates on `&str`, so this path
+        // remains lossy for strings containing lone surrogates.
+        let s = rt.format_value(this);
         if !re.global {
             let Some(groups) = crate::builtins::regexp::exec_compiled(rt, &re, &s, 0)? else {
                 return Ok(rt.alloc_string_value(&s));
@@ -1041,24 +1324,25 @@ fn proto_replace(
         ensure_string_output(rt, out.len(), "Invalid string length")?;
         return Ok(rt.alloc_string_value(&out));
     }
-    let search = rt.format_value(search_val);
-    if let Some(pos) = s.find(&search) {
-        let groups = [Some((pos, pos + search.len()))];
-        let repl = match repl_fn {
-            Some(f) => invoke_replacer(rt, realm, f, &s, None, &groups)?,
+    let s_units = string_units(rt, this);
+    let search_units = string_units(rt, search_val);
+    if let Some(pos) = find_units_from(&s_units, &search_units, 0) {
+        let end = pos + search_units.len();
+        let repl_units = match repl_fn {
+            Some(f) => invoke_string_replacer_units(rt, realm, f, &s_units, pos, end)?,
             None => {
-                let fixed = rt.format_value(repl_val);
-                replacement_expand(rt, &fixed, &s, None, &groups)?
+                let repl_src = string_units(rt, repl_val);
+                expand_string_replacement(rt, &repl_src, &s_units, pos, end)?
             }
         };
-        let mut out = String::with_capacity(s.len().saturating_add(repl.len()));
-        out.push_str(&s[..pos]);
-        out.push_str(&repl);
-        out.push_str(&s[pos + search.len()..]);
-        ensure_string_output(rt, out.len(), "Invalid string length")?;
-        return Ok(rt.alloc_string_value(&out));
+        let mut out = Vec::with_capacity(s_units.len().saturating_add(repl_units.len()));
+        out.extend_from_slice(&s_units[..pos]);
+        out.extend_from_slice(&repl_units);
+        out.extend_from_slice(&s_units[end..]);
+        ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
+        return Ok(alloc_js_string_utf16(rt, &out));
     }
-    Ok(rt.alloc_string_value(&s))
+    Ok(alloc_js_string_utf16(rt, &s_units))
 }
 
 fn proto_replace_all(
@@ -1067,81 +1351,73 @@ fn proto_replace_all(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let repl_fn = repl_val.is_function().then_some(repl_val);
     if let Some((_, re)) = crate::builtins::regexp::get_compiled_regexp(rt, search_val) {
+        // RegExp execution in regexp.rs operates on `&str`, so this path
+        // remains lossy for strings containing lone surrogates.
+        let s = rt.format_value(this);
         let out = regex_replace_all_fn(rt, realm, &s, &re, repl_val, repl_fn)?;
         ensure_string_output(rt, out.len(), "Invalid string length")?;
         return Ok(rt.alloc_string_value(&out));
     }
-    let search = rt.format_value(search_val);
-    if let Some(f) = repl_fn {
-        let mut out = String::with_capacity(s.len());
-        let mut cursor = 0usize;
-        let mut work = 0usize;
-        if search.is_empty() {
-            for (pos, ch) in s.char_indices() {
-                rt.work_step(&mut work)?;
-                if (work & 1023) == 0 {
-                    ensure_string_output(rt, out.len(), "Invalid string length")?;
-                }
-                let rep = invoke_replacer(rt, realm, f, &s, None, &[Some((pos, pos))])?;
-                out.push_str(&rep);
-                out.push(ch);
-            }
-            let rep = invoke_replacer(rt, realm, f, &s, None, &[Some((s.len(), s.len()))])?;
-            out.push_str(&rep);
-        } else {
-            while let Some(rel) = s[cursor..].find(&search) {
-                rt.work_step(&mut work)?;
-                if (work & 1023) == 0 {
-                    ensure_string_output(rt, out.len(), "Invalid string length")?;
-                }
-                let pos = cursor + rel;
-                out.push_str(&s[cursor..pos]);
-                let rep =
-                    invoke_replacer(rt, realm, f, &s, None, &[Some((pos, pos + search.len()))])?;
-                out.push_str(&rep);
-                cursor = pos + search.len();
-            }
-            out.push_str(&s[cursor..]);
-        }
-        ensure_string_output(rt, out.len(), "Invalid string length")?;
-        return Ok(rt.alloc_string_value(&out));
-    }
-    let repl = rt.format_value(repl_val);
-    let mut out = String::with_capacity(s.len());
-    let mut work = 0usize;
-    if search.is_empty() {
-        let mut last = 0usize;
-        for (pos, ch) in s.char_indices() {
-            rt.work_step(&mut work)?;
-            out.push_str(&repl);
-            out.push_str(&s[last..pos]);
-            out.push(ch);
-            last = pos + ch.len_utf8();
-        }
-        rt.work_step(&mut work)?;
-        out.push_str(&repl);
-        out.push_str(&s[last..]);
+    let s_units = string_units(rt, this);
+    let search_units = string_units(rt, search_val);
+    let fixed_repl = if repl_fn.is_none() {
+        Some(string_units(rt, repl_val))
     } else {
-        let mut cursor = 0usize;
-        while let Some(rel) = s[cursor..].find(&search) {
+        None
+    };
+    let mut out = Vec::with_capacity(s_units.len());
+    let mut work = 0usize;
+    if search_units.is_empty() {
+        for pos in 0..=s_units.len() {
             rt.work_step(&mut work)?;
             if (work & 1023) == 0 {
-                ensure_string_output(rt, out.len(), "Invalid string length")?;
+                ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
             }
-            let pos = cursor + rel;
-            out.push_str(&s[cursor..pos]);
-            out.push_str(&repl);
-            cursor = pos + search.len();
+            let rep_units = match repl_fn {
+                Some(f) => invoke_string_replacer_units(rt, realm, f, &s_units, pos, pos)?,
+                None => expand_string_replacement(
+                    rt,
+                    fixed_repl.as_deref().unwrap_or(&[]),
+                    &s_units,
+                    pos,
+                    pos,
+                )?,
+            };
+            out.extend_from_slice(&rep_units);
+            if pos < s_units.len() {
+                out.push(s_units[pos]);
+            }
         }
-        out.push_str(&s[cursor..]);
+    } else {
+        let mut cursor = 0usize;
+        while let Some(pos) = find_units_from(&s_units, &search_units, cursor) {
+            rt.work_step(&mut work)?;
+            if (work & 1023) == 0 {
+                ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
+            }
+            out.extend_from_slice(&s_units[cursor..pos]);
+            let end = pos + search_units.len();
+            let rep_units = match repl_fn {
+                Some(f) => invoke_string_replacer_units(rt, realm, f, &s_units, pos, end)?,
+                None => expand_string_replacement(
+                    rt,
+                    fixed_repl.as_deref().unwrap_or(&[]),
+                    &s_units,
+                    pos,
+                    end,
+                )?,
+            };
+            out.extend_from_slice(&rep_units);
+            cursor = end;
+        }
+        out.extend_from_slice(&s_units[cursor..]);
     }
-    ensure_string_output(rt, out.len(), "Invalid string length")?;
-    Ok(rt.alloc_string_value(&out))
+    ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn regex_replace_all_fn(
@@ -1391,19 +1667,21 @@ fn proto_string_iterator(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
+    let units = string_units(rt, this);
     let root = rt.roots.len();
     let mut chars = Vec::new();
     let mut work = 0usize;
-    for ch in s.chars() {
+    let mut i = 0usize;
+    while i < units.len() {
         if let Err(err) = rt.alloc_work_step(&mut work) {
             rt.pop_roots(root);
             return Err(err);
         }
-        let mut buf = [0u8; 4];
-        let v = rt.alloc_string_value(ch.encode_utf8(&mut buf));
+        let (_, width) = next_code_point(&units, i);
+        let v = alloc_js_string_utf16(rt, &units[i..i + width]);
         rt.push_root(v);
         chars.push(v);
+        i += width;
     }
     let arr = rt.heap.alloc_array(chars);
     rt.pop_roots(root);
