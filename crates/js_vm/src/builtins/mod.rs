@@ -98,6 +98,51 @@ pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
     proxy_reflect::install(rt, realm);
     typed_array::install(rt, realm);
     clone::install(rt, realm);
+
+    // Host-driven timers: the engine never keeps its own timer loop. The delay
+    // argument is advisory and the callback is scheduled through HostHooks.
+    rt.define_global_fn(realm, "setTimeout", global_set_timeout);
+    rt.define_global_fn(realm, "clearTimeout", global_clear_timeout);
+}
+
+fn global_set_timeout(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let id = rt.schedule_task(realm, callback)?;
+    Ok(JsValue::from_number(id as f64))
+}
+
+fn global_clear_timeout(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(value) = args.first().copied() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let id = if let Some(i) = value.as_int32() {
+        if i >= 0 {
+            Some(i as u64)
+        } else {
+            None
+        }
+    } else {
+        let n = value.to_number_lossy();
+        if n.is_finite() && n >= 0.0 && n <= u64::MAX as f64 {
+            Some(n.trunc() as u64)
+        } else {
+            None
+        }
+    };
+    if let Some(id) = id {
+        let _ = rt.cancel_task(realm, id);
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn native_console_log(

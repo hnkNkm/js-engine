@@ -86,7 +86,7 @@ fn proto_call(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if !this.is_function() {
+    if !rt.is_callable_value(this) {
         return Err(VmError::TypeError(
             "Function.prototype.call called on non-function".into(),
         ));
@@ -102,7 +102,7 @@ fn proto_apply(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if !this.is_function() {
+    if !rt.is_callable_value(this) {
         return Err(VmError::TypeError(
             "Function.prototype.apply called on non-function".into(),
         ));
@@ -141,7 +141,7 @@ fn proto_bind(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     rt.gc_safepoint()?;
-    if !this.is_function() {
+    if !rt.is_callable_value(this) {
         return Err(VmError::TypeError(
             "Function.prototype.bind called on non-function".into(),
         ));
@@ -170,6 +170,12 @@ fn proto_bind(
             ),
             None => ("bound".into(), false),
         }
+    } else if let Some(host_id) = this.as_host_object() {
+        let (name, ctor) = {
+            let host = rt.heap.host_objects.get(host_id.0).borrow();
+            (format!("bound {}", host.type_name()), host.is_constructor())
+        };
+        (name, ctor)
     } else {
         ("bound".into(), false)
     };
@@ -208,6 +214,19 @@ fn proto_to_string(
         };
         let name = rt.atoms.get(entry.name).to_string();
         return Ok(rt.alloc_string_value(&format!("function {name}() {{ [native code] }}")));
+    }
+    if let Some(host_id) = this.as_host_object() {
+        let name = {
+            let host = rt.heap.host_objects.get(host_id.0).borrow();
+            if host.is_callable() {
+                Some(host.type_name().to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(name) = name {
+            return Ok(rt.alloc_string_value(&format!("function {name}() {{ [native code] }}")));
+        }
     }
     Err(VmError::TypeError(
         "Function.prototype.toString requires a function".into(),

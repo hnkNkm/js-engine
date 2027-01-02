@@ -23,8 +23,9 @@ use crate::builtins::promise::{
     reject_promise, resolve_promise, PromiseReaction, PromiseState,
 };
 use crate::embedder::{
-    GlobalLexicalBinding, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,
-    ModuleExportEntry, ModuleRecord, RealmData, StdoutHostHooks, VmError,
+    GlobalLexicalBinding, HostHooks, HostObject, HostPropertyDescriptor, InterruptHandle,
+    MicrotaskJob, MicrotaskQueue, ModuleExportEntry, ModuleRecord, RealmData, StdoutHostHooks,
+    VmError,
 };
 use crate::gc::{GcNode, TraceSink, Tracer};
 use crate::heap::{
@@ -95,6 +96,7 @@ pub struct Runtime {
     pub realms: Vec<RealmData>,
     pub hooks: Box<dyn HostHooks>,
     pub microtasks: MicrotaskQueue,
+    scheduled_tasks: HashMap<(u32, u64), JsValue>,
     pub interrupt: InterruptHandle,
     pub max_fuel: u64,
     pub max_call_stack_depth: usize,
@@ -126,6 +128,7 @@ impl Runtime {
             realms: Vec::new(),
             hooks,
             microtasks: MicrotaskQueue::new(),
+            scheduled_tasks: HashMap::new(),
             interrupt: InterruptHandle::new(),
             max_fuel: DEFAULT_MAX_FUEL,
             max_call_stack_depth: DEFAULT_MAX_CALL_STACK_DEPTH,
@@ -244,8 +247,9 @@ impl Runtime {
     /// slot may be reused by a later `create_realm()`.
     ///
     /// Returns `false` for the default realm (realm 0), unknown or already
-    /// destroyed realms. Jobs already sitting in the shared microtask queue are
-    /// not tagged with a realm and are left for the embedder to drain first.
+    /// destroyed realms. Queued microtasks and scheduled host tasks belonging
+    /// to the realm are removed; remaining hosts may still hold callbacks until
+    /// their own cancellation hook runs.
     pub fn destroy_realm(&mut self, realm: RealmId) -> bool {
         if realm.0 == 0 {
             return false;
@@ -262,6 +266,17 @@ impl Runtime {
         data.module_records.clear();
         data.cell_exports.clear();
         data.promise_rejection_tracker = JsValue::UNDEFINED;
+        self.microtasks.remove_realm(realm);
+        let task_ids: Vec<u64> = self
+            .scheduled_tasks
+            .keys()
+            .filter(|&&(task_realm, _)| task_realm == realm.0)
+            .map(|&(_, id)| id)
+            .collect();
+        for id in task_ids {
+            self.hooks.cancel_task(realm, id);
+            self.scheduled_tasks.remove(&(realm.0, id));
+        }
         true
     }
 
@@ -312,27 +327,25 @@ impl Runtime {
         if self.in_rejection_tracker {
             return;
         }
-        let realm = self.default_realm();
+        let realm = promise_realm(self, promise);
         if !self.is_realm_alive(realm) {
             return;
         }
-        let tracker = self.realms[realm.0 as usize].promise_rejection_tracker;
-        if !tracker.is_function() && !tracker.is_native_fn() {
-            return;
-        }
+        let promise_val = JsValue::from_object(promise);
         self.in_rejection_tracker = true;
-        let root = self.push_root(JsValue::from_object(promise));
+        let root = self.push_root(promise_val);
         self.push_root(reason);
-        let _ = self.call_value(
-            realm,
-            tracker,
-            JsValue::UNDEFINED,
-            &[
-                JsValue::from_object(promise),
-                reason,
-                JsValue::from_bool(handled),
-            ],
-        );
+        self.hooks
+            .on_unhandled_rejection(realm, promise_val, reason, handled);
+        let tracker = self.realms[realm.0 as usize].promise_rejection_tracker;
+        if tracker.is_function() {
+            let _ = self.call_value(
+                realm,
+                tracker,
+                JsValue::UNDEFINED,
+                &[promise_val, reason, JsValue::from_bool(handled)],
+            );
+        }
         self.pop_roots(root);
         self.in_rejection_tracker = false;
     }
@@ -446,6 +459,43 @@ impl Runtime {
 
     pub fn has_pending_microtasks(&self) -> bool {
         !self.microtasks.is_empty()
+    }
+
+    /// Returns true when at least one queued microtask belongs to `realm`.
+    pub fn has_pending_microtasks_for(&self, realm: RealmId) -> bool {
+        self.microtasks.has_pending_for(realm)
+    }
+
+    /// Schedules a host task (macrotask) for `callback` in `realm`, delegating
+    /// to `HostHooks::schedule_task`. The callback is rooted and traced by the
+    /// runtime until it is cancelled or the realm is destroyed.
+    pub fn schedule_task(&mut self, realm: RealmId, callback: JsValue) -> Result<u64, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
+        if !self.is_callable_value(callback) {
+            return Err(VmError::TypeError("task callback must be callable".into()));
+        }
+        let root = self.push_root(callback);
+        let result = self.hooks.schedule_task(realm, callback);
+        self.pop_roots(root);
+        let id = result?;
+        self.heap.write_barrier(callback);
+        self.scheduled_tasks.insert((realm.0, id), callback);
+        Ok(id)
+    }
+
+    /// Cancels a previously scheduled host task via `HostHooks::cancel_task`
+    /// and releases its runtime root when the host reports success.
+    pub fn cancel_task(&mut self, realm: RealmId, id: u64) -> bool {
+        if !self.is_realm_alive(realm) {
+            return false;
+        }
+        let cancelled = self.hooks.cancel_task(realm, id);
+        if cancelled {
+            self.scheduled_tasks.remove(&(realm.0, id));
+        }
+        cancelled
     }
 
     pub fn alloc_array_buffer(&mut self, realm: RealmId, bytes: Vec<u8>) -> JsValue {
@@ -842,9 +892,9 @@ impl Runtime {
         (JsValue::from_native_fn(f_id), JsValue::from_native_fn(r_id))
     }
 
-    pub fn enqueue_microtask(&mut self, job: JsValue) {
+    pub fn enqueue_microtask(&mut self, realm: RealmId, job: JsValue) {
         self.heap.write_barrier(job);
-        self.microtasks.enqueue(job);
+        self.microtasks.enqueue(realm, job);
     }
 
     pub fn enqueue_promise_thenable(
@@ -853,18 +903,23 @@ impl Runtime {
         thenable: JsValue,
         then_fn: JsValue,
     ) {
+        let realm = promise_realm(self, promise);
         self.heap.write_barrier(JsValue::from_object(promise));
         self.heap.write_barrier(thenable);
         self.heap.write_barrier(then_fn);
-        self.microtasks.enqueue_job(MicrotaskJob::PromiseThenable {
-            promise,
-            thenable,
-            then_fn,
-        });
+        self.microtasks.enqueue_job(
+            realm,
+            MicrotaskJob::PromiseThenable {
+                promise,
+                thenable,
+                then_fn,
+            },
+        );
     }
 
     pub fn enqueue_microtask_reaction(
         &mut self,
+        realm: RealmId,
         on_fulfill: JsValue,
         on_reject: JsValue,
         target: Option<ObjectId>,
@@ -877,26 +932,34 @@ impl Runtime {
             self.heap.write_barrier(JsValue::from_object(target));
         }
         self.heap.write_barrier(settled_val);
-        self.microtasks.enqueue_job(MicrotaskJob::PromiseReaction {
-            on_fulfill,
-            on_reject,
-            target,
-            settled_val,
-            is_reject,
-        });
+        self.microtasks.enqueue_job(
+            realm,
+            MicrotaskJob::PromiseReaction {
+                on_fulfill,
+                on_reject,
+                target,
+                settled_val,
+                is_reject,
+            },
+        );
     }
 
     pub fn enqueue_async_resume(
         &mut self,
+        realm: RealmId,
         frame_id: AsyncFrameId,
         settled_val: JsValue,
         is_reject: bool,
     ) {
-        self.microtasks.enqueue_job(MicrotaskJob::ResumeAsync {
-            frame_id,
-            settled_val,
-            is_reject,
-        });
+        self.heap.write_barrier(settled_val);
+        self.microtasks.enqueue_job(
+            realm,
+            MicrotaskJob::ResumeAsync {
+                frame_id,
+                settled_val,
+                is_reject,
+            },
+        );
     }
 
     pub fn drain_microtasks(&mut self, realm: RealmId) -> Result<usize, VmError> {
@@ -904,11 +967,15 @@ impl Runtime {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
         let mut count = 0usize;
-        while let Some(job) = self.microtasks.pop() {
-            match job {
+        while let Some(queued) = self.microtasks.pop_for_realm(realm) {
+            if queued.realm != realm || !self.is_realm_alive(queued.realm) {
+                continue;
+            }
+            let job_realm = queued.realm;
+            match queued.job {
                 MicrotaskJob::Call(cb) => {
                     let root_mark = self.push_root(cb);
-                    let res = self.call_value(realm, cb, JsValue::UNDEFINED, &[]);
+                    let res = self.call_value(job_realm, cb, JsValue::UNDEFINED, &[]);
                     self.pop_roots(root_mark);
                     res?;
                 }
@@ -920,7 +987,7 @@ impl Runtime {
                     is_reject,
                 } => {
                     self.run_promise_reaction_job(
-                        realm,
+                        job_realm,
                         on_fulfill,
                         on_reject,
                         target,
@@ -2127,6 +2194,9 @@ impl Runtime {
         if !self.is_realm_alive(realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
+        if let Some(host_id) = callee.as_host_object() {
+            return self.host_call_object(realm, host_id, this_val, args);
+        }
         if let Some(nf_id) = callee.as_native_fn() {
             return self.call_native(nf_id, realm, this_val, args, false);
         }
@@ -2284,6 +2354,9 @@ impl Runtime {
         loop {
             if current.is_function() {
                 return true;
+            }
+            if let Some(host_id) = current.as_host_object() {
+                return self.host_is_callable(host_id);
             }
             let Some(obj_id) = current.as_object() else {
                 return false;
@@ -2726,6 +2799,10 @@ impl Runtime {
             if self.heap.symbols.get(id).registry_key.is_some() {
                 tracer.mark_symbol(SymbolId(id));
             }
+        }
+
+        for &callback in self.scheduled_tasks.values() {
+            tracer.mark_value(callback);
         }
 
         for job in self.microtasks.iter() {
@@ -3547,6 +3624,20 @@ impl Runtime {
         args: Vec<JsValue>,
         is_construct: bool,
     ) -> Result<Option<JsValue>, VmError> {
+        if let Some(host_id) = callee.as_host_object() {
+            let value = if is_construct {
+                if !self.host_is_constructor(host_id) {
+                    return Err(VmError::TypeError("value is not a constructor".into()));
+                }
+                self.host_construct_object(realm, host_id, &args, callee)?
+            } else {
+                if !self.host_is_callable(host_id) {
+                    return Err(VmError::TypeError("value is not callable".into()));
+                }
+                self.host_call_object(realm, host_id, this_val, &args)?
+            };
+            return Ok(Some(value));
+        }
         if let Some(nf_id) = callee.as_native_fn() {
             let Some(entry) = self.heap.native_fn(nf_id) else {
                 return Err(VmError::TypeError("value is not a function".into()));
@@ -4513,6 +4604,8 @@ impl Runtime {
                     let v = self.regs[reg_base + inst.b() as usize];
                     let atom = if self.is_html_dda(v) {
                         AtomId::UNDEFINED
+                    } else if v.is_host_object() && self.is_callable_value(v) {
+                        AtomId::FUNCTION
                     } else {
                         v.typeof_atom()
                     };
@@ -4598,29 +4691,7 @@ impl Runtime {
                             self.heap.has_property(obj_id, key)
                         }
                     } else if let Some(host_id) = obj_val.as_host_object() {
-                        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
-                        let root_mark = self.push_root(obj_val);
-                        let own_hit = if let PropKey::Atom(atom) = key {
-                            match rc.borrow().get_prop(self, realm, atom) {
-                                Ok(opt) => opt.is_some(),
-                                Err(e) => {
-                                    self.pop_roots(root_mark);
-                                    try_vm!(realm, Err(e));
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        let proto_hit = if own_hit {
-                            true
-                        } else if let Some(proto_id) = rc.borrow().prototype(self, realm) {
-                            self.heap.has_property(proto_id, key)
-                        } else {
-                            false
-                        };
-                        self.pop_roots(root_mark);
-                        proto_hit
+                        try_vm!(realm, self.host_has_property(realm, host_id, key))
                     } else if let Some(arr_id) = obj_val.as_array() {
                         let own_prop_hit = if let Some(p) = self.heap.arrays.get(arr_id.0).props {
                             self.heap.has_property(p, key)
@@ -4654,7 +4725,7 @@ impl Runtime {
                 OpCode::InstanceOf => {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
-                    let target_proto = self.get_ctor_prototype(rhs);
+                    let target_proto = try_vm!(realm, self.get_ctor_prototype(realm, rhs));
                     let result = match (
                         lhs.as_object(),
                         lhs.as_array(),
@@ -4673,9 +4744,7 @@ impl Runtime {
                             }
                         }
                         (_, _, Some(host_id), Some(proto_id)) => {
-                            let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
-                            let proto_opt = rc.borrow().prototype(self, realm);
-                            match proto_opt {
+                            match self.host_prototype(realm, host_id) {
                                 Some(p) => p == proto_id || self.is_in_proto_chain(p, proto_id),
                                 None => false,
                             }
@@ -4808,6 +4877,8 @@ impl Runtime {
                         } else {
                             true
                         }
+                    } else if let Some(host_id) = obj_val.as_host_object() {
+                        try_vm!(realm, self.host_delete_property(realm, host_id, key.into()))
                     } else {
                         true
                     };
@@ -4850,6 +4921,9 @@ impl Runtime {
                                 true
                             }
                         }
+                    } else if let Some(host_id) = obj_val.as_host_object() {
+                        let key = self.value_to_prop_key(key_val);
+                        try_vm!(realm, self.host_delete_property(realm, host_id, key))
                     } else {
                         true
                     };
@@ -4902,7 +4976,33 @@ impl Runtime {
                 OpCode::CopyProps => {
                     let dst_val = self.regs[reg_base + a];
                     let src_val = self.regs[reg_base + inst.b() as usize];
-                    if let (Some(dst_id), Some(src_id)) = (dst_val.as_object(), src_val.as_object())
+                    if let (Some(dst_id), Some(host_id)) =
+                        (dst_val.as_object(), src_val.as_host_object())
+                    {
+                        let root_mark = self.push_root(src_val);
+                        let res = (|| -> Result<(), VmError> {
+                            let keys = self.host_enumerable_own_keys(realm, host_id, true)?;
+                            for key in keys {
+                                let item_mark = self.roots.len();
+                                if let PropKey::Symbol(sym) = key {
+                                    self.push_root(JsValue::from_symbol(sym));
+                                }
+                                let v = self.host_get_prop(realm, host_id, key)?;
+                                self.push_root(v);
+                                let set = self.heap.set_own_property_key(dst_id, key, v);
+                                self.pop_roots(item_mark);
+                                if !set {
+                                    return Err(VmError::TypeError(
+                                        "Cannot assign property while spreading".into(),
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })();
+                        self.pop_roots(root_mark);
+                        try_vm!(realm, res);
+                    } else if let (Some(dst_id), Some(src_id)) =
+                        (dst_val.as_object(), src_val.as_object())
                     {
                         let atoms = self.heap.own_enumerable_atoms(src_id);
                         for atom in atoms {
@@ -4933,6 +5033,42 @@ impl Runtime {
                             let k = self.alloc_string_value(&s);
                             self.push_root(k);
                             keys.push(k);
+                        }
+                    } else if let Some(host_id) = obj_val.as_host_object() {
+                        let res = (|| -> Result<(), VmError> {
+                            let own_keys = self.host_enumerable_own_keys(realm, host_id, false)?;
+                            let mut seen: Vec<AtomId> = Vec::new();
+                            for key in own_keys {
+                                if let PropKey::Atom(atom) = key {
+                                    if seen.contains(&atom) {
+                                        continue;
+                                    }
+                                    seen.push(atom);
+                                    let s = self.atoms.get(atom).to_string();
+                                    let k = self.alloc_string_value(&s);
+                                    self.push_root(k);
+                                    keys.push(k);
+                                }
+                            }
+                            if let Some(proto_id) = self.host_prototype(realm, host_id) {
+                                for atom in self.heap.all_enumerable_atoms(proto_id) {
+                                    if self.atoms.get(atom).starts_with('\0')
+                                        || seen.contains(&atom)
+                                    {
+                                        continue;
+                                    }
+                                    seen.push(atom);
+                                    let s = self.atoms.get(atom).to_string();
+                                    let k = self.alloc_string_value(&s);
+                                    self.push_root(k);
+                                    keys.push(k);
+                                }
+                            }
+                            Ok(())
+                        })();
+                        if let Err(err) = res {
+                            self.pop_roots(root_mark);
+                            try_vm!(realm, Err(err));
                         }
                     } else if let Some(arr_id) = obj_val.as_array() {
                         let len = self.heap.arrays.get(arr_id.0).elements.len();
@@ -5007,8 +5143,9 @@ impl Runtime {
                 OpCode::SetClassProto => {
                     let ctor_val = self.regs[reg_base + a];
                     let super_val = self.regs[reg_base + inst.b() as usize];
+                    let super_proto = try_vm!(realm, self.get_ctor_prototype(realm, super_val));
                     if let (Some(ctor_id), Some(super_proto)) =
-                        (ctor_val.as_function(), self.get_ctor_prototype(super_val))
+                        (ctor_val.as_function(), super_proto)
                     {
                         let obj_proto = self.realms[realm.0 as usize].object_proto;
                         let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
@@ -5075,9 +5212,10 @@ impl Runtime {
                         ) {
                             Some(ret) => {
                                 if let Some(ret_obj) = ret.as_object() {
-                                    if let Some(derived_proto) =
-                                        self.get_ctor_prototype(caller_new_target)
-                                    {
+                                    if let Some(derived_proto) = try_vm!(
+                                        realm,
+                                        self.get_ctor_prototype(realm, caller_new_target)
+                                    ) {
                                         self.heap
                                             .set_object_prototype(ret_obj, Some(derived_proto));
                                     }
@@ -6214,7 +6352,345 @@ impl Runtime {
         Ok(())
     }
 
-    fn host_get_prop(
+    fn push_host_trace_roots(&mut self, rc: &Rc<RefCell<dyn HostObject>>) -> usize {
+        let mark = self.roots.len();
+        if let Ok(guard) = rc.try_borrow() {
+            let mut sink = TempRootSink(&mut self.roots);
+            guard.trace(&mut sink);
+        }
+        mark
+    }
+
+    fn host_internal_prototype(
+        &self,
+        realm: RealmId,
+        rc: &Rc<RefCell<dyn HostObject>>,
+    ) -> Option<ObjectId> {
+        let guard = rc.try_borrow().ok()?;
+        if let Some(proto) = guard.prototype(self, realm) {
+            return Some(proto);
+        }
+        if guard.is_callable() {
+            return self
+                .realms
+                .get(realm.0 as usize)
+                .filter(|data| !data.destroyed)
+                .map(|data| data.function_proto);
+        }
+        None
+    }
+
+    pub(crate) fn host_prototype(&self, realm: RealmId, host_id: HostObjectId) -> Option<ObjectId> {
+        let rc = self.heap.host_objects.get(host_id.0);
+        self.host_internal_prototype(realm, rc)
+    }
+
+    pub(crate) fn host_is_callable(&self, host_id: HostObjectId) -> bool {
+        self.heap
+            .host_objects
+            .get(host_id.0)
+            .try_borrow()
+            .map(|host| host.is_callable())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn host_is_constructor(&self, host_id: HostObjectId) -> bool {
+        self.heap
+            .host_objects
+            .get(host_id.0)
+            .try_borrow()
+            .map(|host| host.is_constructor())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn host_is_extensible(&self, host_id: HostObjectId) -> bool {
+        self.heap
+            .host_objects
+            .get(host_id.0)
+            .try_borrow()
+            .map(|host| host.is_extensible())
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn host_prevent_extensions(&mut self, host_id: HostObjectId) -> bool {
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        let result = match rc.try_borrow_mut() {
+            Ok(mut host) => host.prevent_extensions(),
+            Err(_) => false,
+        };
+        result
+    }
+
+    pub(crate) fn prop_key_to_value(&mut self, key: PropKey) -> JsValue {
+        match key {
+            PropKey::Atom(atom) => {
+                let s = self.atoms.get(atom).to_string();
+                self.alloc_string_value(&s)
+            }
+            PropKey::Symbol(sym) => JsValue::from_symbol(sym),
+        }
+    }
+
+    pub(crate) fn host_get_prop_key_raw(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<Option<JsValue>, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        if let PropKey::Symbol(sym) = key {
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let guard = rc.borrow();
+            guard.get_prop_key(self, realm, key)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_own_property_descriptor(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<Option<HostPropertyDescriptor>, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        if let PropKey::Symbol(sym) = key {
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let guard = rc.borrow();
+            guard.get_own_property_descriptor(self, realm, key)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_own_keys(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+    ) -> Result<Vec<PropKey>, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let guard = rc.borrow();
+            guard.own_keys(self, realm)
+        };
+        let keys = match res {
+            Ok(keys) => keys,
+            Err(err) => {
+                self.pop_roots(mark);
+                return Err(err);
+            }
+        };
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            match key {
+                PropKey::Atom(atom) => {
+                    if self.atoms.get(atom).starts_with('\0') {
+                        continue;
+                    }
+                }
+                PropKey::Symbol(sym) => {
+                    if self.heap.symbol_entry(sym).is_none() {
+                        continue;
+                    }
+                }
+            }
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        self.pop_roots(mark);
+        Ok(out)
+    }
+
+    pub(crate) fn host_enumerable_own_keys(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        include_symbols: bool,
+    ) -> Result<Vec<PropKey>, VmError> {
+        let keys = self.host_own_keys(realm, host_id)?;
+        let mark = self.roots.len();
+        for key in &keys {
+            if let PropKey::Symbol(sym) = key {
+                self.push_root(JsValue::from_symbol(*sym));
+            }
+        }
+        let res = (|| -> Result<Vec<PropKey>, VmError> {
+            let mut out = Vec::new();
+            for &key in &keys {
+                if !include_symbols && matches!(key, PropKey::Symbol(_)) {
+                    continue;
+                }
+                let Some(desc) = self.host_own_property_descriptor(realm, host_id, key)? else {
+                    continue;
+                };
+                if desc.enumerable.unwrap_or(false) {
+                    out.push(key);
+                }
+            }
+            Ok(out)
+        })();
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_has_property(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        if let PropKey::Symbol(sym) = key {
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = (|| -> Result<bool, VmError> {
+            let own = {
+                let guard = rc.borrow();
+                guard.has_property(self, realm, key)?
+            };
+            if own {
+                return Ok(true);
+            }
+            if let Some(proto_id) = self.host_internal_prototype(realm, &rc) {
+                return Ok(self.heap.has_property(proto_id, key));
+            }
+            Ok(false)
+        })();
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_has_own_property(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<bool, VmError> {
+        Ok(self
+            .host_own_property_descriptor(realm, host_id, key)?
+            .is_some())
+    }
+
+    pub(crate) fn host_delete_property(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        if let PropKey::Symbol(sym) = key {
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            guard.delete_own_property(self, realm, key)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_define_own_property(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+        desc: &HostPropertyDescriptor,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        if let PropKey::Symbol(sym) = key {
+            self.heap.write_barrier(JsValue::from_symbol(sym));
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        for value in [desc.value, desc.get, desc.set].into_iter().flatten() {
+            self.heap.write_barrier(value);
+            self.push_root(value);
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            guard.define_own_property(self, realm, key, desc)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_call_object(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        let callee = JsValue::from_host_object(host_id);
+        let mark = self.push_root(callee);
+        self.push_root(this_val);
+        for &arg in args {
+            self.push_root(arg);
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            if guard.is_callable() {
+                guard.call(self, realm, this_val, args)
+            } else {
+                Err(VmError::TypeError(format!(
+                    "{} is not callable",
+                    guard.type_name()
+                )))
+            }
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_construct_object(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> Result<JsValue, VmError> {
+        let callee = JsValue::from_host_object(host_id);
+        let mark = self.push_root(callee);
+        self.push_root(new_target);
+        for &arg in args {
+            self.push_root(arg);
+        }
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            if guard.is_constructor() {
+                guard.construct(self, realm, args, new_target)
+            } else {
+                Err(VmError::TypeError(format!(
+                    "{} is not a constructor",
+                    guard.type_name()
+                )))
+            }
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_get_prop(
         &mut self,
         realm: RealmId,
         host_id: HostObjectId,
@@ -6222,47 +6698,194 @@ impl Runtime {
     ) -> Result<JsValue, VmError> {
         let host_val = JsValue::from_host_object(host_id);
         let root_mark = self.push_root(host_val);
-        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
-        if let PropKey::Atom(atom) = key {
-            match rc.borrow().get_prop(self, realm, atom) {
-                Ok(Some(v)) => {
-                    self.pop_roots(root_mark);
-                    return Ok(v);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    self.pop_roots(root_mark);
-                    return Err(e);
-                }
-            }
+        if let PropKey::Symbol(sym) = key {
+            self.push_root(JsValue::from_symbol(sym));
         }
-        let proto_opt = rc.borrow().prototype(self, realm);
-        let res = if let Some(proto_id) = proto_opt {
-            if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
-                if flags.is_accessor() {
-                    let getter = entry_val
-                        .as_accessor()
-                        .map(|id| self.heap.accessors.get(id.0).getter)
-                        .unwrap_or(JsValue::UNDEFINED);
-                    if getter.is_function() {
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = (|| -> Result<JsValue, VmError> {
+            let desc = {
+                let guard = rc.borrow();
+                guard.get_own_property_descriptor(self, realm, key)?
+            };
+            if let Some(desc) = desc {
+                if desc.is_accessor() {
+                    let getter = desc.get.unwrap_or(JsValue::UNDEFINED);
+                    if getter.is_undefined() {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    let getter_mark = self.roots.len();
+                    self.push_root(getter);
+                    let out = if self.is_callable_value(getter) {
                         self.call_value(realm, getter, host_val, &[])
                     } else {
-                        Ok(JsValue::UNDEFINED)
-                    }
-                } else {
-                    Ok(entry_val)
+                        Err(VmError::TypeError(
+                            "host property getter is not callable".into(),
+                        ))
+                    };
+                    self.pop_roots(getter_mark);
+                    return out;
                 }
-            } else {
-                Ok(JsValue::UNDEFINED)
+                if let Some(value) = desc.value {
+                    return Ok(value);
+                }
+                let raw = {
+                    let guard = rc.borrow();
+                    guard.get_prop_key(self, realm, key)?
+                };
+                return Ok(raw.unwrap_or(JsValue::UNDEFINED));
             }
-        } else {
+            let raw = {
+                let guard = rc.borrow();
+                guard.get_prop_key(self, realm, key)?
+            };
+            if let Some(value) = raw {
+                return Ok(value);
+            }
+            if let Some(proto_id) = self.host_internal_prototype(realm, &rc) {
+                if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
+                    if flags.is_accessor() {
+                        let getter = entry_val
+                            .as_accessor()
+                            .map(|id| self.heap.accessors.get(id.0).getter)
+                            .unwrap_or(JsValue::UNDEFINED);
+                        if self.is_callable_value(getter) {
+                            let getter_mark = self.roots.len();
+                            self.push_root(getter);
+                            let out = self.call_value(realm, getter, host_val, &[]);
+                            self.pop_roots(getter_mark);
+                            return out;
+                        }
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    return Ok(entry_val);
+                }
+            }
             Ok(JsValue::UNDEFINED)
-        };
+        })();
         self.pop_roots(root_mark);
         res
     }
 
-    fn host_set_prop(
+    pub(crate) fn host_set_prop_status(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+        key: PropKey,
+        val: JsValue,
+    ) -> Result<bool, VmError> {
+        self.heap.write_barrier(val);
+        let host_val = JsValue::from_host_object(host_id);
+        let root_mark = self.push_root(host_val);
+        if let PropKey::Symbol(sym) = key {
+            self.heap.write_barrier(JsValue::from_symbol(sym));
+            self.push_root(JsValue::from_symbol(sym));
+        }
+        self.push_root(val);
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = (|| -> Result<bool, VmError> {
+            let desc = {
+                let guard = rc.borrow();
+                guard.get_own_property_descriptor(self, realm, key)?
+            };
+            if let Some(desc) = desc {
+                if desc.is_accessor() {
+                    let setter = desc.set.unwrap_or(JsValue::UNDEFINED);
+                    if setter.is_undefined() {
+                        return Ok(false);
+                    }
+                    let setter_mark = self.roots.len();
+                    self.push_root(setter);
+                    let out = if self.is_callable_value(setter) {
+                        self.call_value(realm, setter, host_val, &[val])
+                            .map(|_| true)
+                    } else {
+                        Err(VmError::TypeError(
+                            "host property setter is not callable".into(),
+                        ))
+                    };
+                    self.pop_roots(setter_mark);
+                    return out;
+                }
+                if !desc.writable.unwrap_or(false) {
+                    return Ok(false);
+                }
+                let wrote = {
+                    let mut guard = rc.borrow_mut();
+                    guard.set_prop_key(self, realm, key, val)?
+                };
+                if wrote {
+                    return Ok(true);
+                }
+                let fallback = HostPropertyDescriptor {
+                    value: Some(val),
+                    writable: desc.writable,
+                    get: None,
+                    set: None,
+                    enumerable: desc.enumerable,
+                    configurable: desc.configurable,
+                };
+                let defined = {
+                    let mut guard = rc.borrow_mut();
+                    guard.define_own_property(self, realm, key, &fallback)?
+                };
+                return Ok(defined);
+            }
+            let wrote = {
+                let mut guard = rc.borrow_mut();
+                guard.set_prop_key(self, realm, key, val)?
+            };
+            if wrote {
+                return Ok(true);
+            }
+            let (extensible, proto_opt) = {
+                let guard = rc.borrow();
+                (guard.is_extensible(), guard.prototype(self, realm))
+            };
+            if let Some(proto_id) = proto_opt {
+                if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
+                    if flags.is_accessor() {
+                        let setter = entry_val
+                            .as_accessor()
+                            .map(|id| self.heap.accessors.get(id.0).setter)
+                            .unwrap_or(JsValue::UNDEFINED);
+                        if setter.is_undefined() {
+                            return Ok(false);
+                        }
+                        let setter_mark = self.roots.len();
+                        self.push_root(setter);
+                        let out = if self.is_callable_value(setter) {
+                            self.call_value(realm, setter, host_val, &[val])
+                                .map(|_| true)
+                        } else {
+                            Err(VmError::TypeError(
+                                "host property setter is not callable".into(),
+                            ))
+                        };
+                        self.pop_roots(setter_mark);
+                        return out;
+                    }
+                    if !flags.is_writable() {
+                        return Ok(false);
+                    }
+                }
+            }
+            if !extensible {
+                return Ok(false);
+            }
+            let new_desc = HostPropertyDescriptor::data(val);
+            let defined = {
+                let mut guard = rc.borrow_mut();
+                guard.define_own_property(self, realm, key, &new_desc)?
+            };
+            Ok(defined)
+        })();
+        self.pop_roots(root_mark);
+        res
+    }
+
+    pub(crate) fn host_set_prop(
         &mut self,
         realm: RealmId,
         host_id: HostObjectId,
@@ -6270,84 +6893,23 @@ impl Runtime {
         val: JsValue,
         strict: bool,
     ) -> Result<(), VmError> {
-        self.heap.write_barrier(val);
-        let host_val = JsValue::from_host_object(host_id);
-        let root_mark = self.push_root(host_val);
-        self.push_root(val);
-        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
-        // Snapshot pre-existing child references before taking RefMut so stress_gc
-        // allocations inside set_prop cannot collect them while trace() would fail try_borrow.
-        {
-            let guard = rc.borrow();
-            let mut root_sink = TempRootSink(&mut self.roots);
-            guard.trace(&mut root_sink);
-        }
-        if let PropKey::Atom(atom) = key {
-            match rc.borrow_mut().set_prop(self, realm, atom, val) {
-                Ok(true) => {
-                    self.pop_roots(root_mark);
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.pop_roots(root_mark);
-                    return Err(e);
-                }
-            }
-        }
-        let proto_opt = rc.borrow().prototype(self, realm);
-        let res = if let Some(proto_id) = proto_opt {
-            if let Some((entry_val, flags)) = self.heap.lookup_property_entry(proto_id, key) {
-                if flags.is_accessor() {
-                    let setter = entry_val
-                        .as_accessor()
-                        .map(|id| self.heap.accessors.get(id.0).setter)
-                        .unwrap_or(JsValue::UNDEFINED);
-                    if setter.is_function() {
-                        self.call_value(realm, setter, host_val, &[val]).map(|_| ())
-                    } else if strict {
-                        Err(VmError::TypeError(
-                            "Cannot set property which has only a getter".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                } else if !flags.is_writable() {
-                    if strict {
-                        Err(VmError::TypeError(
-                            "Cannot assign to read only property".into(),
-                        ))
-                    } else {
-                        Ok(())
-                    }
-                } else if strict {
-                    Err(VmError::TypeError(
-                        "Cannot create property on a host object".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            } else if strict {
-                Err(VmError::TypeError(
-                    "Cannot create property on a host object".into(),
-                ))
-            } else {
-                Ok(())
-            }
-        } else if strict {
-            Err(VmError::TypeError(
-                "Cannot create property on a host object".into(),
-            ))
-        } else {
+        let ok = self.host_set_prop_status(realm, host_id, key, val)?;
+        if ok || !strict {
             Ok(())
-        };
-        self.pop_roots(root_mark);
-        res
+        } else {
+            Err(VmError::TypeError(
+                "Cannot set property on host object".into(),
+            ))
+        }
     }
 
-    fn get_ctor_prototype(&self, ctor: JsValue) -> Option<ObjectId> {
+    fn get_ctor_prototype(
+        &mut self,
+        realm: RealmId,
+        ctor: JsValue,
+    ) -> Result<Option<ObjectId>, VmError> {
         if let Some(fn_id) = ctor.as_function() {
-            return self.heap.functions.get(fn_id.0).prototype_prop;
+            return Ok(self.heap.functions.get(fn_id.0).prototype_prop);
         }
         if let Some(nf_id) = ctor.as_native_fn() {
             if let Some(backing) = self
@@ -6355,13 +6917,17 @@ impl Runtime {
                 .native_fn(nf_id)
                 .and_then(|entry| entry.backing_object)
             {
-                return self
+                return Ok(self
                     .heap
                     .get_property(backing, AtomId::PROTOTYPE)
-                    .as_object();
+                    .as_object());
             }
         }
-        None
+        if let Some(host_id) = ctor.as_host_object() {
+            let proto = self.host_get_prop(realm, host_id, AtomId::PROTOTYPE.into())?;
+            return Ok(proto.as_object());
+        }
+        Ok(None)
     }
 
     fn is_in_proto_chain(&self, obj_id: ObjectId, target_proto: ObjectId) -> bool {
@@ -6716,10 +7282,12 @@ impl Runtime {
         } else if v.is_function() {
             "[Function]".into()
         } else if let Some(h) = v.as_host_object() {
-            format!(
-                "[object {}]",
-                self.heap.host_objects.get(h.0).borrow().type_name()
-            )
+            let guard = self.heap.host_objects.get(h.0).borrow();
+            if guard.is_callable() {
+                "[Function]".into()
+            } else {
+                format!("[object {}]", guard.type_name())
+            }
         } else if let Some(bi) = v.as_bigint() {
             self.heap
                 .bigints

@@ -5,6 +5,7 @@ use js_common::AtomId;
 use crate::arena::RealmId;
 use crate::builtins::define_method_atom;
 use crate::embedder::VmError;
+use crate::shape::PropKey;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -39,7 +40,8 @@ fn json_parse(
             parser.pos
         )));
     }
-    if let Some(reviver) = args.get(1).copied().filter(|v| v.is_function()) {
+    let reviver = args.get(1).copied().filter(|&v| rt.is_callable_value(v));
+    if let Some(reviver) = reviver {
         let root_mark = rt.push_root(val);
         rt.push_root(reviver);
         let res = apply_reviver(rt, realm, reviver, JsValue::EMPTY_STR, val);
@@ -387,7 +389,16 @@ fn stringify_value(
 ) -> Result<Option<String>, VmError> {
     if let Some(obj_id) = val.as_object() {
         let to_json = rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_JSON.into())?;
-        if to_json.is_function() {
+        if rt.is_callable_value(to_json) {
+            let mark = rt.roots.len();
+            rt.push_root(val);
+            let converted = rt.call_value(realm, to_json, val, &[]);
+            rt.pop_roots(mark);
+            val = converted?;
+        }
+    } else if let Some(host_id) = val.as_host_object() {
+        let to_json = rt.host_get_prop(realm, host_id, AtomId::TO_JSON.into())?;
+        if rt.is_callable_value(to_json) {
             let mark = rt.roots.len();
             rt.push_root(val);
             let converted = rt.call_value(realm, to_json, val, &[]);
@@ -398,6 +409,11 @@ fn stringify_value(
 
     if val.is_undefined() || val.is_function() || val.is_symbol() {
         return Ok(None);
+    }
+    if let Some(host_id) = val.as_host_object() {
+        if rt.host_is_callable(host_id) {
+            return Ok(None);
+        }
     }
     if val.is_null() {
         return Ok(Some("null".into()));
@@ -573,6 +589,75 @@ fn stringify_value(
         }
         out.push('}');
         return Ok(Some(out));
+    }
+    if let Some(host_id) = val.as_host_object() {
+        let bits = val.raw_bits();
+        if !visited.insert(bits) {
+            return Err(VmError::TypeError(
+                "Converting circular structure to JSON".into(),
+            ));
+        }
+        let next_depth = depth + 1;
+        let mark = rt.roots.len();
+        rt.push_root(val);
+        let res = (|| -> Result<Option<String>, VmError> {
+            let keys = rt.host_enumerable_own_keys(realm, host_id, false)?;
+            let mut pairs = Vec::new();
+            for key in keys {
+                let PropKey::Atom(atom) = key else {
+                    continue;
+                };
+                let item_mark = rt.roots.len();
+                let prop_val = match rt.host_get_prop(realm, host_id, key) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        rt.pop_roots(item_mark);
+                        return Err(err);
+                    }
+                };
+                rt.push_root(prop_val);
+                let out = stringify_value(rt, realm, prop_val, indent, next_depth, visited);
+                rt.pop_roots(item_mark);
+                if let Some(s) = out? {
+                    let k = rt.atoms.get(atom);
+                    let mut entry = escape_json_string(k);
+                    if indent.is_empty() {
+                        entry.push(':');
+                    } else {
+                        entry.push_str(": ");
+                    }
+                    entry.push_str(&s);
+                    pairs.push(entry);
+                }
+            }
+            if pairs.is_empty() {
+                return Ok(Some("{}".into()));
+            }
+            let mut out = String::from("{");
+            for (i, p) in pairs.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !indent.is_empty() {
+                    out.push('\n');
+                    for _ in 0..next_depth {
+                        out.push_str(indent);
+                    }
+                }
+                out.push_str(&p);
+            }
+            if !indent.is_empty() {
+                out.push('\n');
+                for _ in 0..depth {
+                    out.push_str(indent);
+                }
+            }
+            out.push('}');
+            Ok(Some(out))
+        })();
+        rt.pop_roots(mark);
+        visited.remove(&bits);
+        return res;
     }
     Ok(None)
 }

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use js_vm::builtins::promise::{alloc_promise, resolve_promise};
 use js_vm::{
-    AtomId, HostHooks, HostObject, JsValue, ObjectId, PropertyFlags, RealmId, Runtime, TraceSink,
-    VmError,
+    AtomId, HostFunction, HostHooks, HostObject, HostPropertyDescriptor, JsValue, ObjectId,
+    PropKey, PropertyFlags, RealmId, Runtime, TraceSink, VmError,
 };
 
 struct BrowserHooks {
@@ -81,6 +81,36 @@ impl HostObject for DomElement {
             Ok(true)
         } else {
             Ok(false)
+        }
+    }
+
+    fn own_keys(&self, rt: &mut Runtime, _realm: RealmId) -> Result<Vec<PropKey>, VmError> {
+        Ok(vec![
+            PropKey::Atom(rt.intern("tagName")),
+            PropKey::Atom(rt.intern("id")),
+        ])
+    }
+
+    fn get_own_property_descriptor(
+        &self,
+        rt: &mut Runtime,
+        _realm: RealmId,
+        key: PropKey,
+    ) -> Result<Option<HostPropertyDescriptor>, VmError> {
+        match key {
+            PropKey::Atom(atom) if rt.atoms.get(atom) == "tagName" => Ok(Some(
+                HostPropertyDescriptor::data(rt.alloc_string_value(&self.tag))
+                    .writable(false)
+                    .enumerable(true)
+                    .configurable(false),
+            )),
+            PropKey::Atom(atom) if rt.atoms.get(atom) == "id" => Ok(Some(
+                HostPropertyDescriptor::data(rt.alloc_string_value(&self.id))
+                    .writable(true)
+                    .enumerable(true)
+                    .configurable(true),
+            )),
+            _ => Ok(None),
         }
     }
 
@@ -363,10 +393,33 @@ fn main() -> Result<(), VmError> {
     rt.set_global_str(realm, "document", doc_val);
     rt.define_global_fn(realm, "fetch", host_fetch);
 
+    // Stateful callable host object: the captured label is traced by GC.
+    let label_state = Rc::new(RefCell::new(rt.alloc_string_value("JS + Rust host")));
+    let label_cb = Rc::clone(&label_state);
+    let label_trace = Rc::clone(&label_state);
+    let host_label = HostFunction::new("hostLabel", move |_rt, _realm, _this, _args| {
+        let value = *label_cb.borrow();
+        Ok(value)
+    })
+    .with_trace(move |sink| {
+        sink.mark_value(*label_trace.borrow());
+    });
+    let host_label_val = rt.alloc_host_object(host_label);
+    rt.set_global_str(realm, "hostLabel", host_label_val);
+
     // Execute page script
     let page_js = r#"
         const btn = document.createElement("button");
         btn.id = "greet-btn";
+        if (typeof hostLabel !== "function" || hostLabel() !== "JS + Rust host") {
+            throw new Error("stateful host function failed");
+        }
+        if (!Object.keys(btn).includes("id") || !Object.keys(btn).includes("tagName")) {
+            throw new Error("host ownKeys enumeration failed");
+        }
+        if (Object.getOwnPropertyDescriptor(btn, "tagName").writable !== false) {
+            throw new Error("host property descriptor failed");
+        }
         btn.textContent = "Loading...";
         document.body.appendChild(btn);
 
@@ -396,6 +449,12 @@ fn main() -> Result<(), VmError> {
 
     // Step incremental GC between browser animation frames
     while !rt.gc_step(16) {}
+
+    rt.eval_script(
+        realm,
+        "if (hostLabel() !== 'JS + Rust host') throw new Error('host function state lost');",
+        false,
+    )?;
 
     // Inspect the updated DOM directly from Rust via Rc<RefCell<DomElement>>
     let final_text = rt

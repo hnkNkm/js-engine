@@ -391,7 +391,8 @@ pub unsafe extern "C" fn js_runtime_has_pending_microtasks(handle: *const JsRunt
             return JS_ERR_INVALID_ARG;
         }
         let h = unsafe { &*handle };
-        i32::from(h.runtime.has_pending_microtasks())
+        let realm = h.runtime.default_realm();
+        i32::from(h.runtime.has_pending_microtasks_for(realm))
     }))
     .unwrap_or(JS_ERR_PANIC)
 }

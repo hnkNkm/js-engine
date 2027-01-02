@@ -4,6 +4,58 @@ All notable changes to this project are documented in this file. The format is b
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Expanded `HostObject` API** (backward-compatible defaults): key-aware
+  `get_prop_key`/`set_prop_key` with symbol support, `own_keys`,
+  `get_own_property_descriptor`/`define_own_property` with public
+  `HostPropertyDescriptor` (data/accessor values and
+  writable/enumerable/configurable flags plus builder helpers),
+  `delete_own_property`, `has_property`, `is_extensible`/`prevent_extensions`,
+  and callable/constructable behavior (`is_callable`/`call`,
+  `is_constructor`/`construct`). Host own keys and descriptors are honored by
+  `Object.keys`/`values`/`entries`/`getOwnPropertyNames`/`getOwnPropertySymbols`/
+  `getOwnPropertyDescriptor(s)`/`assign`/`defineProperty`/`hasOwn`/
+  `isExtensible`/`preventExtensions`/`getPrototypeOf`, `Reflect.*`,
+  `JSON.stringify`, `for...in`, object spread, `in`/`delete`, and property
+  get/set. Callable host objects integrate with `typeof`, call/new dispatch,
+  `instanceof`, `Function.prototype.{call,apply,bind,toString}`, and
+  `format_value`.
+- **`HostFunction`** convenience wrapper for stateful callable host objects:
+  captures `FnMut` callbacks plus optional trace/constructor hooks, with
+  `with_constructor_prototype` for own `prototype` properties. `HostFunction`
+  and `HostPropertyDescriptor` are re-exported from `js_vm`.
+- **Per-realm microtasks**: `MicrotaskQueue` entries are now tagged with their
+  originating `RealmId` (`QueuedMicrotask`); Promise reactions use
+  `PromiseRecord.realm`, async resumes use `SuspendedAsyncFrame.realm`, and
+  `queueMicrotask` uses the caller realm. `Runtime::drain_microtasks(realm)`
+  executes only that realm's FIFO queue and leaves other realms queued;
+  `has_pending_microtasks_for(realm)` is added. Destroying a realm drops its
+  queued microtasks and cancels scheduled host tasks.
+- **Event-loop / rejection hooks**: `HostHooks::on_unhandled_rejection(realm,
+  promise, reason, handled)` runs alongside the JS rejection tracker;
+  `HostHooks::schedule_task(realm, callback)` / `cancel_task(realm, id)` back
+  `Runtime::schedule_task`/`cancel_task` (whose callbacks are GC-traced while
+  pending) and host-driven JS `setTimeout`/`clearTimeout` globals (the delay
+  argument is advisory; no internal event loop or timer thread is created).
+- **Tests and examples**: `stage19_host_api.rs` covers host enumeration,
+  descriptors, define/delete/has/extensibility, accessors, callable and
+  constructable host objects, `HostFunction` GC tracing, per-realm microtask
+  isolation, unhandled-rejection/task hooks, and stress GC. `browser_dom.rs`
+  demonstrates `own_keys`/descriptors and a stateful traced `HostFunction`.
+
+### Changed
+
+- Host property paths in the VM now dispatch through descriptor-aware
+  key-aware helpers; the VM snapshots `HostObject::trace` roots before invoking
+  host callbacks and applies write barriers for host-stored symbol keys/values.
+- `MicrotaskQueue::enqueue`/`enqueue_job`/`pop` are realm-aware; `MicrotaskJob`
+  remains the job payload inside `QueuedMicrotask`.
+- `js_runtime_has_pending_microtasks` reports pending jobs for the default
+  realm to match `js_runtime_drain_microtasks`.
+
 ## [0.1.0] - 2027-01-02
 
 Initial public release of the scratch, zero-external-dependency JavaScript engine for a

@@ -19,17 +19,17 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
 
 fn global_queue_microtask(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !cb.is_function() {
+    if !rt.is_callable_value(cb) {
         return Err(VmError::TypeError(
             "queueMicrotask callback must be a function".into(),
         ));
     }
-    rt.enqueue_microtask(cb);
+    rt.enqueue_microtask(realm, cb);
     Ok(JsValue::UNDEFINED)
 }
 

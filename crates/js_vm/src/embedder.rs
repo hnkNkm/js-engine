@@ -8,6 +8,7 @@ use js_common::AtomId;
 
 use crate::arena::{AsyncFrameId, ObjectId, RealmId};
 use crate::gc::TraceSink;
+use crate::shape::PropKey;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -87,6 +88,36 @@ pub trait HostHooks {
     fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
         None
     }
+
+    /// Called when a promise in `realm` becomes unhandled (`handled == false`)
+    /// or when a previously unhandled rejection becomes handled
+    /// (`handled == true`). This runs alongside the optional JS rejection
+    /// tracker configured with `Runtime::set_promise_rejection_tracker`.
+    fn on_unhandled_rejection(
+        &mut self,
+        _realm: RealmId,
+        _promise: JsValue,
+        _reason: JsValue,
+        _handled: bool,
+    ) {
+    }
+
+    /// Schedules a host task (macrotask) for `callback` in `realm` and returns
+    /// a host-defined task id. The engine does not run an event loop; the host
+    /// invokes the callback later (for example with `Runtime::call_value`) and
+    /// may use `cancel_task` to cancel it. The default returns a `TypeError`
+    /// because no task scheduler is configured.
+    fn schedule_task(&mut self, _realm: RealmId, _callback: JsValue) -> Result<u64, VmError> {
+        Err(VmError::TypeError(
+            "host task scheduler not configured".into(),
+        ))
+    }
+
+    /// Cancels a task previously scheduled with `schedule_task`. Returns
+    /// `true` when the host removed the task.
+    fn cancel_task(&mut self, _realm: RealmId, _id: u64) -> bool {
+        false
+    }
 }
 
 pub struct StdoutHostHooks;
@@ -119,13 +150,98 @@ impl HostHooks for BufferHostHooks {
     }
 }
 
+/// A property descriptor returned by `HostObject::get_own_property_descriptor`
+/// or passed to `HostObject::define_own_property`.
+///
+/// `None` means the corresponding descriptor field is absent. Data descriptors
+/// use `value`/`writable`; accessor descriptors use `get`/`set`.
+/// `HostPropertyDescriptor::data` and `HostPropertyDescriptor::accessor` create
+/// descriptors with `enumerable` and `configurable` defaulting to `true`, which
+/// matches typical DOM-like host properties; use the builder methods to
+/// override individual attributes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostPropertyDescriptor {
+    pub value: Option<JsValue>,
+    pub writable: Option<bool>,
+    pub get: Option<JsValue>,
+    pub set: Option<JsValue>,
+    pub enumerable: Option<bool>,
+    pub configurable: Option<bool>,
+}
+
+impl HostPropertyDescriptor {
+    /// Creates a writable, enumerable, configurable data descriptor.
+    pub fn data(value: JsValue) -> Self {
+        Self {
+            value: Some(value),
+            writable: Some(true),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Self::default()
+        }
+    }
+
+    /// Creates an enumerable, configurable accessor descriptor. Pass
+    /// `JsValue::UNDEFINED` for a missing getter or setter.
+    pub fn accessor(get: JsValue, set: JsValue) -> Self {
+        Self {
+            get: Some(get),
+            set: Some(set),
+            enumerable: Some(true),
+            configurable: Some(true),
+            ..Self::default()
+        }
+    }
+
+    pub fn writable(mut self, writable: bool) -> Self {
+        self.writable = Some(writable);
+        self
+    }
+
+    pub fn enumerable(mut self, enumerable: bool) -> Self {
+        self.enumerable = Some(enumerable);
+        self
+    }
+
+    pub fn configurable(mut self, configurable: bool) -> Self {
+        self.configurable = Some(configurable);
+        self
+    }
+
+    pub fn with_get(mut self, get: JsValue) -> Self {
+        self.get = Some(get);
+        self
+    }
+
+    pub fn with_set(mut self, set: JsValue) -> Self {
+        self.set = Some(set);
+        self
+    }
+
+    pub fn is_accessor(&self) -> bool {
+        self.get.is_some() || self.set.is_some()
+    }
+
+    pub fn is_data(&self) -> bool {
+        self.value.is_some() || self.writable.is_some()
+    }
+}
+
+/// Host object interface. All methods except `type_name` and `trace` have
+/// backward-compatible defaults. Host objects can expose string and symbol
+/// properties, descriptors, own-key enumeration, extensibility, and callable
+/// or constructable behavior.
 pub trait HostObject: Any {
     fn type_name(&self) -> &str;
 
+    /// Internal `[[Prototype]]` object of this host object. Callable host
+    /// objects that return `None` inherit the realm's `Function.prototype`.
     fn prototype(&self, _rt: &Runtime, _realm: RealmId) -> Option<ObjectId> {
         None
     }
 
+    /// Legacy string-property read hook. `get_prop_key` calls this for atom
+    /// keys by default.
     fn get_prop(
         &self,
         _rt: &mut Runtime,
@@ -135,6 +251,8 @@ pub trait HostObject: Any {
         Ok(None)
     }
 
+    /// Legacy string-property write hook. `set_prop_key` calls this for atom
+    /// keys by default.
     fn set_prop(
         &mut self,
         _rt: &mut Runtime,
@@ -145,7 +263,314 @@ pub trait HostObject: Any {
         Ok(false)
     }
 
+    /// Key-aware property read. The default forwards atom keys to `get_prop`
+    /// and returns `None` for symbol keys.
+    fn get_prop_key(
+        &self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+    ) -> Result<Option<JsValue>, VmError> {
+        match key {
+            PropKey::Atom(atom) => self.get_prop(rt, realm, atom),
+            PropKey::Symbol(_) => Ok(None),
+        }
+    }
+
+    /// Key-aware property write. The default forwards atom keys to `set_prop`
+    /// and returns `false` for symbol keys.
+    fn set_prop_key(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+        value: JsValue,
+    ) -> Result<bool, VmError> {
+        match key {
+            PropKey::Atom(atom) => self.set_prop(rt, realm, atom, value),
+            PropKey::Symbol(_) => Ok(false),
+        }
+    }
+
+    /// Own property keys (including symbol keys and numeric string atoms).
+    /// Keys beginning with `'\0'` (private class names) are filtered by the
+    /// engine. Order is the host's enumeration order. The default returns no
+    /// keys, preserving the legacy behavior where host properties were only
+    /// reachable through property access.
+    fn own_keys(&self, _rt: &mut Runtime, _realm: RealmId) -> Result<Vec<PropKey>, VmError> {
+        Ok(Vec::new())
+    }
+
+    /// Returns the own property descriptor for `key`. The default derives a
+    /// writable/enumerable/configurable data descriptor from `get_prop_key`
+    /// when it returns `Some`.
+    fn get_own_property_descriptor(
+        &self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+    ) -> Result<Option<HostPropertyDescriptor>, VmError> {
+        Ok(self
+            .get_prop_key(rt, realm, key)?
+            .map(HostPropertyDescriptor::data))
+    }
+
+    /// Defines or updates an own property from a (possibly partial) descriptor.
+    /// The default delegates simple data descriptors carrying a value to
+    /// `set_prop_key`; richer behavior (flags, accessors, new properties) must
+    /// be implemented by the host.
+    fn define_own_property(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+        desc: &HostPropertyDescriptor,
+    ) -> Result<bool, VmError> {
+        if desc.is_accessor() {
+            return Ok(false);
+        }
+        match desc.value {
+            Some(value) => self.set_prop_key(rt, realm, key, value),
+            None => Ok(false),
+        }
+    }
+
+    /// Deletes an own property. The default reports failure (`false`).
+    fn delete_own_property(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        _key: PropKey,
+    ) -> Result<bool, VmError> {
+        Ok(false)
+    }
+
+    /// Reports whether `key` is present on this host object (own property).
+    /// The default checks `get_own_property_descriptor`; the VM falls back to
+    /// the host's prototype chain when this returns `false`.
+    fn has_property(
+        &self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+    ) -> Result<bool, VmError> {
+        Ok(self.get_own_property_descriptor(rt, realm, key)?.is_some())
+    }
+
+    fn is_extensible(&self) -> bool {
+        true
+    }
+
+    /// Attempts to make the host object non-extensible. Returns `true` when
+    /// extensibility was disabled. The default returns `false`.
+    fn prevent_extensions(&mut self) -> bool {
+        false
+    }
+
+    fn is_callable(&self) -> bool {
+        false
+    }
+
+    /// Calls a callable host object. The default raises a `TypeError`.
+    fn call(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        _this: JsValue,
+        _args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        Err(VmError::TypeError(format!(
+            "{} is not callable",
+            self.type_name()
+        )))
+    }
+
+    fn is_constructor(&self) -> bool {
+        false
+    }
+
+    /// Constructs via a constructable host object. The default raises a
+    /// `TypeError`.
+    fn construct(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        _args: &[JsValue],
+        _new_target: JsValue,
+    ) -> Result<JsValue, VmError> {
+        Err(VmError::TypeError(format!(
+            "{} is not a constructor",
+            self.type_name()
+        )))
+    }
+
+    /// Marks every JS value/object/symbol stored in this host object. The
+    /// embedder is responsible for tracing host-held references.
     fn trace(&self, tracer: &mut dyn TraceSink);
+}
+
+type HostCallbackFn =
+    dyn FnMut(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>;
+type HostConstructorFn =
+    dyn FnMut(&mut Runtime, RealmId, &[JsValue], JsValue) -> Result<JsValue, VmError>;
+type HostTraceFn = dyn Fn(&mut dyn TraceSink);
+
+/// Convenience callable `HostObject` implementation for embedders that want
+/// stateful host functions without writing a bespoke trait impl.
+///
+/// The callback and optional trace hook capture their own state (typically
+/// shared through `Rc<RefCell<...>>`); the trace hook must mark any `JsValue`
+/// stored in that state. The callback can be marked constructable with
+/// `with_constructor`; `with_constructor_prototype` exposes a `prototype`
+/// own property for `instanceof`/construction. Callable host functions inherit
+/// the realm's `Function.prototype` when no internal prototype is given.
+pub struct HostFunction {
+    name: String,
+    callback: Box<HostCallbackFn>,
+    constructor: Option<Box<HostConstructorFn>>,
+    trace: Option<Box<HostTraceFn>>,
+    object_proto: Option<ObjectId>,
+    constructor_prototype: Option<ObjectId>,
+}
+
+impl HostFunction {
+    pub fn new(
+        name: impl Into<String>,
+        callback: impl FnMut(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>
+            + 'static,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            callback: Box::new(callback),
+            constructor: None,
+            trace: None,
+            object_proto: None,
+            constructor_prototype: None,
+        }
+    }
+
+    pub fn with_trace(mut self, trace: impl Fn(&mut dyn TraceSink) + 'static) -> Self {
+        self.trace = Some(Box::new(trace));
+        self
+    }
+
+    pub fn with_constructor(
+        mut self,
+        constructor: impl FnMut(&mut Runtime, RealmId, &[JsValue], JsValue) -> Result<JsValue, VmError>
+            + 'static,
+    ) -> Self {
+        self.constructor = Some(Box::new(constructor));
+        self
+    }
+
+    pub fn with_prototype(mut self, prototype: ObjectId) -> Self {
+        self.object_proto = Some(prototype);
+        self
+    }
+
+    pub fn with_constructor_prototype(mut self, prototype: ObjectId) -> Self {
+        self.constructor_prototype = Some(prototype);
+        self
+    }
+}
+
+impl HostObject for HostFunction {
+    fn type_name(&self) -> &str {
+        &self.name
+    }
+
+    fn prototype(&self, _rt: &Runtime, _realm: RealmId) -> Option<ObjectId> {
+        self.object_proto
+    }
+
+    fn get_prop_key(
+        &self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        key: PropKey,
+    ) -> Result<Option<JsValue>, VmError> {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+            if let Some(proto) = self.constructor_prototype {
+                return Ok(Some(JsValue::from_object(proto)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn own_keys(&self, _rt: &mut Runtime, _realm: RealmId) -> Result<Vec<PropKey>, VmError> {
+        if self.constructor_prototype.is_some() {
+            Ok(vec![PropKey::Atom(AtomId::PROTOTYPE)])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn get_own_property_descriptor(
+        &self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        key: PropKey,
+    ) -> Result<Option<HostPropertyDescriptor>, VmError> {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+            if let Some(proto) = self.constructor_prototype {
+                return Ok(Some(
+                    HostPropertyDescriptor::data(JsValue::from_object(proto))
+                        .writable(true)
+                        .enumerable(false)
+                        .configurable(false),
+                ));
+            }
+        }
+        Ok(self
+            .get_prop_key(rt, realm, key)?
+            .map(HostPropertyDescriptor::data))
+    }
+
+    fn is_callable(&self) -> bool {
+        true
+    }
+
+    fn call(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        this: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        (self.callback)(rt, realm, this, args)
+    }
+
+    fn is_constructor(&self) -> bool {
+        self.constructor.is_some()
+    }
+
+    fn construct(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> Result<JsValue, VmError> {
+        match self.constructor.as_mut() {
+            Some(constructor) => constructor(rt, realm, args, new_target),
+            None => Err(VmError::TypeError(format!(
+                "{} is not a constructor",
+                self.name
+            ))),
+        }
+    }
+
+    fn trace(&self, tracer: &mut dyn TraceSink) {
+        if let Some(proto) = self.object_proto {
+            tracer.mark_object(proto);
+        }
+        if let Some(proto) = self.constructor_prototype {
+            tracer.mark_object(proto);
+        }
+        if let Some(trace) = &self.trace {
+            trace(tracer);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,9 +673,16 @@ pub enum MicrotaskJob {
     },
 }
 
+/// A queued microtask tagged with the realm that owns its execution context.
+#[derive(Clone, Debug)]
+pub struct QueuedMicrotask {
+    pub realm: RealmId,
+    pub job: MicrotaskJob,
+}
+
 #[derive(Debug, Default)]
 pub struct MicrotaskQueue {
-    queue: VecDeque<MicrotaskJob>,
+    queue: VecDeque<QueuedMicrotask>,
 }
 
 impl MicrotaskQueue {
@@ -258,23 +690,42 @@ impl MicrotaskQueue {
         Self::default()
     }
 
-    pub fn enqueue(&mut self, job: JsValue) {
-        self.queue.push_back(MicrotaskJob::Call(job));
+    pub fn enqueue(&mut self, realm: RealmId, job: JsValue) {
+        self.enqueue_job(realm, MicrotaskJob::Call(job));
     }
 
-    pub fn enqueue_job(&mut self, job: MicrotaskJob) {
-        self.queue.push_back(job);
+    pub fn enqueue_job(&mut self, realm: RealmId, job: MicrotaskJob) {
+        self.queue.push_back(QueuedMicrotask { realm, job });
     }
 
-    pub fn pop(&mut self) -> Option<MicrotaskJob> {
+    pub fn pop(&mut self) -> Option<QueuedMicrotask> {
         self.queue.pop_front()
+    }
+
+    /// Removes and returns the oldest queued job for `realm`, leaving jobs
+    /// belonging to other realms in FIFO order.
+    pub fn pop_for_realm(&mut self, realm: RealmId) -> Option<QueuedMicrotask> {
+        let idx = self.queue.iter().position(|queued| queued.realm == realm)?;
+        self.queue.remove(idx)
     }
 
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
 
+    pub fn has_pending_for(&self, realm: RealmId) -> bool {
+        self.queue.iter().any(|queued| queued.realm == realm)
+    }
+
+    pub fn remove_realm(&mut self, realm: RealmId) {
+        self.queue.retain(|queued| queued.realm != realm);
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &MicrotaskJob> {
+        self.queue.iter().map(|queued| &queued.job)
+    }
+
+    pub fn iter_queued(&self) -> impl Iterator<Item = &QueuedMicrotask> {
         self.queue.iter()
     }
 }

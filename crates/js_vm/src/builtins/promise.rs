@@ -201,6 +201,7 @@ pub(crate) fn fulfill_promise(rt: &mut Runtime, promise: ObjectId, value: JsValu
     if ex == ObjectRecord::NO_EXOTIC {
         return;
     }
+    let realm = promise_realm(rt, promise);
     let reactions = match rt.heap.exotics.get_mut(ex) {
         ExoticData::Promise(rec) => {
             if !matches!(rec.state, PromiseState::Pending) {
@@ -211,7 +212,7 @@ pub(crate) fn fulfill_promise(rt: &mut Runtime, promise: ObjectId, value: JsValu
         }
         _ => return,
     };
-    schedule_reactions(rt, reactions, value, false);
+    schedule_reactions(rt, realm, reactions, value, false);
 }
 
 pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
@@ -220,6 +221,7 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
     if ex == ObjectRecord::NO_EXOTIC {
         return;
     }
+    let realm = promise_realm(rt, promise);
     let (reactions, notify_unhandled) = match rt.heap.exotics.get_mut(ex) {
         ExoticData::Promise(rec) => {
             if !matches!(rec.state, PromiseState::Pending) {
@@ -233,7 +235,7 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
         }
         _ => return,
     };
-    schedule_reactions(rt, reactions, reason, true);
+    schedule_reactions(rt, realm, reactions, reason, true);
     if notify_unhandled {
         rt.notify_promise_rejection(promise, reason, false);
     }
@@ -241,6 +243,7 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
 
 fn schedule_reactions(
     rt: &mut Runtime,
+    realm: RealmId,
     reactions: Vec<PromiseReaction>,
     settled_val: JsValue,
     is_reject: bool,
@@ -253,6 +256,7 @@ fn schedule_reactions(
                 target,
             } => {
                 rt.enqueue_microtask_reaction(
+                    realm,
                     on_fulfill,
                     on_reject,
                     target,
@@ -261,13 +265,19 @@ fn schedule_reactions(
                 );
             }
             PromiseReaction::ResumeAsync { frame_id } => {
-                rt.enqueue_async_resume(frame_id, settled_val, is_reject);
+                let frame_realm = if rt.heap.async_frames.is_live(frame_id.0) {
+                    rt.heap.async_frames.get(frame_id.0).realm
+                } else {
+                    realm
+                };
+                rt.enqueue_async_resume(frame_realm, frame_id, settled_val, is_reject);
             }
         }
     }
 }
 
 pub fn attach_reaction(rt: &mut Runtime, promise: ObjectId, reaction: PromiseReaction) {
+    let realm = promise_realm(rt, promise);
     if let PromiseReaction::Callback {
         on_fulfill,
         on_reject,
@@ -297,12 +307,12 @@ pub fn attach_reaction(rt: &mut Runtime, promise: ObjectId, reaction: PromiseRea
         _ => return,
     };
     match state {
-        PromiseState::Fulfilled(v) => schedule_reactions(rt, vec![reaction], v, false),
+        PromiseState::Fulfilled(v) => schedule_reactions(rt, realm, vec![reaction], v, false),
         PromiseState::Rejected(r) => {
             if notify_handled {
                 rt.notify_promise_rejection(promise, r, true);
             }
-            schedule_reactions(rt, vec![reaction], r, true);
+            schedule_reactions(rt, realm, vec![reaction], r, true);
         }
         PromiseState::Pending => unreachable!(),
     }

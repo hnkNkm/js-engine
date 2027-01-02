@@ -4,7 +4,7 @@ use js_common::AtomId;
 
 use crate::arena::{ObjectId, RealmId};
 use crate::builtins::define_method;
-use crate::embedder::VmError;
+use crate::embedder::{HostPropertyDescriptor, VmError};
 use crate::heap::{ExoticData, ObjectRecord};
 use crate::shape::{PropKey, PropertyFlags};
 use crate::value::JsValue;
@@ -323,7 +323,7 @@ pub(crate) fn parse_property_descriptor(
     res
 }
 
-fn descriptor_to_js(rt: &mut Runtime, realm: RealmId, desc: &PropDescriptor) -> JsValue {
+pub(crate) fn descriptor_to_js(rt: &mut Runtime, realm: RealmId, desc: &PropDescriptor) -> JsValue {
     let root_mark = rt.roots.len();
     rt.push_root(desc.value);
     rt.push_root(desc.get);
@@ -359,6 +359,73 @@ fn descriptor_to_js(rt: &mut Runtime, realm: RealmId, desc: &PropDescriptor) -> 
     }
     rt.pop_roots(root_mark);
     obj_val
+}
+
+pub(crate) fn host_descriptor_from_prop_descriptor(
+    desc: &PropDescriptor,
+) -> HostPropertyDescriptor {
+    let mut out = HostPropertyDescriptor::default();
+    if desc.has_value {
+        out.value = Some(desc.value);
+    }
+    if desc.has_writable {
+        out.writable = Some(desc.writable);
+    }
+    if desc.has_get {
+        out.get = Some(desc.get);
+    }
+    if desc.has_set {
+        out.set = Some(desc.set);
+    }
+    if desc.has_enumerable {
+        out.enumerable = Some(desc.enumerable);
+    }
+    if desc.has_configurable {
+        out.configurable = Some(desc.configurable);
+    }
+    out
+}
+
+pub(crate) fn host_descriptor_to_prop_descriptor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    host_id: crate::arena::HostObjectId,
+    key: PropKey,
+    desc: &HostPropertyDescriptor,
+) -> Result<PropDescriptor, VmError> {
+    let mut d = PropDescriptor::empty();
+    d.has_enumerable = true;
+    d.enumerable = desc.enumerable.unwrap_or(false);
+    d.has_configurable = true;
+    d.configurable = desc.configurable.unwrap_or(false);
+    if desc.is_accessor() {
+        d.has_get = true;
+        d.get = desc.get.unwrap_or(JsValue::UNDEFINED);
+        d.has_set = true;
+        d.set = desc.set.unwrap_or(JsValue::UNDEFINED);
+    } else {
+        d.has_value = true;
+        d.value = match desc.value {
+            Some(value) => value,
+            None => rt
+                .host_get_prop_key_raw(realm, host_id, key)?
+                .unwrap_or(JsValue::UNDEFINED),
+        };
+        d.has_writable = true;
+        d.writable = desc.writable.unwrap_or(false);
+    }
+    Ok(d)
+}
+
+pub(crate) fn host_descriptor_to_js(
+    rt: &mut Runtime,
+    realm: RealmId,
+    host_id: crate::arena::HostObjectId,
+    key: PropKey,
+    desc: &HostPropertyDescriptor,
+) -> Result<JsValue, VmError> {
+    let desc = host_descriptor_to_prop_descriptor(rt, realm, host_id, key, desc)?;
+    Ok(descriptor_to_js(rt, realm, &desc))
 }
 
 fn is_compatible_descriptor(
@@ -503,6 +570,14 @@ fn target_own_desc(
         }
         return Ok(None);
     }
+    if let Some(host_id) = target.as_host_object() {
+        if let Some(desc) = rt.host_own_property_descriptor(realm, host_id, key)? {
+            return Ok(Some(host_descriptor_to_prop_descriptor(
+                rt, realm, host_id, key, &desc,
+            )?));
+        }
+        return Ok(None);
+    }
     Ok(None)
 }
 
@@ -531,6 +606,9 @@ fn target_is_extensible(
             return Ok(rt.heap.is_extensible(backing));
         }
         return Ok(true);
+    }
+    if let Some(host_id) = target.as_host_object() {
+        return Ok(rt.host_is_extensible(host_id));
     }
     Ok(false)
 }
@@ -567,6 +645,9 @@ fn target_prevent_extensions(
             rt.heap.prevent_extensions(backing);
         }
         return Ok(true);
+    }
+    if let Some(host_id) = target.as_host_object() {
+        return Ok(rt.host_prevent_extensions(host_id));
     }
     Ok(false)
 }
@@ -628,6 +709,12 @@ fn target_get_prototype(
     if let Some(nid) = target.as_native_fn() {
         let backing = rt.heap.native_fn(nid).and_then(|e| e.backing_object);
         return Ok(function_prototype_value(rt, realm, backing));
+    }
+    if let Some(host_id) = target.as_host_object() {
+        return Ok(rt
+            .host_prototype(realm, host_id)
+            .map(JsValue::from_object)
+            .unwrap_or(JsValue::NULL));
     }
     Ok(JsValue::NULL)
 }
@@ -970,6 +1057,15 @@ fn forward_set(
             return proxy_set(rt, realm, obj_id, key, val, receiver);
         }
     }
+    if let Some(host_id) = target.as_host_object() {
+        if receiver == target {
+            return rt.host_set_prop_status(realm, host_id, key, val);
+        }
+        if receiver_set_value(rt, realm, receiver, key, val)? {
+            return Ok(true);
+        }
+        return rt.host_set_prop_status(realm, host_id, key, val);
+    }
     let (found, writable, setter) = lookup_set_target(rt, realm, target, key);
     if found {
         if !setter.is_undefined() {
@@ -1070,6 +1166,9 @@ fn forward_get(
         }
         let fn_proto = rt.realms[realm.0 as usize].function_proto;
         return rt.get_object_prop_with_receiver(realm, fn_proto, receiver, key);
+    }
+    if let Some(host_id) = target.as_host_object() {
+        return rt.host_get_prop(realm, host_id, key);
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -1175,6 +1274,9 @@ fn has_target_property(
         let fp = rt.realms[realm.0 as usize].function_proto;
         return Ok(rt.heap.has_property(fp, key));
     }
+    if let Some(host_id) = target.as_host_object() {
+        return rt.host_has_property(realm, host_id, key);
+    }
     Ok(false)
 }
 
@@ -1250,6 +1352,9 @@ fn target_delete(
             return Ok(rt.heap.delete_own_property(backing, key));
         }
         return Ok(true);
+    }
+    if let Some(host_id) = target.as_host_object() {
+        return rt.host_delete_property(realm, host_id, key);
     }
     Ok(true)
 }
@@ -1333,6 +1438,9 @@ fn is_constructor_value(rt: &Runtime, val: JsValue) -> bool {
     }
     if let Some(nid) = val.as_native_fn() {
         return rt.heap.native_fn(nid).is_some_and(|e| e.is_constructor);
+    }
+    if let Some(host_id) = val.as_host_object() {
+        return rt.host_is_constructor(host_id);
     }
     if let Some(obj_id) = val.as_object() {
         if let Some((target, _, _)) = get_proxy(rt, obj_id) {
@@ -1659,6 +1767,16 @@ fn collect_own_keys(
             for s in rt.heap.own_symbol_keys(p) {
                 keys.push(JsValue::from_symbol(s));
             }
+        }
+    } else if let Some(host_id) = target.as_host_object() {
+        let pks = rt.host_own_keys(realm, host_id)?;
+        for pk in pks {
+            if let PropKey::Symbol(sym) = pk {
+                rt.push_root(JsValue::from_symbol(sym));
+            }
+            let key = rt.prop_key_to_value(pk);
+            rt.push_root(key);
+            keys.push(key);
         }
     }
     rt.pop_roots(root_mark);
@@ -2022,6 +2140,10 @@ fn define_property_on_target(
     key: PropKey,
     desc: &PropDescriptor,
 ) -> Result<bool, VmError> {
+    if let Some(host_id) = target.as_host_object() {
+        let host_desc = host_descriptor_from_prop_descriptor(desc);
+        return rt.host_define_own_property(realm, host_id, key, &host_desc);
+    }
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
             return proxy_define_property(rt, realm, obj_id, key, desc);
@@ -2456,6 +2578,14 @@ fn construct_value(
             return proxy_construct_with_new_target(rt, realm, obj_id, args, new_target);
         }
     }
+    if let Some(host_id) = target.as_host_object() {
+        if !rt.host_is_constructor(host_id) {
+            return Err(VmError::TypeError(
+                "Reflect.construct target is not a constructor".into(),
+            ));
+        }
+        return rt.host_construct_object(realm, host_id, args, new_target);
+    }
     if !is_constructor_value(rt, target) {
         return Err(VmError::TypeError(
             "Reflect.construct target is not a constructor".into(),
@@ -2507,6 +2637,10 @@ fn get_new_target_prototype(
     if new_target.is_function() {
         let key = PropKey::Atom(AtomId::PROTOTYPE);
         let proto = forward_get(rt, realm, new_target, key, new_target)?;
+        return Ok(if proto.is_object() { Some(proto) } else { None });
+    }
+    if let Some(host_id) = new_target.as_host_object() {
+        let proto = rt.host_get_prop(realm, host_id, AtomId::PROTOTYPE.into())?;
         return Ok(if proto.is_object() { Some(proto) } else { None });
     }
     Ok(None)
