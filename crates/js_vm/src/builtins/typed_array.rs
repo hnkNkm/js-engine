@@ -82,7 +82,23 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, ta_proto, "indexOf", ta_index_of);
     define_method(rt, ta_proto, "includes", ta_includes);
     define_method(rt, ta_proto, "join", ta_join);
+    define_method(rt, ta_proto, "toString", ta_to_string);
     define_method(rt, ta_proto, "reverse", ta_reverse);
+    define_method(rt, ta_proto, "reduce", ta_reduce);
+    define_method(rt, ta_proto, "reduceRight", ta_reduce_right);
+    define_method(rt, ta_proto, "filter", ta_filter);
+    define_method(rt, ta_proto, "sort", ta_sort);
+    define_method(rt, ta_proto, "every", ta_every);
+    define_method(rt, ta_proto, "some", ta_some);
+    define_method(rt, ta_proto, "find", ta_find);
+    define_method(rt, ta_proto, "findIndex", ta_find_index);
+    define_method(rt, ta_proto, "findLast", ta_find_last);
+    define_method(rt, ta_proto, "findLastIndex", ta_find_last_index);
+    define_method(rt, ta_proto, "copyWithin", ta_copy_within);
+    define_method(rt, ta_proto, "at", ta_at);
+    define_method(rt, ta_proto, "keys", ta_keys);
+    define_method(rt, ta_proto, "values", ta_values);
+    define_method(rt, ta_proto, "entries", ta_entries);
     let ta_iter_fn = rt.heap.register_native_fn(AtomId::ITERATOR, ta_iterator);
     rt.heap.set_own_property_with_flags(
         ta_proto,
@@ -230,6 +246,27 @@ pub fn get_typed_array(rt: &Runtime, obj_id: ObjectId) -> Option<TypedArrayRecor
     match rt.heap.exotics.get(ex) {
         ExoticData::TypedArray(rec) => Some(*rec),
         _ => None,
+    }
+}
+
+fn relative_index(raw: f64, len: usize) -> usize {
+    if raw.is_nan() {
+        return 0;
+    }
+    let n = raw.trunc();
+    if n < 0.0 {
+        let r = len as f64 + n;
+        if r <= 0.0 {
+            0
+        } else if r >= len as f64 {
+            len
+        } else {
+            r as usize
+        }
+    } else if n >= len as f64 {
+        len
+    } else {
+        n as usize
     }
 }
 
@@ -759,14 +796,14 @@ fn ta_subarray(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "subarray")?;
-    let start = args
-        .first()
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
-        .unwrap_or(0);
+    let start = relative_index(
+        args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        rec.length,
+    );
     let end = args
         .get(1)
         .filter(|v| !v.is_undefined())
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .map(|v| relative_index(v.to_number_lossy(), rec.length))
         .unwrap_or(rec.length);
     let new_len = end.saturating_sub(start);
     let new_off = rec.byte_offset + start * rec.kind.elem_size();
@@ -788,14 +825,14 @@ fn ta_fill(
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "fill")?;
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let start = args
-        .get(1)
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
-        .unwrap_or(0);
+    let start = relative_index(
+        args.get(1).map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        rec.length,
+    );
     let end = args
         .get(2)
         .filter(|v| !v.is_undefined())
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .map(|v| relative_index(v.to_number_lossy(), rec.length))
         .unwrap_or(rec.length);
     for i in start..end {
         write_ta_elem(rt, rec, i, val);
@@ -810,14 +847,14 @@ fn ta_slice(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "slice")?;
-    let start = args
-        .first()
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
-        .unwrap_or(0);
+    let start = relative_index(
+        args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        rec.length,
+    );
     let end = args
         .get(1)
         .filter(|v| !v.is_undefined())
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(rec.length))
+        .map(|v| relative_index(v.to_number_lossy(), rec.length))
         .unwrap_or(rec.length);
     let new_len = end.saturating_sub(start);
     let es = rec.kind.elem_size();
@@ -983,21 +1020,666 @@ fn ta_reverse(
     Ok(this)
 }
 
+fn ta_to_string(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    ta_join(rt, realm, this, &[])
+}
+
+fn ta_reduce(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "reduce")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.reduce callback must be a function".into(),
+        ));
+    }
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    let (mut acc, start) = if let Some(&init) = args.get(1) {
+        (init, 0)
+    } else if rec.length > 0 {
+        (read_ta_elem_mut(rt, rec, 0), 1)
+    } else {
+        rt.pop_roots(root);
+        return Err(VmError::TypeError(
+            "reduce of empty array with no initial value".into(),
+        ));
+    };
+    let mut acc_mark = rt.push_root(acc);
+    for i in start..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let res = rt.call_value(
+            realm,
+            cb,
+            JsValue::UNDEFINED,
+            &[acc, el, JsValue::from_int32(i as i32), this],
+        );
+        rt.pop_roots(el_mark);
+        match res {
+            Ok(v) => {
+                rt.pop_roots(acc_mark);
+                acc = v;
+                acc_mark = rt.push_root(acc);
+            }
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        }
+    }
+    let _ = acc_mark;
+    rt.pop_roots(root);
+    Ok(acc)
+}
+
+fn ta_reduce_right(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "reduceRight")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.reduceRight callback must be a function".into(),
+        ));
+    }
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    let (mut acc, end) = if let Some(&init) = args.get(1) {
+        (init, rec.length)
+    } else if rec.length > 0 {
+        (read_ta_elem_mut(rt, rec, rec.length - 1), rec.length - 1)
+    } else {
+        rt.pop_roots(root);
+        return Err(VmError::TypeError(
+            "reduceRight of empty array with no initial value".into(),
+        ));
+    };
+    let mut acc_mark = rt.push_root(acc);
+    let mut i = end;
+    while i > 0 {
+        i -= 1;
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let res = rt.call_value(
+            realm,
+            cb,
+            JsValue::UNDEFINED,
+            &[acc, el, JsValue::from_int32(i as i32), this],
+        );
+        rt.pop_roots(el_mark);
+        match res {
+            Ok(v) => {
+                rt.pop_roots(acc_mark);
+                acc = v;
+                acc_mark = rt.push_root(acc);
+            }
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        }
+    }
+    let _ = acc_mark;
+    rt.pop_roots(root);
+    Ok(acc)
+}
+
+fn ta_filter(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "filter")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.filter callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    let es = rec.kind.elem_size();
+    let (tmp_obj, tmp_buf) = alloc_buffer_obj(rt, realm, rec.length * es);
+    rt.push_root(JsValue::from_object(tmp_obj));
+    let tmp_rec = TypedArrayRecord {
+        kind: rec.kind,
+        buffer_obj: tmp_obj,
+        buffer_id: tmp_buf,
+        byte_offset: 0,
+        length: rec.length,
+    };
+    let mut count = 0usize;
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let keep = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(keep) {
+            write_ta_elem(rt, tmp_rec, count, el);
+            count += 1;
+        }
+    }
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, count * es);
+    let new_obj_val = JsValue::from_object(new_obj);
+    rt.push_root(new_obj_val);
+    let bytes = rt.heap.buffers.get(tmp_buf.0)[..count * es].to_vec();
+    *rt.heap.buffers.get_mut(new_buf.0) = bytes;
+    let new_rec = TypedArrayRecord {
+        kind: rec.kind,
+        buffer_obj: new_obj,
+        buffer_id: new_buf,
+        byte_offset: 0,
+        length: count,
+    };
+    let wrapped = wrap_ta(rt, realm, new_rec);
+    rt.pop_roots(root);
+    Ok(JsValue::from_object(wrapped))
+}
+
+fn compare_ta_values(rt: &Runtime, a: JsValue, b: JsValue) -> std::cmp::Ordering {
+    if let (Some(ba), Some(bb)) = (a.as_bigint(), b.as_bigint()) {
+        return rt
+            .heap
+            .bigints
+            .get(ba.0)
+            .cmp_bigint(rt.heap.bigints.get(bb.0));
+    }
+    let x = a.as_number().unwrap_or(f64::NAN);
+    let y = b.as_number().unwrap_or(f64::NAN);
+    if x.is_nan() && y.is_nan() {
+        std::cmp::Ordering::Equal
+    } else if x.is_nan() {
+        std::cmp::Ordering::Greater
+    } else if y.is_nan() || x < y {
+        std::cmp::Ordering::Less
+    } else if x > y {
+        std::cmp::Ordering::Greater
+    } else {
+        std::cmp::Ordering::Equal
+    }
+}
+
+fn ta_sort(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "sort")?;
+    let cmp = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cb) = cmp {
+        if !cb.is_function() {
+            return Err(VmError::TypeError(
+                "TypedArray.sort comparator must be a function".into(),
+            ));
+        }
+    }
+    let root = rt.push_root(this);
+    let mut vals = Vec::with_capacity(rec.length);
+    for i in 0..rec.length {
+        let v = read_ta_elem_mut(rt, rec, i);
+        rt.push_root(v);
+        vals.push(v);
+    }
+    if let Some(cb) = cmp {
+        rt.push_root(cb);
+        for i in 1..vals.len() {
+            let key = vals[i];
+            let mut j = i;
+            while j > 0 {
+                let ord = match rt.call_value(realm, cb, JsValue::UNDEFINED, &[vals[j - 1], key]) {
+                    Ok(v) => v.to_number_lossy(),
+                    Err(e) => {
+                        rt.pop_roots(root);
+                        return Err(e);
+                    }
+                };
+                if ord > 0.0 {
+                    vals[j] = vals[j - 1];
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            vals[j] = key;
+        }
+    } else {
+        vals.sort_by(|&a, &b| compare_ta_values(rt, a, b));
+    }
+    for (i, &v) in vals.iter().enumerate() {
+        write_ta_elem(rt, rec, i, v);
+    }
+    rt.pop_roots(root);
+    Ok(this)
+}
+
+fn ta_every(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "every")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.every callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let ok = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if !rt.is_truthy(ok) {
+            rt.pop_roots(root);
+            return Ok(JsValue::FALSE);
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::TRUE)
+}
+
+fn ta_some(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "some")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.some callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let ok = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(ok) {
+            rt.pop_roots(root);
+            return Ok(JsValue::TRUE);
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::FALSE)
+}
+
+fn ta_find(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "find")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.find callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(found) {
+            rt.pop_roots(root);
+            return Ok(el);
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_find_index(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "findIndex")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.findIndex callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    for i in 0..rec.length {
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(found) {
+            rt.pop_roots(root);
+            return Ok(JsValue::from_int32(i as i32));
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::from_int32(-1))
+}
+
+fn ta_find_last(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "findLast")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.findLast callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    let mut i = rec.length;
+    while i > 0 {
+        i -= 1;
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(found) {
+            rt.pop_roots(root);
+            return Ok(el);
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn ta_find_last_index(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "findLastIndex")?;
+    let cb = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !cb.is_function() {
+        return Err(VmError::TypeError(
+            "TypedArray.findLastIndex callback must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(cb);
+    rt.push_root(this_arg);
+    let mut i = rec.length;
+    while i > 0 {
+        i -= 1;
+        let el = read_ta_elem_mut(rt, rec, i);
+        let el_mark = rt.push_root(el);
+        let found = match rt.call_value(
+            realm,
+            cb,
+            this_arg,
+            &[el, JsValue::from_int32(i as i32), this],
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        rt.pop_roots(el_mark);
+        if rt.is_truthy(found) {
+            rt.pop_roots(root);
+            return Ok(JsValue::from_int32(i as i32));
+        }
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::from_int32(-1))
+}
+
+fn ta_copy_within(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "copyWithin")?;
+    let len = rec.length;
+    let target = relative_index(
+        args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        len,
+    );
+    let start = relative_index(args.get(1).map(|v| v.to_number_lossy()).unwrap_or(0.0), len);
+    let end = args
+        .get(2)
+        .filter(|v| !v.is_undefined())
+        .map(|v| relative_index(v.to_number_lossy(), len))
+        .unwrap_or(len);
+    let count = end.saturating_sub(start).min(len.saturating_sub(target));
+    if count > 0 {
+        let es = rec.kind.elem_size();
+        let src = rec.byte_offset + start * es;
+        let dst = rec.byte_offset + target * es;
+        let nbytes = count * es;
+        let buf = rt.heap.buffers.get_mut(rec.buffer_id.0);
+        buf.copy_within(src..src + nbytes, dst);
+    }
+    Ok(this)
+}
+
+fn ta_at(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "at")?;
+    let raw = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
+    let idx = if raw.is_nan() { 0.0 } else { raw.trunc() };
+    let len = rec.length as f64;
+    let rel = if idx < 0.0 { len + idx } else { idx };
+    if rel < 0.0 || rel >= len {
+        return Ok(JsValue::UNDEFINED);
+    }
+    Ok(read_ta_elem_mut(rt, rec, rel as usize))
+}
+
+#[derive(Clone, Copy)]
+enum TaIterKind {
+    Keys,
+    Values,
+    Entries,
+}
+
+impl TaIterKind {
+    fn code(self) -> i32 {
+        match self {
+            Self::Keys => 0,
+            Self::Values => 1,
+            Self::Entries => 2,
+        }
+    }
+    fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Keys,
+            2 => Self::Entries,
+            _ => Self::Values,
+        }
+    }
+}
+
+fn make_ta_iterator(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    kind: TaIterKind,
+) -> Result<JsValue, VmError> {
+    let _ = require_ta(rt, this, "iterator")?;
+    let proto = rt.realms[realm.0 as usize].object_proto;
+    let root = rt.push_root(this);
+    let iter_obj = rt.heap.alloc_object(Some(proto));
+    let target_atom = rt.atoms.intern("__iter_target");
+    let idx_atom = rt.atoms.intern("__idx");
+    let kind_atom = rt.atoms.intern("__iter_kind");
+    rt.heap.set_own_property(iter_obj, target_atom, this);
+    rt.heap
+        .set_own_property(iter_obj, idx_atom, JsValue::from_int32(0));
+    rt.heap
+        .set_own_property(iter_obj, kind_atom, JsValue::from_int32(kind.code()));
+    define_method(rt, iter_obj, "next", ta_iter_next);
+    let self_fn = rt.heap.register_native_fn(AtomId::ITERATOR, ta_iter_self);
+    rt.heap.set_own_property_with_flags(
+        iter_obj,
+        crate::arena::SymbolId::ITERATOR.into(),
+        JsValue::from_native_fn(self_fn),
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.pop_roots(root);
+    Ok(JsValue::from_object(iter_obj))
+}
+
+fn ta_iter_self(
+    _rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(this)
+}
+
 fn ta_iterator(
     rt: &mut Runtime,
     realm: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let _ = require_ta(rt, this, "iterator")?;
-    let proto = rt.realms[realm.0 as usize].object_proto;
-    let iter_obj = rt.heap.alloc_object(Some(proto));
-    rt.heap.set_own_property(iter_obj, AtomId::VALUE, this);
-    let idx_atom = rt.atoms.intern("__idx");
-    rt.heap
-        .set_own_property(iter_obj, idx_atom, JsValue::from_int32(0));
-    define_method(rt, iter_obj, "next", ta_iter_next);
-    Ok(JsValue::from_object(iter_obj))
+    make_ta_iterator(rt, realm, this, TaIterKind::Values)
+}
+
+fn ta_keys(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    make_ta_iterator(rt, realm, this, TaIterKind::Keys)
+}
+
+fn ta_values(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    make_ta_iterator(rt, realm, this, TaIterKind::Values)
+}
+
+fn ta_entries(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    make_ta_iterator(rt, realm, this, TaIterKind::Entries)
 }
 
 fn ta_iter_next(
@@ -1011,30 +1693,64 @@ fn ta_iter_next(
             "iterator.next called on non-object".into(),
         ));
     };
-    let ta_val = rt.heap.get_property(iter_id, AtomId::VALUE);
+    let target_atom = rt.atoms.intern("__iter_target");
     let idx_atom = rt.atoms.intern("__idx");
+    let kind_atom = rt.atoms.intern("__iter_kind");
+    let ta_val = rt.heap.get_property(iter_id, target_atom);
     let idx = rt
         .heap
         .get_property(iter_id, idx_atom)
         .as_int32()
-        .unwrap_or(0) as usize;
+        .unwrap_or(0)
+        .max(0) as usize;
+    let kind = TaIterKind::from_code(
+        rt.heap
+            .get_property(iter_id, kind_atom)
+            .as_int32()
+            .unwrap_or(1),
+    );
+    let root = rt.push_root(ta_val);
     let proto = rt.realms[realm.0 as usize].object_proto;
-    let res = rt.heap.alloc_object(Some(proto));
-    if let Some(ta_obj) = ta_val.as_object() {
-        if let Some(rec) = get_typed_array(rt, ta_obj) {
-            if idx < rec.length {
-                let v = read_ta_elem_mut(rt, rec, idx);
-                rt.heap
-                    .set_own_property(iter_id, idx_atom, JsValue::from_int32((idx + 1) as i32));
-                rt.heap.set_own_property(res, AtomId::VALUE, v);
-                rt.heap.set_own_property(res, AtomId::DONE, JsValue::FALSE);
-                return Ok(JsValue::from_object(res));
-            }
-        }
+    let rec = ta_val
+        .as_object()
+        .and_then(|ta_obj| get_typed_array(rt, ta_obj));
+    let Some(rec) = rec else {
+        let res = rt.heap.alloc_object(Some(proto));
+        rt.heap
+            .set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
+        rt.heap.set_own_property(res, AtomId::DONE, JsValue::TRUE);
+        rt.pop_roots(root);
+        return Ok(JsValue::from_object(res));
+    };
+    if idx >= rec.length {
+        let res = rt.heap.alloc_object(Some(proto));
+        rt.heap
+            .set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
+        rt.heap.set_own_property(res, AtomId::DONE, JsValue::TRUE);
+        rt.pop_roots(root);
+        return Ok(JsValue::from_object(res));
     }
+    let value_val = match kind {
+        TaIterKind::Keys => JsValue::from_int32(idx as i32),
+        TaIterKind::Values | TaIterKind::Entries => read_ta_elem_mut(rt, rec, idx),
+    };
+    rt.push_root(value_val);
+    let step_val = match kind {
+        TaIterKind::Keys | TaIterKind::Values => value_val,
+        TaIterKind::Entries => {
+            let arr = rt
+                .heap
+                .alloc_array(vec![JsValue::from_int32(idx as i32), value_val]);
+            JsValue::from_array(arr)
+        }
+    };
+    rt.push_root(step_val);
     rt.heap
-        .set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
-    rt.heap.set_own_property(res, AtomId::DONE, JsValue::TRUE);
+        .set_own_property(iter_id, idx_atom, JsValue::from_int32((idx + 1) as i32));
+    let res = rt.heap.alloc_object(Some(proto));
+    rt.heap.set_own_property(res, AtomId::VALUE, step_val);
+    rt.heap.set_own_property(res, AtomId::DONE, JsValue::FALSE);
+    rt.pop_roots(root);
     Ok(JsValue::from_object(res))
 }
 

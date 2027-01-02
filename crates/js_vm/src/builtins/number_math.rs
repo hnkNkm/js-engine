@@ -15,6 +15,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
 
     // Number
     define_method(rt, num_proto, "toString", num_to_string);
+    define_method(rt, num_proto, "valueOf", num_value_of);
     define_method(rt, num_proto, "toFixed", num_to_fixed);
     define_method(rt, num_proto, "toExponential", num_to_exponential);
     define_method(rt, num_proto, "toPrecision", num_to_precision);
@@ -62,6 +63,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
 
     // Boolean
     define_method(rt, bool_proto, "toString", bool_to_string);
+    define_method(rt, bool_proto, "valueOf", bool_value_of);
     let bool_ctor = rt.heap.register_native_ctor(AtomId::BOOLEAN, ctor_boolean);
     let bool_val = JsValue::from_native_fn(bool_ctor);
     let bool_backing = rt.heap.ensure_native_backing_object(bool_ctor, obj_proto);
@@ -95,6 +97,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         ("E", std::f64::consts::E),
         ("SQRT2", std::f64::consts::SQRT_2),
         ("LN2", std::f64::consts::LN_2),
+        ("SQRT1_2", std::f64::consts::FRAC_1_SQRT_2),
+        ("LN10", std::f64::consts::LN_10),
+        ("LOG2E", std::f64::consts::LOG2_E),
+        ("LOG10E", std::f64::consts::LOG10_E),
     ] {
         let a = rt.atoms.intern(name);
         rt.heap.set_own_property_with_flags(
@@ -118,6 +124,19 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, math_obj, "sin", math_sin);
     define_method(rt, math_obj, "cos", math_cos);
     define_method(rt, math_obj, "tan", math_tan);
+    define_method(rt, math_obj, "asin", math_asin);
+    define_method(rt, math_obj, "acos", math_acos);
+    define_method(rt, math_obj, "atan", math_atan);
+    define_method(rt, math_obj, "atan2", math_atan2);
+    define_method(rt, math_obj, "sinh", math_sinh);
+    define_method(rt, math_obj, "cosh", math_cosh);
+    define_method(rt, math_obj, "tanh", math_tanh);
+    define_method(rt, math_obj, "asinh", math_asinh);
+    define_method(rt, math_obj, "acosh", math_acosh);
+    define_method(rt, math_obj, "atanh", math_atanh);
+    define_method(rt, math_obj, "expm1", math_expm1);
+    define_method(rt, math_obj, "log1p", math_log1p);
+    define_method(rt, math_obj, "fround", math_fround);
     define_method(rt, math_obj, "log", math_log);
     define_method(rt, math_obj, "log10", math_log10);
     define_method(rt, math_obj, "log2", math_log2);
@@ -184,6 +203,36 @@ fn bool_to_string(
         "false"
     };
     Ok(JsValue::try_from_inline_ascii(s).unwrap())
+}
+
+fn bool_value_of(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if this.as_bool().is_some() {
+        Ok(this)
+    } else {
+        Err(VmError::TypeError(
+            "Boolean.prototype.valueOf called on non-boolean".into(),
+        ))
+    }
+}
+
+fn num_value_of(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if this.is_number() {
+        Ok(this)
+    } else {
+        Err(VmError::TypeError(
+            "Number.prototype.valueOf called on non-number".into(),
+        ))
+    }
 }
 
 fn num_to_string(
@@ -811,6 +860,191 @@ fn math_min(
         }
     }
     Ok(JsValue::from_number(best))
+}
+fn math_asin(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .asin(),
+    ))
+}
+fn math_acos(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .acos(),
+    ))
+}
+fn math_atan(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .atan(),
+    ))
+}
+fn math_atan2(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let y = a
+        .first()
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .to_number_lossy();
+    let x = a
+        .get(1)
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .to_number_lossy();
+    Ok(JsValue::from_number(y.atan2(x)))
+}
+fn math_sinh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .sinh(),
+    ))
+}
+fn math_cosh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .cosh(),
+    ))
+}
+fn math_tanh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .tanh(),
+    ))
+}
+fn math_asinh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .asinh(),
+    ))
+}
+fn math_acosh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .acosh(),
+    ))
+}
+fn math_atanh(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .atanh(),
+    ))
+}
+fn math_expm1(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .exp_m1(),
+    ))
+}
+fn math_log1p(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(JsValue::from_number(
+        a.first()
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED)
+            .to_number_lossy()
+            .ln_1p(),
+    ))
+}
+fn math_fround(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    _t: JsValue,
+    a: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let n = a
+        .first()
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
+        .to_number_lossy();
+    Ok(JsValue::from_number((n as f32) as f64))
 }
 fn math_random(
     rt: &mut Runtime,

@@ -189,13 +189,57 @@ pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str)
     JsValue::from_object(obj)
 }
 
-fn ctor_error_impl(rt: &mut Runtime, realm: RealmId, kind: AtomId, args: &[JsValue]) -> JsValue {
+fn ctor_error_impl(
+    rt: &mut Runtime,
+    realm: RealmId,
+    kind: AtomId,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
     let msg = match args.first().copied() {
         None => String::new(),
         Some(v) if v.is_undefined() => String::new(),
         Some(v) => rt.format_value(v),
     };
-    make_error(rt, realm, kind, &msg)
+    let err_val = make_error(rt, realm, kind, &msg);
+    let root = rt.push_root(err_val);
+    let result = attach_error_cause(rt, realm, err_val, args.get(1).copied());
+    rt.pop_roots(root);
+    result?;
+    Ok(err_val)
+}
+
+fn attach_error_cause(
+    rt: &mut Runtime,
+    realm: RealmId,
+    err_val: JsValue,
+    options: Option<JsValue>,
+) -> Result<(), VmError> {
+    let Some(opts) = options else {
+        return Ok(());
+    };
+    if opts.is_nullish() {
+        return Ok(());
+    }
+    let Some(opts_obj) = opts.as_object() else {
+        return Ok(());
+    };
+    let cause_atom = rt.atoms.intern("cause");
+    if !rt.heap.has_property(opts_obj, cause_atom.into()) {
+        return Ok(());
+    }
+    let Some(err_obj) = err_val.as_object() else {
+        return Ok(());
+    };
+    let cause = rt.get_object_prop_with_getter(realm, opts_obj, cause_atom.into())?;
+    let root = rt.push_root(cause);
+    rt.heap.set_own_property_with_flags(
+        err_obj,
+        cause_atom.into(),
+        cause,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.pop_roots(root);
+    Ok(())
 }
 
 fn ctor_error(
@@ -204,7 +248,7 @@ fn ctor_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::ERROR, args)
 }
 
 fn ctor_type_error(
@@ -213,7 +257,7 @@ fn ctor_type_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::TYPE_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::TYPE_ERROR, args)
 }
 
 fn ctor_reference_error(
@@ -222,7 +266,7 @@ fn ctor_reference_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::REFERENCE_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::REFERENCE_ERROR, args)
 }
 
 fn ctor_syntax_error(
@@ -231,7 +275,7 @@ fn ctor_syntax_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::SYNTAX_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::SYNTAX_ERROR, args)
 }
 
 fn ctor_range_error(
@@ -240,7 +284,7 @@ fn ctor_range_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::RANGE_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::RANGE_ERROR, args)
 }
 
 fn ctor_uri_error(
@@ -249,7 +293,7 @@ fn ctor_uri_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::URI_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::URI_ERROR, args)
 }
 
 fn ctor_eval_error(
@@ -258,7 +302,7 @@ fn ctor_eval_error(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    Ok(ctor_error_impl(rt, realm, AtomId::EVAL_ERROR, args))
+    ctor_error_impl(rt, realm, AtomId::EVAL_ERROR, args)
 }
 
 pub fn make_aggregate_error(
@@ -321,7 +365,12 @@ fn ctor_aggregate_error(
         Some(v) if v.is_undefined() => String::new(),
         Some(v) => rt.format_value(v),
     };
-    Ok(make_aggregate_error(rt, realm, errors, &msg))
+    let agg_val = make_aggregate_error(rt, realm, errors, &msg);
+    let root = rt.push_root(agg_val);
+    let result = attach_error_cause(rt, realm, agg_val, args.get(2).copied());
+    rt.pop_roots(root);
+    result?;
+    Ok(agg_val)
 }
 
 fn error_to_string(

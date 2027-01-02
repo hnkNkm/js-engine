@@ -52,7 +52,7 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (67ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (72ケース)
 ```
 
 ---

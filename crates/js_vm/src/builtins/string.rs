@@ -41,6 +41,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, str_proto, "search", proto_search);
     define_method(rt, str_proto, "concat", proto_concat);
     define_method(rt, str_proto, "toString", proto_to_string);
+    define_method(rt, str_proto, "valueOf", proto_value_of);
     let iter_fn = rt
         .heap
         .register_native_fn(AtomId::ITERATOR, proto_string_iterator);
@@ -205,6 +206,21 @@ fn proto_to_string(
 ) -> Result<JsValue, VmError> {
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))
+}
+
+fn proto_value_of(
+    _rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if this.is_string() {
+        Ok(this)
+    } else {
+        Err(VmError::TypeError(
+            "String.prototype.valueOf called on non-string".into(),
+        ))
+    }
 }
 
 fn proto_char_at(

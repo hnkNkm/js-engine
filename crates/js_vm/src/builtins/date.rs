@@ -23,6 +23,9 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, date_proto, "toISOString", proto_to_iso_string);
     define_method(rt, date_proto, "toJSON", proto_to_json);
     define_method(rt, date_proto, "toString", proto_to_string);
+    define_method(rt, date_proto, "toUTCString", proto_to_utc_string);
+    define_method(rt, date_proto, "toDateString", proto_to_date_string);
+    define_method(rt, date_proto, "toTimeString", proto_to_time_string);
     define_method(rt, date_proto, "getUTCFullYear", proto_get_year);
     define_method(rt, date_proto, "getFullYear", proto_get_year);
     define_method(rt, date_proto, "getUTCMonth", proto_get_month);
@@ -39,6 +42,13 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, date_proto, "getSeconds", proto_get_seconds);
     define_method(rt, date_proto, "getUTCMilliseconds", proto_get_ms);
     define_method(rt, date_proto, "getMilliseconds", proto_get_ms);
+    define_method(rt, date_proto, "setUTCFullYear", proto_set_full_year);
+    define_method(rt, date_proto, "setUTCMonth", proto_set_month);
+    define_method(rt, date_proto, "setUTCDate", proto_set_date);
+    define_method(rt, date_proto, "setUTCHours", proto_set_hours);
+    define_method(rt, date_proto, "setUTCMinutes", proto_set_minutes);
+    define_method(rt, date_proto, "setUTCSeconds", proto_set_seconds);
+    define_method(rt, date_proto, "setUTCMilliseconds", proto_set_ms);
 
     let ctor_id = rt.heap.register_native_ctor(AtomId::DATE, ctor_date);
     let ctor_val = JsValue::from_native_fn(ctor_id);
@@ -159,6 +169,96 @@ pub fn format_iso(ms: f64) -> Option<String> {
 
 pub fn format_date_string(ms: f64) -> String {
     format_iso(ms).unwrap_or_else(|| "Invalid Date".to_string())
+}
+
+const WEEKDAY_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+fn format_year(year: i64) -> String {
+    if (0..=9999).contains(&year) {
+        format!("{:04}", year)
+    } else if year < 0 {
+        format!("-{:06}", year.unsigned_abs())
+    } else {
+        format!("+{:06}", year)
+    }
+}
+
+fn format_utc_string(ms: f64) -> String {
+    let Some(p) = decompose_ms(ms) else {
+        return "Invalid Date".to_string();
+    };
+    format!(
+        "{}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        WEEKDAY_NAMES[p.weekday as usize],
+        p.day,
+        MONTH_NAMES[p.month as usize],
+        format_year(p.year),
+        p.hour,
+        p.minute,
+        p.second
+    )
+}
+
+fn format_date_only_string(ms: f64) -> String {
+    let Some(p) = decompose_ms(ms) else {
+        return "Invalid Date".to_string();
+    };
+    format!(
+        "{} {} {:02} {}",
+        WEEKDAY_NAMES[p.weekday as usize],
+        MONTH_NAMES[p.month as usize],
+        p.day,
+        format_year(p.year)
+    )
+}
+
+fn format_time_only_string(ms: f64) -> String {
+    let Some(p) = decompose_ms(ms) else {
+        return "Invalid Date".to_string();
+    };
+    format!(
+        "{:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+        p.hour, p.minute, p.second
+    )
+}
+
+fn compose_utc_parts(
+    year: f64,
+    month0: f64,
+    day: f64,
+    hour: f64,
+    minute: f64,
+    second: f64,
+    ms: f64,
+) -> f64 {
+    if ![year, month0, day, hour, minute, second, ms]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return f64::NAN;
+    }
+    let mut y = year.trunc() as i64;
+    let m0 = month0.trunc() as i64;
+    y += m0.div_euclid(12);
+    let m = m0.rem_euclid(12) + 1;
+    let d = day.trunc() as i64;
+    let days = days_from_civil(y, m, d);
+    let total = (days as f64) * (MS_PER_DAY as f64)
+        + hour.trunc() * 3_600_000.0
+        + minute.trunc() * 60_000.0
+        + second.trunc() * 1_000.0
+        + ms.trunc();
+    time_clip(total)
+}
+
+fn arg_or(args: &[JsValue], idx: usize, default: f64) -> f64 {
+    match args.get(idx) {
+        Some(v) if !v.is_undefined() => v.to_number_lossy(),
+        _ => default,
+    }
 }
 
 fn make_utc_ms(args: &[JsValue]) -> f64 {
@@ -446,6 +546,36 @@ fn proto_to_string(
     Ok(rt.alloc_string_value(&format_date_string(ms)))
 }
 
+fn proto_to_utc_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (_, ms) = get_date_ms(rt, this)?;
+    Ok(rt.alloc_string_value(&format_utc_string(ms)))
+}
+
+fn proto_to_date_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (_, ms) = get_date_ms(rt, this)?;
+    Ok(rt.alloc_string_value(&format_date_only_string(ms)))
+}
+
+fn proto_to_time_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (_, ms) = get_date_ms(rt, this)?;
+    Ok(rt.alloc_string_value(&format_time_only_string(ms)))
+}
+
 fn part_getter(
     rt: &Runtime,
     this: JsValue,
@@ -521,4 +651,179 @@ fn proto_get_ms(
     _a: &[JsValue],
 ) -> Result<JsValue, VmError> {
     part_getter(rt, this, |p| p.ms)
+}
+
+fn set_date_ms(rt: &mut Runtime, ex: u32, ms: f64) -> JsValue {
+    *rt.heap.exotics.get_mut(ex) = ExoticData::Date(ms);
+    JsValue::from_number(ms)
+}
+
+fn proto_set_full_year(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let base = decompose_ms(ms)
+        .or_else(|| decompose_ms(0.0))
+        .ok_or_else(|| VmError::TypeError("Date method called on non-Date".into()))?;
+    let year = arg_or(args, 0, f64::NAN);
+    let month = arg_or(args, 1, base.month as f64);
+    let day = arg_or(args, 2, base.day as f64);
+    let new_ms = compose_utc_parts(
+        year,
+        month,
+        day,
+        base.hour as f64,
+        base.minute as f64,
+        base.second as f64,
+        base.ms as f64,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_month(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let month = arg_or(args, 0, f64::NAN);
+    let day = arg_or(args, 1, base.day as f64);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        month,
+        day,
+        base.hour as f64,
+        base.minute as f64,
+        base.second as f64,
+        base.ms as f64,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_date(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let day = arg_or(args, 0, f64::NAN);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        base.month as f64,
+        day,
+        base.hour as f64,
+        base.minute as f64,
+        base.second as f64,
+        base.ms as f64,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_hours(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let hour = arg_or(args, 0, f64::NAN);
+    let minute = arg_or(args, 1, base.minute as f64);
+    let second = arg_or(args, 2, base.second as f64);
+    let millis = arg_or(args, 3, base.ms as f64);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        base.month as f64,
+        base.day as f64,
+        hour,
+        minute,
+        second,
+        millis,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_minutes(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let minute = arg_or(args, 0, f64::NAN);
+    let second = arg_or(args, 1, base.second as f64);
+    let millis = arg_or(args, 2, base.ms as f64);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        base.month as f64,
+        base.day as f64,
+        base.hour as f64,
+        minute,
+        second,
+        millis,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_seconds(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let second = arg_or(args, 0, f64::NAN);
+    let millis = arg_or(args, 1, base.ms as f64);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        base.month as f64,
+        base.day as f64,
+        base.hour as f64,
+        base.minute as f64,
+        second,
+        millis,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_ms(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let Some(base) = decompose_ms(ms) else {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    };
+    let millis = arg_or(args, 0, f64::NAN);
+    let new_ms = compose_utc_parts(
+        base.year as f64,
+        base.month as f64,
+        base.day as f64,
+        base.hour as f64,
+        base.minute as f64,
+        base.second as f64,
+        millis,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
 }

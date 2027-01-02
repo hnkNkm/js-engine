@@ -18,6 +18,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     );
     define_method(rt, obj_proto, "isPrototypeOf", proto_is_prototype_of);
     define_method(rt, obj_proto, "toString", proto_to_string);
+    define_method(rt, obj_proto, "toLocaleString", proto_to_locale_string);
     define_method(rt, obj_proto, "valueOf", proto_value_of);
 
     let ctor_id = rt.heap.register_native_ctor(AtomId::OBJECT, ctor_object);
@@ -235,6 +236,44 @@ fn proto_value_of(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     Ok(this)
+}
+
+fn proto_to_locale_string(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if this.is_undefined() || this.is_null() {
+        return Err(VmError::TypeError(
+            "Object.prototype.toLocaleString called on null or undefined".into(),
+        ));
+    }
+    let target = if let Some(obj_id) = this.as_object() {
+        Some(obj_id)
+    } else if let Some(arr_id) = this.as_array() {
+        Some(rt.heap.ensure_array_backing_object(arr_id))
+    } else {
+        None
+    };
+    let Some(obj_id) = target else {
+        return Ok(rt.alloc_string_value(&rt.format_value(this)));
+    };
+    let root = rt.push_root(this);
+    let to_string = match rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_STRING.into()) {
+        Ok(v) => v,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    let result = if to_string.is_function() {
+        rt.call_value(realm, to_string, this, &[])
+    } else {
+        proto_to_string(rt, realm, this, &[])
+    };
+    rt.pop_roots(root);
+    result
 }
 
 fn object_create(
