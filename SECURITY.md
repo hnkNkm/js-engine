@@ -55,8 +55,12 @@ custom browser. Its security posture is deliberately conservative:
   payload growth, and any single allocation above 512 MiB is rejected.
   `max_call_stack_depth` (default 1024) applies to calls, module entry, and
   generator/async resume, throwing a catchable `RangeError` on overflow. Parser,
-  compiler, JSON, and `structuredClone` nesting are capped at 128, 70, 128, and 128
-  respectively; BigInt size caps apply (`MAX_BIGINT_BITS = 1_000_000`).
+  compiler, JSON, and `structuredClone` nesting are capped at 128, 192, 128, and 128
+  respectively; nested calls are limited by parser depth to ~126, while method chains can
+  be longer (~300 safe in 2 MB test threads, 1000 verified via the CLI main stack).
+  Compiler hard limits are 65,536 constant-pool entries, 65,535 IC slots, and i16 jump
+  offsets ±32,767 (no long-jump fallback). BigInt size caps apply
+  (`MAX_BIGINT_BITS = 1_000_000`).
 - **No ambient host authority**: the engine core performs no file, network, timer, or
   thread I/O. Module loading, console output, clocks, and host objects are injected by the
   embedder through `HostHooks` and `HostObject`; the host decides what capabilities
@@ -111,10 +115,12 @@ custom browser. Its security posture is deliberately conservative:
   backward-compatible defaults, and `HostObject::trace`/`HostFunction::with_trace` must
   mark every stored JS reference. Host objects cannot be Proxy targets and are rejected by
   `structuredClone`.
-- **Direct eval and remaining async/Promise/function edges**: direct eval evaluates in the
-  realm global script environment with inherited strictness rather than the caller's
-  lexical/parameter environment; this accounts for the remaining 3 official
-  `async-generator` probe failures. Native built-ins are not individually realm-tagged, so
+- **Direct eval and remaining async/Promise/function edges**: direct eval resolves caller
+  lexical/parameter/upvalue/`arguments`/`with` bindings with TDZ/const/strict/closure/GC
+  support, and indirect eval remains global, but non-strict direct eval `var`/function
+  declarations stay eval-local instead of leaking/updating the caller var/parameter
+  environment, and parser-contextual `new.target`/`super` inside eval source is
+  unsupported (`SyntaxError`). Native built-ins are not individually realm-tagged, so
   cross-realm Promise constructor calls tag with the caller realm; `Promise.prototype.then`
   requires an actual engine Promise exotic rather than arbitrary thenable/object receivers.
   Arrow lexical `this`/`new.target`/`super` capture and derived-constructor `this` TDZ
@@ -163,8 +169,8 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (206 `.js` files, 9 `_FIXTURE.js`
-  fixtures, 197 collected cases, gate `passed >= 197` at this revision); treat conformance
+  ES6+ compatibility and a curated Test262 suite (214 `.js` files, 9 `_FIXTURE.js`
+  fixtures, 205 collected cases, gate `passed >= 205` at this revision); treat conformance
   gaps as correctness issues, not as sandbox guarantees. Official `tc39/test262` runs are
   informational only (`.github/workflows/test262-external.yml`, non-blocking); the
   runner's harness support is incomplete (limited `$262`, no dual strict/sloppy execution,
@@ -173,8 +179,8 @@ custom browser. Its security posture is deliberately conservative:
   local probe on pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7`: targeted
   subsets before `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition`
   48/48, `let` 145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of`
-  1234/1234, and `async-generator` 628/631 (99.52%), with the remaining 3 failures caused
-  by direct eval lexical/parameter-environment semantics. Additional probes:
+  1234/1234, and `async-generator` **631/631 (100%)** including all 11 eval-filtered
+  cases. Additional probes:
   `arrow-function` 341/348 (97.99%; remaining syntax/eval/restricted-property),
   `WeakMap` 107/141 (75.89%; remaining upsert/metadata/newTarget/array accessor),
   `WeakSet` 77/85 (90.59%), `WeakRef` 23/29 (79.31%), `this` 6/6. Remaining gaps are

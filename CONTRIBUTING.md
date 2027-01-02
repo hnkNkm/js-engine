@@ -54,9 +54,9 @@ wrapper adds unrelated `-L` flags, invoke `/usr/bin/cc` for the syntax-only chec
 
 `include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
 threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
-The workspace currently has **430 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
-`js_bytecode` 10, `js_vm` 326, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
-Test262 suite collects **197 cases from 206 `.js` files** (9 `_FIXTURE.js` helpers are
+The workspace currently has **464 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
+`js_bytecode` 10, `js_vm` 360, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
+Test262 suite collects **205 cases from 214 `.js` files** (9 `_FIXTURE.js` helpers are
 excluded).
 
 Quality helpers:
@@ -140,6 +140,25 @@ or `.direnv/`.
   - `stage38_symbol_protocol.rs` (well-known Symbol descriptions, `@@toPrimitive`
     hint-ignoring behavior, explicit `String(Symbol())` vs implicit coercion TypeErrors,
     Node v22 differential expectations)
+  - `stage39_issue16_class.rs` (Issue #16 `class extends Array` real Array exotic/
+    prototype/species/`Array.of`/`Array.from`/methods/`Reflect.construct`, `class extends
+    null` prototype/constructor/`super()` TypeError/derived chains, stress GC)
+  - `stage39_issue17_compiler_regs.rs` (Issue #17 260 sequential for-of/for-in/switch
+    compile with constant `max_regs`, nested loops/switch/try/finally/destructuring, long
+    binary/logical/comma chains, async/generator and fuel semantics)
+  - `stage39_issue18_compiler_perf.rs` (Issue #18 constant dedup with float bits/`-0`/
+    NaN/atoms/BigInt, local lookup shadowing/scopes/captures, and a >2 MB synthetic
+    function with 20k locals/320k references compiling fast and executing correctly)
+  - `stage40_issue15_calls.rs` (Issue #15 100/120 nested calls, 150/180 method chains,
+    evaluation order/`this`, optional chains, spread, `new`, exceptions, closures/async/
+    generators, `arguments`, with-callable, stress GC)
+  - `stage40_issue16_eval.rs` (Issue #16 direct eval block let/const/assignment, params/
+    nested scopes/arguments/`this`, closures/upvalues/block scope, typeof/TDZ/errors,
+    `with`/callable-this, indirect eval global, strict eval, returned functions/nested
+    eval, spill path/wide slots, generators/async, stress GC)
+  - `stage40_issue16_rest.rs` (Issue #16 computed-key object rest declarations/
+    assignments/nesting/symbol/numeric keys, evaluation order/getters/Proxy sources,
+    coercion/exception behavior under stress GC)
   Keep tests deterministic, fast, and isolated; do not rely on wall-clock timing or
   shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
@@ -154,7 +173,7 @@ or `.direnv/`.
   `assert.notSameValue`, `assert.throws`) and `$262`/`$DONE`. Use `--filter`,
   `--skip-feature`, and `--limit` for focused runs. Update the `compliance_suite.rs`
   pass-count floor only when adding cases, never to hide a regression. The current floor
-  is `passed >= 197` for 197 collected cases (206 `.js` / 9 fixtures).
+  is `passed >= 205` for 205 collected cases (214 `.js` / 9 fixtures).
   `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
   and `--help` behaviour.
 - The official `tc39/test262` suite is run only as informational, non-blocking CI via
@@ -165,11 +184,11 @@ or `.direnv/`.
   pinned commit (informational): targeted subsets before `with` were 2441/2448 (99.71%);
   after `with`, `with` 181/181, `addition` 48/48, `let` 145/145,
   `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
-  `async-generator` 628/631 (99.52%). Additional probes: `arrow-function` 341/348
+  `async-generator` **631/631 (100%)** including all 11 eval-filtered cases. Additional
+  probes: `arrow-function` 341/348
   (97.99%; remaining syntax/eval/restricted-property pre-existing), `WeakMap` 107/141
   (75.89%; remaining upsert/metadata/newTarget/array accessor), `WeakSet` 77/85 (90.59%),
-  `WeakRef` 23/29 (79.31%), and `this` 6/6. The remaining 3 async-generator failures are
-  direct eval lexical/parameter-environment semantics. To run a subset locally:
+  `WeakRef` 23/29 (79.31%), and `this` 6/6. To run a subset locally:
   ```sh
   git clone --no-checkout --filter=blob:none --depth 1 https://github.com/tc39/test262.git /tmp/test262
   git -C /tmp/test262 fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7

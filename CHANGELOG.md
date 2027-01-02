@@ -158,24 +158,70 @@ All notable changes to this project are documented in this file. The format is b
   Covered by `stage38_symbol_protocol.rs` (1 test) and curated
   `built-ins/Symbol/well-known-descriptions-and-to-primitive.js`. Commits 97685a9 and
   e1d5060.
-- **Curated Test262 expansion**: curated suite now contains **206 `.js` files / 9
-  `_FIXTURE.js` fixtures / 197 collected cases** under `built-ins/` and `language/`; the
-  compliance gate requires `passed >= 197`. New cases cover issues #1–#14 plus the Symbol
+- **Issue #15 deep nested calls and method chains**: wide spill slots
+  (`GetLocalWide`/`SetLocalWide`) and an iterative spill compiler driver compile deeply
+  nested calls and method chains while preserving callee/receiver-before-argument
+  evaluation order, `this`, optional chains, spread, `new`, exceptions,
+  closures/async/generators, and GC tracing. Compiler nesting depth is 192 while parser
+  depth stays 128 (nested calls up to ~126; method chains verified to 300 in default
+  test threads and 1000 via the CLI main stack). Covered by `stage40_issue15_calls.rs`
+  (8 tests) and curated `language/expressions/deep-nested-calls.js` /
+  `long-method-chains.js`. Commit 0a0eb2b.
+- **Issue #16 `class extends Array`/`extends null`, computed-key object rest, and direct
+  eval**: `class extends Array` now creates real Array exotic objects with subclass
+  prototype/species and `Array.of`/`Array.from`/Array method behavior; `class extends null`
+  has a null `prototype.__proto__`, constructor `Function.prototype` chain, and `super()`
+  `TypeError`. Computed-key object rest uses a `ToPropertyKey` opcode and `CopyProps`
+  excluded-key arrays for declarations, assignments, nesting, symbols, numeric keys,
+  getters, and Proxy ordering. Direct eval uses `CallEval*` opcodes and per-site `EvalSite`
+  metadata to compile against caller lexical/parameter/upvalue/`arguments`/`with` bindings
+  with TDZ/const/strict/closure/GC handling, indirect eval global behavior, and non-strict
+  var conflict checks. Covered by `stage39_issue16_class.rs` (4 tests),
+  `stage40_issue16_rest.rs` (3 tests), `stage40_issue16_eval.rs` (11 tests), and curated
+  `language/classes/extends-array-and-null.js`,
+  `language/statements/object-rest-computed-keys.js`, and
+  `language/statements/direct-eval-lexical.js`. Commits 5e246e8, edfb867, c96ca5d, and
+  5845c35.
+- **Issue #17 ForIn/ForOf/Switch register release and long chains**: `ForIn`/`ForOf`/
+  `Switch` save/restore `next_reg` so temporary registers are released; left-spine
+  binary/logical/comma lowering and parser `RedeclarationValidator`/`Validator` traversal
+  are iterative, allowing 260 sequential loops/switches and 1000-term operator chains.
+  Covered by `stage39_issue17_compiler_regs.rs` (5 tests) and curated
+  `language/statements/for-in-of-switch-many.js` /
+  `language/expressions/long-operator-chains.js`. Commit 2082729.
+- **Issue #18 compiler constant/local hash lookup**: `ConstantKey` hashing deduplicates
+  constants (including float bit patterns, `-0`, NaN, atoms, and BigInt) and active-local
+  name/slot indexes replace linear scans across shadowing/scopes/captures. A ~2.45 MB
+  synthetic function with 20k constants/locals and 320k references compiles in ~0.5 s in
+  debug builds. Hard limits remain 65,536 constant-pool entries, 65,535 IC slots, and i16
+  jump offsets ±32,767 (no long-jump fallback). Covered by
+  `stage39_issue18_compiler_perf.rs` (3 tests) and curated
+  `language/statements/large-function-constants-locals.js`. Commit d93c5e3.
+- **Curated Test262 expansion**: curated suite now contains **214 `.js` files / 9
+  `_FIXTURE.js` fixtures / 205 collected cases** under `built-ins/` and `language/`; the
+  compliance gate requires `passed >= 205`. New cases cover issues #1–#18 plus the Symbol
   protocol follow-up: commit 8d66925 added 5 curated cases (3 computed-access cases for
   Issue #13 and 2 try semantics/register-release cases for Issue #14) and raised the
-  compliance gate, and commit 97685a9 added the symbol descriptions/`@@toPrimitive` case
-  and raised the gate to 197. The suite also covers with, wrappers, UTF-16 paths, Promise
-  subclass/capability, RegExp protocol/v-mode, function metadata, Proxy enumeration,
-  HostObject freeze/seal, module namespace descriptors, heap accounting, arrow
-  lexical/derived TDZ, weak keys, Issue #10 built-ins, resizable/shared buffers, and
-  FinalizationRegistry.
-- **Tests and examples**: `stage24`–`stage38` regression suites cover async semantics,
-  string surrogates, Promise capability, RegExp protocol, issues #7–#14, function/Proxy/
+  compliance gate, commit 97685a9 added the symbol descriptions/`@@toPrimitive` case and
+  raised the gate at that revision, and commit 494e84c added 8 cases for issues #15–#18
+  (`deep-nested-calls.js`, `long-method-chains.js`, `long-operator-chains.js`,
+  `extends-array-and-null.js`, `object-rest-computed-keys.js`,
+  `direct-eval-lexical.js`, `for-in-of-switch-many.js`, and
+  `large-function-constants-locals.js`) and raised the gate to 205. The suite also covers
+  with, wrappers, UTF-16 paths, Promise subclass/capability, RegExp protocol/v-mode,
+  function metadata, Proxy enumeration, HostObject freeze/seal, module namespace
+  descriptors, heap accounting, arrow lexical/derived TDZ, weak keys, Issue #10 built-ins,
+  resizable/shared buffers, and FinalizationRegistry.
+- **Tests and examples**: `stage24`–`stage40` regression suites cover async semantics,
+  string surrogates, Promise capability, RegExp protocol, issues #7–#18, function/Proxy/
   HostObject/module/heap fixes, UTF-16 VM/module/RegExp paths, numeric coercion,
   conformance, JSON/String edges, `with`, Array.join/RegExp source, wrappers, arrow lexical
   captures/derived TDZ, weak keys, Issue #10 built-ins, buffers/FinalizationRegistry,
-  computed primitive/string property access, sequential try register release, and Symbol
-  protocol descriptions/`@@toPrimitive`. `browser_dom.rs` continues to demonstrate
+  computed primitive/string property access, sequential try register release, Symbol
+  protocol descriptions/`@@toPrimitive`, deep calls/chains, direct eval, class
+  extends Array/null, computed-key object rest, loop/switch register stability, and
+  compiler hash performance. The workspace has 464 `#[test]` tests (`js_vm`: 360 across
+  63 files, 359 integration + 1 inline). `browser_dom.rs` continues to demonstrate
   `own_keys`/descriptors, callable host objects, and a stateful traced `HostFunction`.
 
 ### Fixed
@@ -267,6 +313,32 @@ All notable changes to this project are documented in this file. The format is b
   ECMA-262/Node v22 while explicit `String(Symbol())` remains descriptive and implicit
   coercion throws `TypeError`. Covered by `stage38_symbol_protocol.rs` (1 test) and
   curated `well-known-descriptions-and-to-primitive.js`.
+- **Issue #15 deep call/method-chain compilation**: deeply nested calls and method chains
+  no longer fail on register/compiler recursion limits; wide spill slots and the iterative
+  spill compiler preserve evaluation order, receiver binding, optional/spread/new forms,
+  exceptions, closures, async/generators, and GC. Covered by
+  `stage40_issue15_calls.rs` (8 tests) and curated deep-call/method-chain cases. Commit
+  0a0eb2b.
+- **Issue #16 class/object-rest/direct-eval fixes**: `class extends Array` now behaves as
+  a real Array subclass (exotic elements, species, `Array.of`/`Array.from`, methods,
+  `Reflect.construct`), `class extends null` establishes the null prototype and
+  constructor chain and rejects `super()`, computed-key object rest honors key coercion,
+  ordering, symbols, getters, and Proxy sources, and direct eval resolves caller
+  lexical/parameter/upvalue/`arguments`/`with` bindings (TDZ/const/strict/closures/GC,
+  indirect global eval). Covered by `stage39_issue16_class.rs` (4 tests),
+  `stage40_issue16_rest.rs` (3 tests), `stage40_issue16_eval.rs` (11 tests), and curated
+  cases. Commits 5e246e8, edfb867, c96ca5d, 5845c35.
+- **Issue #17 ForIn/ForOf/Switch register leak and chain depth**: `next_reg` is saved and
+  restored around ForIn/ForOf/Switch temporaries, and long binary/logical/comma chains and
+  parser validators are processed iteratively, so 260 sequential loops/switches and
+  1000-term chains compile without register exhaustion or stack overflow. Covered by
+  `stage39_issue17_compiler_regs.rs` (5 tests) and curated cases. Commit 2082729.
+- **Issue #18 compiler quadratic constant/local lookup**: constant deduplication uses a
+  hash index keyed by value representation (including float bits, `-0`, NaN, atoms, and
+  BigInt) and active locals use name/slot hash indexes, eliminating O(N²) compilation for
+  large functions (20k constants/locals, 320k references, ~2.45 MB synthetic source
+  compiles in ~0.5 s debug). Covered by `stage39_issue18_compiler_perf.rs` (3 tests) and
+  curated `large-function-constants-locals.js`. Commit d93c5e3.
 - **Resizable/shared buffers and FinalizationRegistry fixes**: ArrayBuffer resize/transfer
   detaches old buffers and preserves resizable metadata where required; TypedArray/DataView
   enforce resizable/detached bounds; SharedArrayBuffer grow/slice/views and structuredClone
@@ -311,26 +383,26 @@ All notable changes to this project are documented in this file. The format is b
 - **HostObject and HostHooks**: `HostObject` supports freeze/seal/isFrozen/isSealed hooks;
   `HostHooks` supports UTF-16 module loader/resolver hooks with backward-compatible
   default delegation.
-- **Curated Test262 and external probe**: curated suite is 206 `.js` / 9 fixtures / 197
-  collected with gate `passed >= 197`. Informational local probe on pinned
+- **Curated Test262 and external probe**: curated suite is 214 `.js` / 9 fixtures / 205
+  collected with gate `passed >= 205`. Informational local probe on pinned
   `tc39/test262` `3bdf15a6e251c469fea90cc613486b84272785a7`: targeted subsets before
   `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition` 48/48, `let`
   145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
-  `async-generator` 628/631 (99.52%). Additional probes: `arrow-function` 341/348
-  (97.99%; remaining syntax/eval/restricted-property pre-existing), `WeakMap` 107/141
-  (75.89%; remaining upsert/metadata/newTarget/array accessor), `WeakSet` 77/85 (90.59%),
-  `WeakRef` 23/29 (79.31%), and `this` 6/6. The remaining 3 async-generator failures are
-  direct eval lexical/parameter-environment semantics. The official workflow remains
-  informational and non-blocking.
+  `async-generator` **631/631 (100%)** including all 11 eval-filtered cases. Additional
+  probes: `arrow-function` 341/348 (97.99%; remaining syntax/eval/restricted-property
+  pre-existing), `WeakMap` 107/141 (75.89%; remaining upsert/metadata/newTarget/array
+  accessor), `WeakSet` 77/85 (90.59%), `WeakRef` 23/29 (79.31%), and `this` 6/6. The
+  official workflow remains informational and non-blocking.
 - **Formatting/docs**: README, AGENTS, architecture, CHANGELOG, SECURITY, and CONTRIBUTING
   synchronized with current counts, test files, capabilities, and remaining limitations.
 
 ### Known limitations
 
-- **Direct eval**: direct eval evaluates in the realm's global script environment with
-  inherited strictness rather than the caller's lexical/parameter environment. This causes
-  the remaining 3 official `async-generator` probe failures and differs from spec for
-  parameter/lexical conflicts and eval var scoping.
+- **Direct eval**: direct eval resolves caller lexical/parameter/upvalue/`arguments`/`with`
+  bindings with TDZ/const/strict/closure/GC support and indirect eval remains global, but
+  non-strict direct eval `var`/function declarations stay eval-local instead of
+  leaking/updating the caller var/parameter environment, and parser-contextual
+  `new.target`/`super` inside eval source is unsupported (`SyntaxError`).
 - **Display-lossy string helpers**: `Runtime::format_value`/`read_string_value` are
   display-oriented lossy UTF-8 views; use `js_string_utf16`/`Runtime::read_string_units`
   for exact lone-surrogate units. Default `Array.prototype.sort` string comparison also
@@ -372,11 +444,14 @@ All notable changes to this project are documented in this file. The format is b
   hooks unless overridden.
 - **Resource limits/non-GC metadata**: `max_heap_bytes` is approximate (though now includes
   Map/Set payloads); host callbacks and source compilation are outside fuel accounting.
+  Parser depth 128 limits nested calls to ~126; method chains are larger via the CLI stack
+  (~300 safe in 2 MB test threads); compiler depth is 192; constant pool 65,536, IC slots
+  65,535, and i16 jump offsets ±32,767 are hard limits without long-jump fallback.
   `ShapeTree`, compiled bytecode `protos`, IC `feedback`, and interned `AtomTable` (including
   its UTF-16 side table) grow monotonically and are not GC-reclaimed. There is no JIT;
   `Runtime` is single-threaded and the core performs no OS I/O, timers, or event loop.
-- **Test262 scope**: the curated suite is the required gate (197 collected from 206 `.js`
-  files; 9 fixtures, gate `passed >= 197`); official `tc39/test262` remains informational/
+- **Test262 scope**: the curated suite is the required gate (205 collected from 214 `.js`
+  files; 9 fixtures, gate `passed >= 205`); official `tc39/test262` remains informational/
   non-blocking with incomplete harness support (limited `$262`, no dual strict/sloppy
   execution, simplified frontmatter, no per-test wall-clock timeout, and known harness-file
   incompatibilities). Additional probe gaps include arrow-function syntax/eval/
