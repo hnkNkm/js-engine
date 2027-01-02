@@ -18,6 +18,7 @@ pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeCh
     let mut builder = ChunkBuilder { protos: Vec::new() };
     let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
     ctx.is_script = true;
+    ctx.is_strict = program.is_strict;
 
     let script_result_reg = ctx.alloc_reg(Span::DUMMY)?;
     ctx.emit(Instruction::abx(
@@ -45,6 +46,7 @@ pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeCh
 pub fn compile_module(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
     let mut builder = ChunkBuilder { protos: Vec::new() };
     let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
+    ctx.is_strict = true;
 
     let result_reg = ctx.alloc_reg(Span::DUMMY)?;
     ctx.emit(Instruction::abx(OpCode::LoadUndefined, result_reg, 0));
@@ -100,6 +102,7 @@ struct FnCompiler {
     is_async: bool,
     is_generator: bool,
     is_arrow: bool,
+    is_strict: bool,
     is_script: bool,
     pending_super_fields: Vec<ClassField>,
     pending_labels: Vec<AtomId>,
@@ -275,6 +278,7 @@ impl FnCompiler {
             is_async,
             is_generator,
             is_arrow,
+            is_strict: false,
             is_script: false,
             pending_super_fields: Vec::new(),
             pending_labels: Vec::new(),
@@ -1295,6 +1299,7 @@ impl FnCompiler {
             data.is_arrow,
             Some(parent),
         );
+        child.is_strict = data.is_strict;
         child.pending_super_fields = pending_super_fields.to_vec();
 
         // Allocate incoming parameter registers first.
@@ -1462,6 +1467,7 @@ impl FnCompiler {
             let parent =
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
             let mut default_ctor = FnCompiler::new(data.name, 0, false, false, false, Some(parent));
+            default_ctor.is_strict = true;
             let res = (|| -> Result<(), CompileError> {
                 if data.super_class.is_some() {
                     let args_reg = default_ctor.alloc_temp(data.span)?;
@@ -1563,6 +1569,7 @@ impl FnCompiler {
             let parent =
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
             let mut static_init = FnCompiler::new(None, 0, false, false, false, Some(parent));
+            static_init.is_strict = true;
             let res = (|| -> Result<(), CompileError> {
                 let this_reg = static_init.alloc_temp(data.span)?;
                 static_init.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
@@ -1636,6 +1643,7 @@ impl FnCompiler {
             is_async: self.is_async,
             is_generator: self.is_generator,
             is_arrow: self.is_arrow,
+            is_strict: self.is_strict,
             code: self.code,
             constants: self.constants,
             upvalues: self.upvalues,
@@ -4101,7 +4109,7 @@ mod tests {
     use super::*;
     use crate::disasm::disassemble_chunk;
     use js_common::AtomTable;
-    use js_syntax::parse_program;
+    use js_syntax::{parse_module, parse_program};
 
     fn parse(src: &str) -> (Program, AstArena, AtomTable) {
         let mut atoms = AtomTable::new();
@@ -4119,7 +4127,10 @@ mod tests {
     }
 
     fn compile_module_chunk(src: &str) -> (BytecodeChunk, AtomTable) {
-        let (program, arena, atoms) = parse(src);
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        let program = parse_module(src, &mut atoms, &mut arena)
+            .unwrap_or_else(|e| panic!("parse failed for {src:?}: {} at {:?}", e.message, e.span));
         let chunk = compile_module(&program, &arena)
             .unwrap_or_else(|e| panic!("compile failed for {src:?}: {}", e.message));
         (chunk, atoms)

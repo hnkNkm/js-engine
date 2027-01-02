@@ -7,7 +7,7 @@ use js_bytecode::{
     compile_module, compile_program, disassemble_chunk, BytecodeChunk, Constant, OpCode,
 };
 use js_common::{AtomId, AtomTable};
-use js_syntax::{parse_program, AstArena};
+use js_syntax::{parse_module, parse_script_with_strict, AstArena};
 
 use crate::arena::{
     AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
@@ -961,13 +961,24 @@ impl Runtime {
     }
 
     pub fn compile(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
+        self.compile_script_with_strict(source, dump_bc, false)
+    }
+
+    fn compile_script_with_strict(
+        &mut self,
+        source: &str,
+        dump_bc: bool,
+        inherited_strict: bool,
+    ) -> Result<BytecodeChunk, String> {
         let mut ast_arena = AstArena::new();
-        let program = parse_program(source, &mut self.atoms, &mut ast_arena).map_err(|e| {
-            format!(
-                "SyntaxError: {} (at {}..{})",
-                e.message, e.span.start, e.span.end
-            )
-        })?;
+        let program =
+            parse_script_with_strict(source, &mut self.atoms, &mut ast_arena, inherited_strict)
+                .map_err(|e| {
+                    format!(
+                        "SyntaxError: {} (at {}..{})",
+                        e.message, e.span.start, e.span.end
+                    )
+                })?;
         let chunk = compile_program(&program, &ast_arena).map_err(|e| {
             format!(
                 "SyntaxError: {} (at {}..{})",
@@ -983,7 +994,7 @@ impl Runtime {
 
     pub fn compile_module(&mut self, source: &str, dump_bc: bool) -> Result<BytecodeChunk, String> {
         let mut ast_arena = AstArena::new();
-        let program = parse_program(source, &mut self.atoms, &mut ast_arena).map_err(|e| {
+        let program = parse_module(source, &mut self.atoms, &mut ast_arena).map_err(|e| {
             format!(
                 "SyntaxError: {} (at {}..{})",
                 e.message, e.span.start, e.span.end
@@ -1000,6 +1011,13 @@ impl Runtime {
             self.last_disasm = Some(disassemble_chunk(&chunk, &self.atoms));
         }
         Ok(chunk)
+    }
+
+    pub(crate) fn current_strict(&self) -> bool {
+        self.frames
+            .last()
+            .map(|f| self.heap.protos[f.proto_id as usize].is_strict)
+            .unwrap_or(false)
     }
 
     pub fn mark_html_dda(&mut self, obj_id: ObjectId) -> bool {
@@ -1085,7 +1103,7 @@ impl Runtime {
 
         self.module_stack
             .push((canonical_id.clone(), exports_obj, import_meta_obj));
-        let res = self.execute_chunk(realm, chunk);
+        let res = self.execute_chunk_with_this(realm, chunk, JsValue::UNDEFINED);
         self.module_stack.pop();
 
         match res {
@@ -1111,10 +1129,33 @@ impl Runtime {
         self.execute_chunk(realm, chunk)
     }
 
+    pub(crate) fn eval_script_with_strict(
+        &mut self,
+        realm: RealmId,
+        source: &str,
+        dump_bc: bool,
+        inherited_strict: bool,
+    ) -> Result<JsValue, VmError> {
+        let chunk = self
+            .compile_script_with_strict(source, dump_bc, inherited_strict)
+            .map_err(VmError::SyntaxError)?;
+        self.execute_chunk(realm, chunk)
+    }
+
     pub fn execute_chunk(
         &mut self,
         realm: RealmId,
         chunk: BytecodeChunk,
+    ) -> Result<JsValue, VmError> {
+        let global_this = JsValue::from_object(self.realms[realm.0 as usize].global_object);
+        self.execute_chunk_with_this(realm, chunk, global_this)
+    }
+
+    fn execute_chunk_with_this(
+        &mut self,
+        realm: RealmId,
+        chunk: BytecodeChunk,
+        this_val: JsValue,
     ) -> Result<JsValue, VmError> {
         if self.frames.is_empty() {
             self.fuel = self.max_fuel;
@@ -1141,7 +1182,6 @@ impl Runtime {
             ));
         }
 
-        let global_this = JsValue::from_object(self.realms[realm.0 as usize].global_object);
         self.frames.push(CallFrame {
             proto_id: entry_proto_id,
             func_val: JsValue::UNDEFINED,
@@ -1150,7 +1190,7 @@ impl Runtime {
             reg_base,
             max_regs,
             ret_reg: 0,
-            this_val: global_this,
+            this_val,
             new_target: JsValue::UNDEFINED,
             upvalues: Vec::new(),
             raw_args: Vec::new(),
@@ -1220,6 +1260,30 @@ impl Runtime {
         Ok(())
     }
 
+    fn coerce_call_this(
+        &self,
+        realm: RealmId,
+        this_val: JsValue,
+        is_arrow: bool,
+        is_strict: bool,
+    ) -> JsValue {
+        if is_arrow {
+            return self
+                .frames
+                .last()
+                .map(|f| f.this_val)
+                .unwrap_or(JsValue::UNDEFINED);
+        }
+        if is_strict {
+            return this_val;
+        }
+        if this_val.is_nullish() {
+            JsValue::from_object(self.realms[realm.0 as usize].global_object)
+        } else {
+            this_val
+        }
+    }
+
     pub fn call_value(
         &mut self,
         realm: RealmId,
@@ -1244,15 +1308,18 @@ impl Runtime {
             let js_fn = self.heap.functions.get(fn_id.0);
             (js_fn.proto_id, js_fn.upvalues.clone(), js_fn.realm)
         };
-        let (max_regs, param_count, is_async, is_generator) = {
+        let (max_regs, param_count, is_async, is_generator, is_arrow, is_strict) = {
             let proto = &self.heap.protos[proto_id as usize];
             (
                 proto.max_regs as usize,
                 proto.param_count as usize,
                 proto.is_async,
                 proto.is_generator,
+                proto.is_arrow,
+                proto.is_strict,
             )
         };
+        let actual_this = self.coerce_call_this(fn_realm, this_val, is_arrow, is_strict);
 
         if is_generator {
             let mut regs = vec![JsValue::UNDEFINED; max_regs];
@@ -1269,7 +1336,7 @@ impl Runtime {
                     pc: 0,
                     resume_reg: 0,
                     regs,
-                    this_val,
+                    this_val: actual_this,
                     upvalues,
                     raw_args: args.to_vec(),
                 })),
@@ -1303,7 +1370,7 @@ impl Runtime {
             reg_base,
             max_regs,
             ret_reg: 0,
-            this_val,
+            this_val: actual_this,
             new_target: JsValue::UNDEFINED,
             upvalues,
             raw_args: args.to_vec(),
@@ -2215,8 +2282,19 @@ impl Runtime {
         key: PropKey,
         value: JsValue,
     ) -> Result<(), VmError> {
+        self.set_object_prop_with_setter_checked(realm, obj_id, key, value, false)
+    }
+
+    fn set_object_prop_with_setter_checked(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        key: PropKey,
+        value: JsValue,
+        strict: bool,
+    ) -> Result<(), VmError> {
         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
-            let _ = crate::builtins::proxy_reflect::proxy_set(
+            let ok = crate::builtins::proxy_reflect::proxy_set(
                 self,
                 realm,
                 obj_id,
@@ -2224,9 +2302,26 @@ impl Runtime {
                 value,
                 JsValue::from_object(obj_id),
             )?;
-            return Ok(());
+            if ok || !strict {
+                return Ok(());
+            }
+            return Err(VmError::TypeError(
+                "Proxy set trap returned a falsy value".into(),
+            ));
         }
-        if let Some((existing, flags)) = self.heap.lookup_property_entry(obj_id, key) {
+        let _ = self.ordinary_set_property(realm, obj_id, key, value, strict)?;
+        Ok(())
+    }
+
+    fn ordinary_set_property(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        key: PropKey,
+        value: JsValue,
+        strict: bool,
+    ) -> Result<bool, VmError> {
+        if let Some((existing, flags)) = self.heap.lookup_own_property_entry(obj_id, key) {
             if flags.is_accessor() {
                 let setter = existing
                     .as_accessor()
@@ -2235,12 +2330,74 @@ impl Runtime {
                 if setter.is_function() {
                     let _ =
                         self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                    return Ok(false);
                 }
-                return Ok(());
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot set property which has only a getter".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            if !flags.is_writable() {
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property".into(),
+                    ));
+                }
+                return Ok(false);
+            }
+            let _ = self.heap.set_own_property_key(obj_id, key, value);
+            return Ok(true);
+        }
+        let proto_opt = {
+            let shape = self.heap.objects.get(obj_id.0).shape;
+            self.heap.shapes.get(shape).prototype
+        };
+        if let Some(proto_id) = proto_opt {
+            if let Some((existing, flags)) = self.heap.lookup_property_entry(proto_id, key) {
+                if flags.is_accessor() {
+                    let setter = existing
+                        .as_accessor()
+                        .map(|id| self.heap.accessors.get(id.0).setter)
+                        .unwrap_or(JsValue::UNDEFINED);
+                    if setter.is_function() {
+                        let _ =
+                            self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                        return Ok(false);
+                    }
+                    if strict {
+                        return Err(VmError::TypeError(
+                            "Cannot set property which has only a getter".into(),
+                        ));
+                    }
+                    return Ok(false);
+                }
+                if !flags.is_writable() {
+                    if strict {
+                        return Err(VmError::TypeError(
+                            "Cannot assign to read only property".into(),
+                        ));
+                    }
+                    return Ok(false);
+                }
             }
         }
-        let _ = self.heap.set_own_property_key(obj_id, key, value);
-        Ok(())
+        if !self.heap.is_extensible(obj_id) {
+            if strict {
+                return Err(VmError::TypeError(
+                    "Cannot add property to a non-extensible object".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        if !self.heap.set_own_property_key(obj_id, key, value) {
+            if strict {
+                return Err(VmError::TypeError("Cannot assign to property".into()));
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn capture_upvalue(&mut self, abs_reg: usize) -> UpvalueId {
@@ -2403,14 +2560,7 @@ impl Runtime {
             let f = self.heap.functions.get(fn_id.0);
             (f.proto_id, f.upvalues.clone(), f.realm)
         };
-        let actual_this = if is_construct {
-            let obj_proto = self.realms[realm.0 as usize].object_proto;
-            let proto_obj = self.heap.ensure_fn_prototype(fn_id, obj_proto);
-            JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
-        } else {
-            this_val
-        };
-        let (new_max_regs, param_count, is_async, is_generator, is_arrow) = {
+        let (new_max_regs, param_count, is_async, is_generator, is_arrow, is_strict) = {
             let p = &self.heap.protos[new_proto_id as usize];
             (
                 p.max_regs as usize,
@@ -2418,7 +2568,15 @@ impl Runtime {
                 p.is_async,
                 p.is_generator,
                 p.is_arrow,
+                p.is_strict,
             )
+        };
+        let actual_this = if is_construct {
+            let obj_proto = self.realms[realm.0 as usize].object_proto;
+            let proto_obj = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+            JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
+        } else {
+            self.coerce_call_this(new_realm, this_val, is_arrow, is_strict)
         };
         let new_target = if is_construct {
             callee
@@ -2857,13 +3015,24 @@ impl Runtime {
                             binding.value = val;
                         }
                     } else {
-                        // Sloppy-mode unresolved assignment creates a property on the
-                        // global object. Strict-mode scripts (a later phase) will need
-                        // to reject this path with a ReferenceError.
+                        let strict = self.heap.protos[proto_id as usize].is_strict;
                         let global_obj = self.realms[realm.0 as usize].global_object;
+                        if strict && !self.heap.has_property(global_obj, atom.into()) {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!("{name} is not defined")))
+                            );
+                        }
                         try_vm!(
                             realm,
-                            self.set_object_prop_with_setter(realm, global_obj, atom.into(), val)
+                            self.set_object_prop_with_setter_checked(
+                                realm,
+                                global_obj,
+                                atom.into(),
+                                val,
+                                strict,
+                            )
                         );
                     }
                 }
@@ -3504,7 +3673,11 @@ impl Runtime {
                     let obj_val = self.regs[reg_base + a];
                     let key_val = self.regs[reg_base + inst.b() as usize];
                     let val = self.regs[reg_base + inst.c() as usize];
-                    try_vm!(realm, self.eval_set_elem(realm, obj_val, key_val, val));
+                    let strict = self.heap.protos[proto_id as usize].is_strict;
+                    try_vm!(
+                        realm,
+                        self.eval_set_elem(realm, obj_val, key_val, val, strict)
+                    );
                 }
                 OpCode::DeleteGlobal => {
                     let Constant::Atom(key) =
@@ -3512,6 +3685,7 @@ impl Runtime {
                     else {
                         unreachable!("DeleteGlobal expects atom constant");
                     };
+                    let strict = self.heap.protos[proto_id as usize].is_strict;
                     let ok = if self.realms[realm.0 as usize]
                         .global_lexicals
                         .contains_key(&key)
@@ -3521,6 +3695,14 @@ impl Runtime {
                         let global_obj = self.realms[realm.0 as usize].global_object;
                         self.heap.delete_own_property(global_obj, key.into())
                     };
+                    if !ok && strict {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot delete non-configurable property".into()
+                            ))
+                        );
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(ok);
                 }
                 OpCode::DeleteProp => {
@@ -3529,6 +3711,7 @@ impl Runtime {
                     else {
                         unreachable!("DeleteProp expects atom constant");
                     };
+                    let strict = self.heap.protos[proto_id as usize].is_strict;
                     let obj_val = self.regs[reg_base + a];
                     let ok = if let Some(obj_id) = obj_val.as_object() {
                         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
@@ -3544,12 +3727,29 @@ impl Runtime {
                         } else {
                             self.heap.delete_own_property(obj_id, key.into())
                         }
+                    } else if let Some(arr_id) = obj_val.as_array() {
+                        if self.heap.arrays.get(arr_id.0).frozen || key == AtomId::LENGTH {
+                            false
+                        } else if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+                            self.heap.delete_own_property(props, key.into())
+                        } else {
+                            true
+                        }
                     } else {
                         true
                     };
+                    if !ok && strict {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot delete non-configurable property".into()
+                            ))
+                        );
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(ok);
                 }
                 OpCode::DeleteElem => {
+                    let strict = self.heap.protos[proto_id as usize].is_strict;
                     let obj_val = self.regs[reg_base + inst.b() as usize];
                     let key_val = self.regs[reg_base + inst.c() as usize];
                     let ok = if let Some(obj_id) = obj_val.as_object() {
@@ -3564,9 +3764,30 @@ impl Runtime {
                         } else {
                             self.heap.delete_own_property(obj_id, key)
                         }
+                    } else if let Some(arr_id) = obj_val.as_array() {
+                        if self.heap.arrays.get(arr_id.0).frozen {
+                            false
+                        } else {
+                            let key = self.value_to_prop_key(key_val);
+                            if key == PropKey::Atom(AtomId::LENGTH) {
+                                false
+                            } else if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+                                self.heap.delete_own_property(props, key)
+                            } else {
+                                true
+                            }
+                        }
                     } else {
                         true
                     };
+                    if !ok && strict {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot delete non-configurable property".into()
+                            ))
+                        );
+                    }
                     self.regs[reg_base + a] = JsValue::from_bool(ok);
                 }
                 OpCode::DefineAccessor => {
@@ -3901,7 +4122,7 @@ impl Runtime {
                     let this_val = if op == OpCode::CallMethod {
                         self.regs[callee_reg - 1]
                     } else {
-                        JsValue::from_object(self.realms[realm.0 as usize].global_object)
+                        JsValue::UNDEFINED
                     };
                     let args = self.regs[callee_reg + 1..callee_reg + 1 + argc].to_vec();
                     if let Some(ret) = try_vm!(
@@ -3944,7 +4165,7 @@ impl Runtime {
                     let this_val = if op == OpCode::CallMethodSpread {
                         self.regs[callee_reg - 1]
                     } else {
-                        JsValue::from_object(self.realms[realm.0 as usize].global_object)
+                        JsValue::UNDEFINED
                     };
                     let is_ctor = op == OpCode::ConstructSpread;
                     if let Some(ret) = try_vm!(
@@ -4359,15 +4580,21 @@ impl Runtime {
         key: AtomId,
         val: JsValue,
     ) -> Result<(), VmError> {
+        let strict = self.heap.protos[proto_id as usize].is_strict;
         let pk: PropKey = key.into();
         if let Some(obj_id) = obj_val.as_object() {
             let rec = *self.heap.objects.get(obj_id.0);
             if rec.exotic != ObjectRecord::NO_EXOTIC {
                 if let ExoticData::Proxy { .. } = self.heap.exotics.get(rec.exotic) {
-                    let _ = crate::builtins::proxy_reflect::proxy_set(
+                    let ok = crate::builtins::proxy_reflect::proxy_set(
                         self, realm, obj_id, pk, val, obj_val,
                     )?;
-                    return Ok(());
+                    if ok || !strict {
+                        return Ok(());
+                    }
+                    return Err(VmError::TypeError(
+                        "Proxy set trap returned a falsy value".into(),
+                    ));
                 }
             }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
@@ -4377,19 +4604,7 @@ impl Runtime {
                 return Ok(());
             }
             self.heap.ic_misses += 1;
-            if let Some((existing, flags)) = self.heap.lookup_property_entry(obj_id, pk) {
-                if flags.is_accessor() {
-                    let setter = existing
-                        .as_accessor()
-                        .map(|id| self.heap.accessors.get(id.0).setter)
-                        .unwrap_or(JsValue::UNDEFINED);
-                    if setter.is_function() {
-                        let _ = self.call_value(realm, setter, obj_val, &[val])?;
-                    }
-                    return Ok(());
-                }
-            }
-            let wrote = self.heap.set_own_property_key(obj_id, pk, val);
+            let wrote = self.ordinary_set_property(realm, obj_id, pk, val, strict)?;
             if wrote {
                 let new_rec = *self.heap.objects.get(obj_id.0);
                 if let Some(entry) = self.heap.shapes.lookup_entry(new_rec.shape, pk) {
@@ -4402,9 +4617,12 @@ impl Runtime {
             Ok(())
         } else if let Some(arr_id) = obj_val.as_array() {
             if self.heap.arrays.get(arr_id.0).frozen {
-                return Err(VmError::TypeError(
-                    "Cannot assign to read only property of frozen array".into(),
-                ));
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property of frozen array".into(),
+                    ));
+                }
+                return Ok(());
             }
             if key == AtomId::LENGTH {
                 let n = to_number_strict(self, val);
@@ -4419,7 +4637,7 @@ impl Runtime {
                 return Ok(());
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
-            self.heap.set_own_property_key(backing, pk, val);
+            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
             Ok(())
         } else if let Some(fn_id) = obj_val.as_function() {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
@@ -4431,20 +4649,24 @@ impl Runtime {
                 return Ok(());
             }
             let backing = self.heap.ensure_fn_backing_object(fn_id, obj_proto);
-            self.heap.set_own_property(backing, key, val);
+            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
             Ok(())
         } else if let Some(nf_id) = obj_val.as_native_fn() {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
-            self.heap.set_own_property(backing, key, val);
+            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
             Ok(())
         } else if let Some(host_id) = obj_val.as_host_object() {
-            self.host_set_prop(realm, host_id, pk, val)
+            self.host_set_prop(realm, host_id, pk, val, strict)
         } else if obj_val.is_nullish() {
             Err(VmError::TypeError(format!(
                 "cannot set property '{}' of null or undefined",
                 self.atoms.get(key)
             )))
+        } else if strict {
+            Err(VmError::TypeError(
+                "Cannot create property on a primitive value".into(),
+            ))
         } else {
             Ok(())
         }
@@ -4551,12 +4773,16 @@ impl Runtime {
         obj_val: JsValue,
         key_val: JsValue,
         val: JsValue,
+        strict: bool,
     ) -> Result<(), VmError> {
         if let Some(arr_id) = obj_val.as_array() {
             if self.heap.arrays.get(arr_id.0).frozen {
-                return Err(VmError::TypeError(
-                    "Cannot assign to read only property of frozen array".into(),
-                ));
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property of frozen array".into(),
+                    ));
+                }
+                return Ok(());
             }
             if let Some(idx) = key_val.as_int32() {
                 if idx >= 0 {
@@ -4584,7 +4810,7 @@ impl Runtime {
                 return Ok(());
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
-            self.heap.set_own_property_key(backing, key, val);
+            let _ = self.ordinary_set_property(realm, backing, key, val, strict)?;
             return Ok(());
         }
         if let Some(obj_id) = obj_val.as_object() {
@@ -4597,21 +4823,26 @@ impl Runtime {
                 }
             }
             let key = self.value_to_prop_key(key_val);
-            return self.set_object_prop_with_setter(realm, obj_id, key, val);
+            return self.set_object_prop_with_setter_checked(realm, obj_id, key, val, strict);
         }
         if let Some(host_id) = obj_val.as_host_object() {
             let key = self.value_to_prop_key(key_val);
-            return self.host_set_prop(realm, host_id, key, val);
+            return self.host_set_prop(realm, host_id, key, val, strict);
         }
         if obj_val.is_function() || obj_val.is_native_fn() {
             let key = self.value_to_prop_key(key_val);
             if let Some(backing) = self.ensure_define_target(realm, obj_val) {
-                return self.set_object_prop_with_setter(realm, backing, key, val);
+                return self.set_object_prop_with_setter_checked(realm, backing, key, val, strict);
             }
         }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
                 "cannot set element of null or undefined".into(),
+            ));
+        }
+        if strict {
+            return Err(VmError::TypeError(
+                "Cannot create property on a primitive value".into(),
             ));
         }
         Ok(())
@@ -4671,6 +4902,7 @@ impl Runtime {
         host_id: HostObjectId,
         key: PropKey,
         val: JsValue,
+        strict: bool,
     ) -> Result<(), VmError> {
         self.heap.write_barrier(val);
         let host_val = JsValue::from_host_object(host_id);
@@ -4706,11 +4938,40 @@ impl Runtime {
                         .map(|id| self.heap.accessors.get(id.0).setter)
                         .unwrap_or(JsValue::UNDEFINED);
                     if setter.is_function() {
-                        let _ = self.call_value(realm, setter, host_val, &[val])?;
+                        self.call_value(realm, setter, host_val, &[val]).map(|_| ())
+                    } else if strict {
+                        Err(VmError::TypeError(
+                            "Cannot set property which has only a getter".into(),
+                        ))
+                    } else {
+                        Ok(())
                     }
+                } else if !flags.is_writable() {
+                    if strict {
+                        Err(VmError::TypeError(
+                            "Cannot assign to read only property".into(),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                } else if strict {
+                    Err(VmError::TypeError(
+                        "Cannot create property on a host object".into(),
+                    ))
+                } else {
+                    Ok(())
                 }
+            } else if strict {
+                Err(VmError::TypeError(
+                    "Cannot create property on a host object".into(),
+                ))
+            } else {
+                Ok(())
             }
-            Ok(())
+        } else if strict {
+            Err(VmError::TypeError(
+                "Cannot create property on a host object".into(),
+            ))
         } else {
             Ok(())
         };

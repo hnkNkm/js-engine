@@ -127,6 +127,10 @@ pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
     pub had_newline_before: bool,
+    /// Numeric literal or string/template escape using legacy octal syntax.
+    pub legacy_octal: bool,
+    /// Exact unescaped `"use strict"` / `'use strict'` string literal token.
+    pub is_use_strict_literal: bool,
 }
 
 impl Token {
@@ -136,6 +140,25 @@ impl Token {
             kind,
             span,
             had_newline_before,
+            legacy_octal: false,
+            is_use_strict_literal: false,
+        }
+    }
+
+    #[inline]
+    pub const fn with_flags(
+        kind: TokenKind,
+        span: Span,
+        had_newline_before: bool,
+        legacy_octal: bool,
+        is_use_strict_literal: bool,
+    ) -> Self {
+        Self {
+            kind,
+            span,
+            had_newline_before,
+            legacy_octal,
+            is_use_strict_literal,
         }
     }
 }

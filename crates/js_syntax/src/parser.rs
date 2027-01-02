@@ -20,11 +20,38 @@ pub fn parse_program(
     atoms: &mut AtomTable,
     arena: &mut AstArena,
 ) -> Result<Program, ParseError> {
+    parse_program_with_context(src, atoms, arena, false, false)
+}
+
+pub fn parse_module(
+    src: &str,
+    atoms: &mut AtomTable,
+    arena: &mut AstArena,
+) -> Result<Program, ParseError> {
+    parse_program_with_context(src, atoms, arena, true, true)
+}
+
+pub fn parse_script_with_strict(
+    src: &str,
+    atoms: &mut AtomTable,
+    arena: &mut AstArena,
+    inherited_strict: bool,
+) -> Result<Program, ParseError> {
+    parse_program_with_context(src, atoms, arena, false, inherited_strict)
+}
+
+fn parse_program_with_context(
+    src: &str,
+    atoms: &mut AtomTable,
+    arena: &mut AstArena,
+    is_module: bool,
+    inherited_strict: bool,
+) -> Result<Program, ParseError> {
     let tokens = Lexer::new(src, atoms).tokenize().map_err(|e| ParseError {
         message: e.message,
         span: e.span,
     })?;
-    let mut parser = Parser::new(tokens, atoms, arena);
+    let mut parser = Parser::new_with_context(tokens, atoms, arena, is_module, inherited_strict);
     parser.parse_program()
 }
 
@@ -33,15 +60,39 @@ pub struct Parser<'a> {
     pos: usize,
     atoms: &'a mut AtomTable,
     arena: &'a mut AstArena,
+    is_module: bool,
+    strict: bool,
+    in_function: bool,
+    in_async: bool,
+    in_generator: bool,
+    top_level: bool,
+    legacy_octal: Vec<Span>,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: Vec<Token>, atoms: &'a mut AtomTable, arena: &'a mut AstArena) -> Self {
+        Self::new_with_context(tokens, atoms, arena, false, false)
+    }
+
+    pub fn new_with_context(
+        tokens: Vec<Token>,
+        atoms: &'a mut AtomTable,
+        arena: &'a mut AstArena,
+        is_module: bool,
+        strict: bool,
+    ) -> Self {
         Self {
             tokens,
             pos: 0,
             atoms,
             arena,
+            is_module,
+            strict: strict || is_module,
+            in_function: false,
+            in_async: false,
+            in_generator: false,
+            top_level: false,
+            legacy_octal: Vec::new(),
         }
     }
 
@@ -64,6 +115,9 @@ impl<'a> Parser<'a> {
     #[inline]
     fn advance(&mut self) -> Token {
         let tok = self.cur();
+        if tok.legacy_octal {
+            self.legacy_octal.push(tok.span);
+        }
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
@@ -137,13 +191,98 @@ impl<'a> Parser<'a> {
 
     pub fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut body = Vec::new();
+        let mut in_prologue = !self.is_module;
         while !self.check(TokenKind::Eof) {
-            body.push(self.parse_statement()?);
+            self.top_level = true;
+            let candidate = in_prologue && self.at_directive_statement();
+            let strict_literal = candidate && self.cur().is_use_strict_literal;
+            let stmt = self.parse_statement()?;
+            body.push(stmt);
+            if in_prologue {
+                let is_directive = candidate && self.is_directive_stmt(stmt);
+                if is_directive {
+                    if strict_literal {
+                        self.strict = true;
+                    }
+                } else {
+                    in_prologue = false;
+                }
+            }
         }
-        Ok(Program { body })
+        self.validate_scope_legacy()?;
+        let strict = self.strict;
+        Validator::new(self.arena, self.atoms, strict).validate_stmts(&body)?;
+        Ok(Program {
+            body,
+            is_strict: strict,
+        })
+    }
+
+    fn at_directive_statement(&self) -> bool {
+        if !matches!(self.cur().kind, TokenKind::String(_)) {
+            return false;
+        }
+        let next = self.peek_at(1);
+        matches!(
+            next.kind,
+            TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+        ) || next.had_newline_before
+    }
+
+    fn is_directive_stmt(&self, stmt: StmtId) -> bool {
+        match &self.arena.stmt(stmt).kind {
+            StmtKind::ExprStmt(expr) => {
+                matches!(self.arena.expr(*expr).kind, ExprKind::String(_))
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_function_body_block(&mut self) -> Result<(StmtId, bool), ParseError> {
+        let start = self.expect(TokenKind::LBrace, "expected '{'")?.span;
+        let mut stmts = Vec::new();
+        let mut in_prologue = true;
+        let mut use_strict_directive = false;
+        while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
+            let candidate = in_prologue && self.at_directive_statement();
+            let strict_literal = candidate && self.cur().is_use_strict_literal;
+            let stmt = self.parse_statement()?;
+            stmts.push(stmt);
+            if in_prologue {
+                let is_directive = candidate && self.is_directive_stmt(stmt);
+                if is_directive {
+                    if strict_literal {
+                        self.strict = true;
+                        use_strict_directive = true;
+                    }
+                } else {
+                    in_prologue = false;
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RBrace, "expected '}'")?.span;
+        let body = self
+            .arena
+            .alloc_stmt(StmtKind::Block(stmts), start.merge(end));
+        Ok((body, use_strict_directive))
+    }
+
+    fn validate_scope_legacy(&self) -> Result<(), ParseError> {
+        if self.strict {
+            if let Some(span) = self.legacy_octal.first().copied() {
+                return Err(ParseError {
+                    message: "Octal literals and escape sequences are not allowed in strict mode"
+                        .into(),
+                    span,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn parse_statement(&mut self) -> Result<StmtId, ParseError> {
+        let at_top_level = self.top_level;
+        self.top_level = false;
         if self.is_ident_text(self.cur(), "async")
             && self.peek_at(1).kind == TokenKind::Function
             && !self.peek_at(1).had_newline_before
@@ -178,8 +317,34 @@ impl<'a> Parser<'a> {
                 self.parse_function_decl(false, start)
             }
             TokenKind::Class => self.parse_class_decl(),
-            TokenKind::Import => self.parse_import(),
-            TokenKind::Export => self.parse_export(),
+            TokenKind::Import
+                if matches!(self.peek_at(1).kind, TokenKind::LParen | TokenKind::Dot) =>
+            {
+                let expr = self.parse_expression()?;
+                let span = self.arena.expr(expr).span;
+                self.expect_semicolon_asi()?;
+                Ok(self.arena.alloc_stmt(StmtKind::ExprStmt(expr), span))
+            }
+            TokenKind::Import => {
+                if !self.is_module || !at_top_level {
+                    return Err(ParseError {
+                        message: "Cannot use import statement outside a module-level context"
+                            .into(),
+                        span: self.cur().span,
+                    });
+                }
+                self.parse_import()
+            }
+            TokenKind::Export => {
+                if !self.is_module || !at_top_level {
+                    return Err(ParseError {
+                        message: "Cannot use export statement outside a module-level context"
+                            .into(),
+                        span: self.cur().span,
+                    });
+                }
+                self.parse_export()
+            }
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::Do => self.parse_do_while(),
@@ -413,20 +578,49 @@ impl<'a> Parser<'a> {
         is_async: bool,
         is_generator: bool,
     ) -> Result<FunctionData, ParseError> {
-        let params = self.parse_param_list()?;
-        let body = self.parse_block()?;
-        let end = self.arena.stmt(body).span;
-        Ok(FunctionData {
-            name,
-            params,
-            body,
-            is_arrow: false,
-            is_arrow_expr: false,
-            is_async,
-            is_generator,
-            expr_body: None,
-            span: start.merge(end),
-        })
+        let saved_strict = self.strict;
+        let saved_in_function = self.in_function;
+        let saved_in_async = self.in_async;
+        let saved_in_generator = self.in_generator;
+        let saved_legacy = std::mem::take(&mut self.legacy_octal);
+        self.in_function = true;
+        self.in_async = is_async;
+        self.in_generator = is_generator;
+        let result = (|| -> Result<FunctionData, ParseError> {
+            let params = self.parse_param_list()?;
+            let (body, use_strict_directive) = self.parse_function_body_block()?;
+            let end = self.arena.stmt(body).span;
+            let strict = self.strict;
+            let data = FunctionData {
+                name,
+                params,
+                body,
+                is_arrow: false,
+                is_arrow_expr: false,
+                is_async,
+                is_generator,
+                is_strict: strict,
+                expr_body: None,
+                span: start.merge(end),
+            };
+            if use_strict_directive && !params_are_simple(&data.params) {
+                return Err(ParseError {
+                    message:
+                        "Illegal 'use strict' directive in function with non-simple parameter list"
+                            .into(),
+                    span: start,
+                });
+            }
+            Validator::new(self.arena, self.atoms, strict).validate_function(&data)?;
+            self.validate_scope_legacy()?;
+            Ok(data)
+        })();
+        self.strict = saved_strict;
+        self.in_function = saved_in_function;
+        self.in_async = saved_in_async;
+        self.in_generator = saved_in_generator;
+        self.legacy_octal = saved_legacy;
+        result
     }
 
     fn parse_import(&mut self) -> Result<StmtId, ParseError> {
@@ -552,6 +746,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_class(&mut self, require_name: bool) -> Result<ClassData, ParseError> {
+        let saved_strict = self.strict;
+        let saved_legacy = std::mem::take(&mut self.legacy_octal);
+        self.strict = true;
+        let result = self.parse_class_body(require_name);
+        self.strict = saved_strict;
+        self.legacy_octal = saved_legacy;
+        result
+    }
+
+    fn parse_class_body(&mut self, require_name: bool) -> Result<ClassData, ParseError> {
         let start = self.expect(TokenKind::Class, "expected 'class'")?.span;
         let name = if let TokenKind::Ident(atom) = self.cur().kind {
             self.advance();
@@ -582,8 +786,17 @@ impl<'a> Parser<'a> {
             if self.is_ident_text(self.cur(), "static") && self.peek_at(1).kind == TokenKind::LBrace
             {
                 self.advance();
-                let block = self.parse_block()?;
-                static_items.push(ClassStaticItem::Block(block));
+                let saved_in_function = self.in_function;
+                let saved_in_async = self.in_async;
+                let saved_in_generator = self.in_generator;
+                self.in_function = false;
+                self.in_async = false;
+                self.in_generator = false;
+                let block = self.parse_block();
+                self.in_function = saved_in_function;
+                self.in_async = saved_in_async;
+                self.in_generator = saved_in_generator;
+                static_items.push(ClassStaticItem::Block(block?));
                 continue;
             }
             let mut is_static = false;
@@ -655,7 +868,17 @@ impl<'a> Parser<'a> {
                 && !self.check(TokenKind::LParen)
             {
                 let init = if self.eat(TokenKind::Assign) {
-                    Some(self.parse_assignment()?)
+                    let saved_in_function = self.in_function;
+                    let saved_in_async = self.in_async;
+                    let saved_in_generator = self.in_generator;
+                    self.in_function = false;
+                    self.in_async = false;
+                    self.in_generator = false;
+                    let init = self.parse_assignment();
+                    self.in_function = saved_in_function;
+                    self.in_async = saved_in_async;
+                    self.in_generator = saved_in_generator;
+                    Some(init?)
                 } else {
                     None
                 };
@@ -696,7 +919,7 @@ impl<'a> Parser<'a> {
         let end = self
             .expect(TokenKind::RBrace, "expected '}' after class body")?
             .span;
-        Ok(ClassData {
+        let data = ClassData {
             name,
             super_class,
             constructor,
@@ -704,7 +927,10 @@ impl<'a> Parser<'a> {
             static_items,
             members,
             span: start.merge(end),
-        })
+        };
+        Validator::new(self.arena, self.atoms, true).validate_class(&data)?;
+        self.validate_scope_legacy()?;
+        Ok(data)
     }
 
     fn parse_if(&mut self) -> Result<StmtId, ParseError> {
@@ -996,6 +1222,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_return(&mut self) -> Result<StmtId, ParseError> {
+        if !self.in_function {
+            return Err(ParseError {
+                message: "return statement is not allowed outside a function".into(),
+                span: self.cur().span,
+            });
+        }
         let start = self.advance().span;
         if self.check(TokenKind::Semicolon)
             || self.check(TokenKind::RBrace)
@@ -1031,8 +1263,13 @@ impl<'a> Parser<'a> {
     }
 
     fn try_parse_arrow_function(&mut self) -> Result<Option<ExprId>, ParseError> {
-        let saved = self.pos;
+        let saved_pos = self.pos;
         let start = self.cur().span;
+        let saved_strict = self.strict;
+        let saved_in_function = self.in_function;
+        let saved_in_async = self.in_async;
+        let saved_in_generator = self.in_generator;
+        let saved_legacy = std::mem::take(&mut self.legacy_octal);
         let mut is_async = false;
         if self.is_ident_text(self.cur(), "async")
             && matches!(
@@ -1044,74 +1281,109 @@ impl<'a> Parser<'a> {
             is_async = true;
             self.advance();
         }
+        self.in_function = true;
+        self.in_async = is_async;
+        self.in_generator = false;
 
-        let params: Vec<ParamSpec> = match self.cur().kind {
-            TokenKind::Ident(atom) => {
-                self.advance();
-                if !self.check(TokenKind::Arrow) || self.cur().had_newline_before {
-                    self.pos = saved;
-                    return Ok(None);
+        let parsed = (|| -> Result<Option<FunctionData>, ParseError> {
+            let params: Vec<ParamSpec> = match self.cur().kind {
+                TokenKind::Ident(atom) => {
+                    self.advance();
+                    if !self.check(TokenKind::Arrow) || self.cur().had_newline_before {
+                        return Ok(None);
+                    }
+                    vec![ParamSpec {
+                        pattern: BindingPattern::Ident(atom),
+                        default: None,
+                        is_rest: false,
+                    }]
                 }
-                vec![ParamSpec {
-                    pattern: BindingPattern::Ident(atom),
-                    default: None,
-                    is_rest: false,
-                }]
-            }
-            TokenKind::LParen => {
-                let Ok(ps) = self.parse_param_list() else {
-                    self.pos = saved;
-                    return Ok(None);
-                };
-                if !self.check(TokenKind::Arrow) || self.cur().had_newline_before {
-                    self.pos = saved;
-                    return Ok(None);
+                TokenKind::LParen => {
+                    let Ok(ps) = self.parse_param_list() else {
+                        return Ok(None);
+                    };
+                    if !self.check(TokenKind::Arrow) || self.cur().had_newline_before {
+                        return Ok(None);
+                    }
+                    ps
                 }
-                ps
-            }
-            _ => {
-                self.pos = saved;
-                return Ok(None);
-            }
-        };
+                _ => return Ok(None),
+            };
 
-        self.expect(TokenKind::Arrow, "expected '=>'")?;
-        let data = if self.check(TokenKind::LBrace) {
-            let body = self.parse_block()?;
-            let end = self.arena.stmt(body).span;
-            FunctionData {
-                name: None,
-                params,
-                body,
-                is_arrow: true,
-                is_arrow_expr: false,
-                is_async,
-                is_generator: false,
-                expr_body: None,
-                span: start.merge(end),
+            self.expect(TokenKind::Arrow, "expected '=>'")?;
+            let mut use_strict_directive = false;
+            let data = if self.check(TokenKind::LBrace) {
+                let (body, saw_strict) = self.parse_function_body_block()?;
+                use_strict_directive = saw_strict;
+                let end = self.arena.stmt(body).span;
+                FunctionData {
+                    name: None,
+                    params,
+                    body,
+                    is_arrow: true,
+                    is_arrow_expr: false,
+                    is_async,
+                    is_generator: false,
+                    is_strict: self.strict,
+                    expr_body: None,
+                    span: start.merge(end),
+                }
+            } else {
+                let expr = self.parse_assignment()?;
+                let end = self.arena.expr(expr).span;
+                let body = self.arena.alloc_stmt(StmtKind::Empty, end);
+                FunctionData {
+                    name: None,
+                    params,
+                    body,
+                    is_arrow: true,
+                    is_arrow_expr: true,
+                    is_async,
+                    is_generator: false,
+                    is_strict: self.strict,
+                    expr_body: Some(expr),
+                    span: start.merge(end),
+                }
+            };
+            if use_strict_directive && !params_are_simple(&data.params) {
+                return Err(ParseError {
+                    message:
+                        "Illegal 'use strict' directive in function with non-simple parameter list"
+                            .into(),
+                    span: start,
+                });
             }
-        } else {
-            let expr = self.parse_assignment()?;
-            let end = self.arena.expr(expr).span;
-            let body = self.arena.alloc_stmt(StmtKind::Empty, end);
-            FunctionData {
-                name: None,
-                params,
-                body,
-                is_arrow: true,
-                is_arrow_expr: true,
-                is_async,
-                is_generator: false,
-                expr_body: Some(expr),
-                span: start.merge(end),
+            Validator::new(self.arena, self.atoms, self.strict).validate_function(&data)?;
+            self.validate_scope_legacy()?;
+            Ok(Some(data))
+        })();
+
+        self.strict = saved_strict;
+        self.in_function = saved_in_function;
+        self.in_async = saved_in_async;
+        self.in_generator = saved_in_generator;
+        self.legacy_octal = saved_legacy;
+        match parsed {
+            Ok(Some(data)) => {
+                let span = data.span;
+                Ok(Some(self.arena.alloc_expr(ExprKind::Function(data), span)))
             }
-        };
-        let span = data.span;
-        Ok(Some(self.arena.alloc_expr(ExprKind::Function(data), span)))
+            Ok(None) => {
+                self.pos = saved_pos;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn parse_assignment(&mut self) -> Result<ExprId, ParseError> {
         if self.check(TokenKind::Yield) {
+            if !self.in_generator {
+                return Err(ParseError {
+                    message: "yield is only valid in generator functions".into(),
+                    span: self.cur().span,
+                });
+            }
             let start = self.advance().span;
             let delegate = self.eat(TokenKind::Star);
             let arg = if !delegate
@@ -1242,7 +1514,14 @@ impl<'a> Parser<'a> {
 
     fn parse_unary(&mut self) -> Result<ExprId, ParseError> {
         let start = self.cur().span;
-        if self.eat(TokenKind::Await) {
+        if self.check(TokenKind::Await) {
+            if !self.in_async {
+                return Err(ParseError {
+                    message: "await is only valid in async functions".into(),
+                    span: start,
+                });
+            }
+            self.advance();
             let expr = self.parse_unary()?;
             let span = start.merge(self.arena.expr(expr).span);
             return Ok(self.arena.alloc_expr(ExprKind::Await(expr), span));
@@ -1678,6 +1957,12 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Import if self.peek_at(1).kind == TokenKind::Dot => {
+                if !self.is_module {
+                    return Err(ParseError {
+                        message: "import.meta is only valid in modules".into(),
+                        span: tok.span,
+                    });
+                }
                 let start = self.advance().span;
                 self.advance(); // '.'
                 let tok = self.cur();
@@ -1973,6 +2258,582 @@ fn infix_op(kind: TokenKind) -> Option<(u8, bool, InfixOp)> {
     }
 }
 
+const STRICT_RESERVED_WORDS: [&str; 9] = [
+    "implements",
+    "interface",
+    "let",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "static",
+    "yield",
+];
+
+fn params_are_simple(params: &[ParamSpec]) -> bool {
+    params
+        .iter()
+        .all(|p| !p.is_rest && p.default.is_none() && matches!(p.pattern, BindingPattern::Ident(_)))
+}
+
+fn collect_binding_names(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
+    match pattern {
+        BindingPattern::Ident(a) => out.push(*a),
+        BindingPattern::Array { elems, rest } => {
+            for e in elems.iter().flatten() {
+                collect_binding_names(&e.target, out);
+            }
+            if let Some(r) = rest {
+                collect_binding_names(r, out);
+            }
+        }
+        BindingPattern::Object { props, rest } => {
+            for p in props {
+                collect_binding_names(&p.target, out);
+            }
+            if let Some(r) = rest {
+                out.push(*r);
+            }
+        }
+    }
+}
+
+struct Validator<'a> {
+    arena: &'a AstArena,
+    atoms: &'a AtomTable,
+    strict: bool,
+}
+
+impl<'a> Validator<'a> {
+    fn new(arena: &'a AstArena, atoms: &'a AtomTable, strict: bool) -> Self {
+        Self {
+            arena,
+            atoms,
+            strict,
+        }
+    }
+
+    fn is_strict_reserved(&self, atom: AtomId) -> bool {
+        let name = self.atoms.get(atom);
+        STRICT_RESERVED_WORDS.contains(&name)
+    }
+
+    fn check_binding_name(&self, atom: AtomId, span: Span) -> Result<(), ParseError> {
+        if !self.strict {
+            return Ok(());
+        }
+        let name = self.atoms.get(atom);
+        if name == "eval" || name == "arguments" {
+            return Err(ParseError {
+                message: format!("Binding '{name}' in strict mode is not allowed"),
+                span,
+            });
+        }
+        if self.is_strict_reserved(atom) {
+            return Err(ParseError {
+                message: format!("Unexpected strict mode reserved word '{name}'"),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_reference_name(&self, atom: AtomId, span: Span) -> Result<(), ParseError> {
+        if self.strict && self.is_strict_reserved(atom) {
+            let name = self.atoms.get(atom);
+            return Err(ParseError {
+                message: format!("Unexpected strict mode reserved word '{name}'"),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_assigned_ident(&self, atom: AtomId, span: Span) -> Result<(), ParseError> {
+        if self.strict {
+            let name = self.atoms.get(atom);
+            if name == "eval" || name == "arguments" {
+                return Err(ParseError {
+                    message: format!("Assignment to '{name}' in strict mode is not allowed"),
+                    span,
+                });
+            }
+            if self.is_strict_reserved(atom) {
+                return Err(ParseError {
+                    message: format!("Unexpected strict mode reserved word '{name}'"),
+                    span,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_label_name(&self, atom: AtomId, span: Span) -> Result<(), ParseError> {
+        if self.strict && self.is_strict_reserved(atom) {
+            let name = self.atoms.get(atom);
+            return Err(ParseError {
+                message: format!("Unexpected strict mode reserved word '{name}'"),
+                span,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_stmts(&self, stmts: &[StmtId]) -> Result<(), ParseError> {
+        for &stmt in stmts {
+            self.validate_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn validate_class_field(&self, field: &ClassField) -> Result<(), ParseError> {
+        if let PropKeyKind::Computed(expr) = &field.key {
+            self.validate_expr(*expr)?;
+        }
+        if let Some(init) = field.init {
+            self.validate_expr(init)?;
+        }
+        Ok(())
+    }
+
+    fn validate_class(&self, data: &ClassData) -> Result<(), ParseError> {
+        if let Some(name) = data.name {
+            self.check_binding_name(name, data.span)?;
+        }
+        if let Some(expr) = data.super_class {
+            self.validate_expr(expr)?;
+        }
+        for field in &data.fields {
+            self.validate_class_field(field)?;
+        }
+        for item in &data.static_items {
+            match item {
+                ClassStaticItem::Field(field) => self.validate_class_field(field)?,
+                ClassStaticItem::Block(block) => self.validate_stmt(*block)?,
+            }
+        }
+        for member in &data.members {
+            if let PropKeyKind::Computed(expr) = &member.key {
+                self.validate_expr(*expr)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_function(&self, data: &FunctionData) -> Result<(), ParseError> {
+        if let Some(name) = data.name {
+            self.check_binding_name(name, data.span)?;
+        }
+        let simple_params = params_are_simple(&data.params);
+        let mut seen: Vec<AtomId> = Vec::new();
+        for param in &data.params {
+            self.validate_binding(&param.pattern, data.span)?;
+            if let Some(default) = param.default {
+                self.validate_expr(default)?;
+            }
+            let mut names = Vec::new();
+            collect_binding_names(&param.pattern, &mut names);
+            for name in names {
+                if (self.strict || !simple_params || data.is_arrow) && seen.contains(&name) {
+                    return Err(ParseError {
+                        message: "Duplicate parameter name not allowed in this context".into(),
+                        span: data.span,
+                    });
+                }
+                seen.push(name);
+            }
+        }
+        if data.is_arrow_expr {
+            if let Some(expr) = data.expr_body {
+                self.validate_expr(expr)?;
+            }
+        } else {
+            self.validate_stmt(data.body)?;
+        }
+        Ok(())
+    }
+
+    fn validate_binding(&self, pattern: &BindingPattern, span: Span) -> Result<(), ParseError> {
+        match pattern {
+            BindingPattern::Ident(atom) => self.check_binding_name(*atom, span),
+            BindingPattern::Array { elems, rest } => {
+                for elem in elems.iter().flatten() {
+                    self.validate_binding(&elem.target, span)?;
+                    if let Some(default) = elem.default {
+                        self.validate_expr(default)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.validate_binding(rest, span)?;
+                }
+                Ok(())
+            }
+            BindingPattern::Object { props, rest } => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.validate_expr(*expr)?;
+                    }
+                    self.validate_binding(&prop.target, span)?;
+                    if let Some(default) = prop.default {
+                        self.validate_expr(default)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.check_binding_name(*rest, span)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_assign_target(&self, expr_id: ExprId) -> Result<(), ParseError> {
+        let expr = self.arena.expr(expr_id);
+        match &expr.kind {
+            ExprKind::Ident(atom) => self.check_assigned_ident(*atom, expr.span),
+            ExprKind::MemberProp { object, .. } => self.validate_expr(*object),
+            ExprKind::MemberElem { object, index, .. } => {
+                self.validate_expr(*object)?;
+                self.validate_expr(*index)
+            }
+            ExprKind::ArrayLiteral(elems) => {
+                for elem in elems {
+                    match elem {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Expr(e) | ArrayElem::Spread(e) => {
+                            self.validate_assign_target(*e)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::ObjectLiteral(props) => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.validate_expr(*expr)?;
+                    }
+                    match prop.kind {
+                        PropKind::Init | PropKind::Spread => {
+                            self.validate_assign_target(prop.value)?;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+            } => {
+                self.validate_assign_target(*target)?;
+                self.validate_expr(*value)
+            }
+            _ => self.validate_expr(expr_id),
+        }
+    }
+
+    fn validate_stmt(&self, stmt_id: StmtId) -> Result<(), ParseError> {
+        let stmt = self.arena.stmt(stmt_id);
+        let span = stmt.span;
+        match &stmt.kind {
+            StmtKind::Empty => Ok(()),
+            StmtKind::Block(stmts) => self.validate_stmts(stmts),
+            StmtKind::VarDecl { decls, .. } => {
+                for decl in decls {
+                    self.validate_binding(&decl.pattern, decl.span)?;
+                    if let Some(init) = decl.init {
+                        self.validate_expr(init)?;
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::ExprStmt(expr) => self.validate_expr(*expr),
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.validate_expr(*test)?;
+                self.validate_stmt(*consequent)?;
+                if let Some(alt) = alternate {
+                    self.validate_stmt(*alt)?;
+                }
+                Ok(())
+            }
+            StmtKind::While { test, body } | StmtKind::DoWhile { test, body } => {
+                self.validate_expr(*test)?;
+                self.validate_stmt(*body)
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                if let Some(init) = init {
+                    self.validate_stmt(*init)?;
+                }
+                if let Some(test) = test {
+                    self.validate_expr(*test)?;
+                }
+                if let Some(update) = update {
+                    self.validate_expr(*update)?;
+                }
+                self.validate_stmt(*body)
+            }
+            StmtKind::ForIn {
+                var_kind,
+                target_name,
+                object,
+                body,
+            } => {
+                if var_kind.is_some() {
+                    self.check_binding_name(*target_name, span)?;
+                } else {
+                    self.check_assigned_ident(*target_name, span)?;
+                }
+                self.validate_expr(*object)?;
+                self.validate_stmt(*body)
+            }
+            StmtKind::ForOf {
+                var_kind,
+                target,
+                iterable,
+                body,
+            } => {
+                if var_kind.is_some() {
+                    self.validate_binding(target, span)?;
+                } else {
+                    self.validate_assignment_pattern(target, span)?;
+                }
+                self.validate_expr(*iterable)?;
+                self.validate_stmt(*body)
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.validate_expr(*discriminant)?;
+                for case in cases {
+                    if let Some(test) = case.test {
+                        self.validate_expr(test)?;
+                    }
+                    self.validate_stmts(&case.body)?;
+                }
+                Ok(())
+            }
+            StmtKind::Throw(expr) => self.validate_expr(*expr),
+            StmtKind::Try {
+                block,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                self.validate_stmt(*block)?;
+                if let Some(param) = catch_param {
+                    self.check_binding_name(*param, span)?;
+                }
+                if let Some(body) = catch_body {
+                    self.validate_stmt(*body)?;
+                }
+                if let Some(body) = finally_body {
+                    self.validate_stmt(*body)?;
+                }
+                Ok(())
+            }
+            StmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    self.validate_expr(*expr)?;
+                }
+                Ok(())
+            }
+            StmtKind::Break(label) | StmtKind::Continue(label) => {
+                if let Some(label) = label {
+                    self.check_label_name(*label, span)?;
+                }
+                Ok(())
+            }
+            StmtKind::Labeled { label, body } => {
+                self.check_label_name(*label, span)?;
+                self.validate_stmt(*body)
+            }
+            StmtKind::FunctionDecl(_) | StmtKind::ClassDecl(_) => Ok(()),
+            StmtKind::Import { specifiers, .. } => {
+                for spec in specifiers {
+                    let local = match spec {
+                        ImportSpecifier::Namespace(l)
+                        | ImportSpecifier::Default(l)
+                        | ImportSpecifier::Named { local: l, .. } => *l,
+                    };
+                    self.check_binding_name(local, span)?;
+                }
+                Ok(())
+            }
+            StmtKind::ExportNamed { decl, specifiers } => {
+                if let Some(decl) = decl {
+                    self.validate_stmt(*decl)?;
+                }
+                for spec in specifiers {
+                    self.check_reference_name(spec.local, span)?;
+                }
+                Ok(())
+            }
+            StmtKind::ExportDefault(expr) => self.validate_expr(*expr),
+        }
+    }
+
+    fn validate_assignment_pattern(
+        &self,
+        pattern: &BindingPattern,
+        span: Span,
+    ) -> Result<(), ParseError> {
+        match pattern {
+            BindingPattern::Ident(atom) => self.check_assigned_ident(*atom, span),
+            BindingPattern::Array { elems, rest } => {
+                for elem in elems.iter().flatten() {
+                    self.validate_assignment_pattern(&elem.target, span)?;
+                    if let Some(default) = elem.default {
+                        self.validate_expr(default)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.validate_assignment_pattern(rest, span)?;
+                }
+                Ok(())
+            }
+            BindingPattern::Object { props, rest } => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.validate_expr(*expr)?;
+                    }
+                    self.validate_assignment_pattern(&prop.target, span)?;
+                    if let Some(default) = prop.default {
+                        self.validate_expr(default)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.check_assigned_ident(*rest, span)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_expr(&self, expr_id: ExprId) -> Result<(), ParseError> {
+        let expr = self.arena.expr(expr_id);
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Undefined
+            | ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Number(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::String(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::NewTarget
+            | ExprKind::ImportMeta => Ok(()),
+            ExprKind::Ident(atom) => self.check_reference_name(*atom, span),
+            ExprKind::Await(inner) => self.validate_expr(*inner),
+            ExprKind::Yield { arg, .. } => {
+                if let Some(arg) = arg {
+                    self.validate_expr(*arg)?;
+                }
+                Ok(())
+            }
+            ExprKind::ImportCall(spec) => self.validate_expr(*spec),
+            ExprKind::TemplateLiteral { exprs, .. } => {
+                for expr in exprs {
+                    self.validate_expr(*expr)?;
+                }
+                Ok(())
+            }
+            ExprKind::TaggedTemplate { tag, exprs, .. } => {
+                self.validate_expr(*tag)?;
+                for expr in exprs {
+                    self.validate_expr(*expr)?;
+                }
+                Ok(())
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.validate_expr(*left)?;
+                self.validate_expr(*right)
+            }
+            ExprKind::Unary { op, expr } => {
+                if *op == UnaryOp::Delete
+                    && self.strict
+                    && matches!(self.arena.expr(*expr).kind, ExprKind::Ident(_))
+                {
+                    return Err(ParseError {
+                        message: "Delete of an unqualified identifier in strict mode".into(),
+                        span,
+                    });
+                }
+                self.validate_expr(*expr)
+            }
+            ExprKind::Assign { target, value, .. } => {
+                self.validate_assign_target(*target)?;
+                self.validate_expr(*value)
+            }
+            ExprKind::Update { target, .. } => self.validate_assign_target(*target),
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.validate_expr(*test)?;
+                self.validate_expr(*consequent)?;
+                self.validate_expr(*alternate)
+            }
+            ExprKind::Sequence(exprs) => {
+                for expr in exprs {
+                    self.validate_expr(*expr)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+                self.validate_expr(*callee)?;
+                for arg in args {
+                    match arg {
+                        CallArg::Expr(expr) | CallArg::Spread(expr) => {
+                            self.validate_expr(*expr)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::MemberProp { object, .. } => self.validate_expr(*object),
+            ExprKind::MemberElem { object, index, .. } => {
+                self.validate_expr(*object)?;
+                self.validate_expr(*index)
+            }
+            ExprKind::ObjectLiteral(props) => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.validate_expr(*expr)?;
+                    }
+                    self.validate_expr(prop.value)?;
+                }
+                Ok(())
+            }
+            ExprKind::ArrayLiteral(elems) => {
+                for elem in elems {
+                    match elem {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Expr(expr) | ArrayElem::Spread(expr) => {
+                            self.validate_expr(*expr)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Function(_) | ExprKind::Class(_) => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1985,10 +2846,28 @@ mod tests {
         (program, arena, atoms)
     }
 
+    fn parse_module_src(src: &str) -> (Program, AstArena, AtomTable) {
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        let program = parse_module(src, &mut atoms, &mut arena).unwrap_or_else(|e| {
+            panic!(
+                "module parse failed for {src:?}: {} at {:?}",
+                e.message, e.span
+            )
+        });
+        (program, arena, atoms)
+    }
+
     fn parse_err(src: &str) -> ParseError {
         let mut atoms = AtomTable::new();
         let mut arena = AstArena::new();
         parse_program(src, &mut atoms, &mut arena).expect_err("expected parse error")
+    }
+
+    fn parse_module_err(src: &str) -> ParseError {
+        let mut atoms = AtomTable::new();
+        let mut arena = AstArena::new();
+        parse_module(src, &mut atoms, &mut arena).expect_err("expected module parse error")
     }
 
     fn expr_stmt_expr(arena: &AstArena, stmt: StmtId) -> ExprId {
@@ -2260,8 +3139,9 @@ mod tests {
 
     #[test]
     fn parses_import_and_export_forms() {
-        let (program, arena, atoms) =
-            parse(r#"import def, {a as b} from "m"; export {b as c}; export default 1;"#);
+        let (program, arena, atoms) = parse_module_src(
+            r#"import def, {a as b} from "m"; export {b as c}; export default 1;"#,
+        );
         assert_eq!(program.body.len(), 3);
         let StmtKind::Import { specifiers, source } = &arena.stmt(program.body[0]).kind else {
             panic!("expected import declaration");
@@ -2287,7 +3167,7 @@ mod tests {
         assert!(matches!(&arena.expr(*expr).kind, ExprKind::Int(1)));
 
         let (program, arena, atoms) =
-            parse(r#"import * as ns from "m"; import "side"; export const v = 2;"#);
+            parse_module_src(r#"import * as ns from "m"; import "side"; export const v = 2;"#);
         assert_eq!(program.body.len(), 3);
         let StmtKind::Import { specifiers, source } = &arena.stmt(program.body[0]).kind else {
             panic!("expected namespace import");
@@ -2432,7 +3312,7 @@ mod tests {
         assert_eq!(err.message, "invalid assignment target");
         assert_eq!(err.span, Span::new(0, 1));
         assert_eq!(
-            parse_err("import x \"m\";").message,
+            parse_module_err("import x \"m\";").message,
             "expected 'from' in import"
         );
         assert_eq!(parse_err("class {}").message, "expected class name");

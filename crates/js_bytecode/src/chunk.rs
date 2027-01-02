@@ -34,6 +34,7 @@ pub struct FunctionProto {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_arrow: bool,
+    pub is_strict: bool,
     pub code: Vec<Instruction>,
     pub constants: Vec<Constant>,
     pub upvalues: Vec<UpvalueDesc>,

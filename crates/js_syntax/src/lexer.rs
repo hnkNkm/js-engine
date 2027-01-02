@@ -15,6 +15,8 @@ pub struct Lexer<'src, 'atom> {
     atoms: &'atom mut AtomTable,
     template_braces: Vec<usize>,
     can_start_regex: bool,
+    next_legacy_octal: bool,
+    next_use_strict_literal: bool,
 }
 
 impl<'src, 'atom> Lexer<'src, 'atom> {
@@ -26,6 +28,8 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             atoms,
             template_braces: Vec::new(),
             can_start_regex: true,
+            next_legacy_octal: false,
+            next_use_strict_literal: false,
         }
     }
 
@@ -111,6 +115,8 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
     pub fn next_token(&mut self) -> Result<Token, LexError> {
         let had_newline = self.skip_whitespace_and_comments()?;
         let start = self.pos as u32;
+        self.next_legacy_octal = false;
+        self.next_use_strict_literal = false;
 
         let Some(b) = self.peek() else {
             return Ok(Token::new(
@@ -504,10 +510,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::TemplateMiddle { .. }
         );
 
-        Ok(Token::new(
+        Ok(Token::with_flags(
             kind,
             Span::new(start, self.pos as u32),
             had_newline,
+            self.next_legacy_octal,
+            self.next_use_strict_literal,
         ))
     }
 
@@ -570,9 +578,17 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
     fn lex_string(&mut self, quote: u8, start: u32) -> Result<TokenKind, LexError> {
         self.pos += 1;
         let mut buf = String::new();
+        let mut had_escape = false;
+        let mut legacy_octal = false;
         while let Some(b) = self.peek() {
             if b == quote {
                 self.pos += 1;
+                if legacy_octal {
+                    self.next_legacy_octal = true;
+                }
+                if !had_escape && buf == "use strict" {
+                    self.next_use_strict_literal = true;
+                }
                 let atom = self.atoms.intern(&buf);
                 return Ok(TokenKind::String(atom));
             }
@@ -583,6 +599,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 });
             }
             if b == b'\\' {
+                had_escape = true;
                 self.pos += 1;
                 let esc = self.advance_byte().ok_or_else(|| LexError {
                     message: "unterminated escape sequence".into(),
@@ -595,7 +612,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     b'\\' => buf.push('\\'),
                     b'\'' => buf.push('\''),
                     b'"' => buf.push('"'),
-                    b'0' => buf.push('\0'),
+                    b'0' => {
+                        if matches!(self.peek(), Some(b'0'..=b'9')) {
+                            legacy_octal = true;
+                        }
+                        buf.push('\0');
+                    }
                     b'x' => {
                         let ch = self.lex_hex_escape(2, start)?;
                         buf.push(ch);
@@ -632,7 +654,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                             buf.push(ch);
                         }
                     }
-                    other => buf.push(other as char),
+                    other => {
+                        if other.is_ascii_digit() {
+                            legacy_octal = true;
+                        }
+                        buf.push(other as char);
+                    }
                 }
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
@@ -667,6 +694,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
     }
 
     fn lex_number(&mut self, start: u32) -> Result<TokenKind, LexError> {
+        let mut legacy_octal = false;
         if self.peek() == Some(b'0') {
             if matches!(self.peek_at(1), Some(b'x' | b'X')) {
                 return self.lex_radix(16, "0x", start);
@@ -676,6 +704,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             }
             if matches!(self.peek_at(1), Some(b'o' | b'O')) {
                 return self.lex_radix(8, "0o", start);
+            }
+            if matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+                legacy_octal = true;
             }
         }
 
@@ -708,6 +739,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             }
         }
 
+        if legacy_octal {
+            self.next_legacy_octal = true;
+        }
         let raw = self.src[start as usize..self.pos].replace('_', "");
         if self.peek() == Some(b'n') {
             self.pos += 1;
@@ -827,10 +861,14 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
     fn lex_template(&mut self, is_head: bool, start: u32) -> Result<TokenKind, LexError> {
         let raw_start = self.pos;
         let mut buf = String::new();
+        let mut legacy_octal = false;
         while let Some(b) = self.peek() {
             if b == b'`' {
                 let raw_end = self.pos;
                 self.pos += 1;
+                if legacy_octal {
+                    self.next_legacy_octal = true;
+                }
                 let raw_norm = self.src[raw_start..raw_end]
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
@@ -845,6 +883,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             if b == b'$' && self.peek_at(1) == Some(b'{') {
                 let raw_end = self.pos;
                 self.pos += 2;
+                if legacy_octal {
+                    self.next_legacy_octal = true;
+                }
                 self.template_braces.push(0);
                 let raw_norm = self.src[raw_start..raw_end]
                     .replace("\r\n", "\n")
@@ -870,7 +911,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     b'\\' => buf.push('\\'),
                     b'`' => buf.push('`'),
                     b'$' => buf.push('$'),
-                    b'0' => buf.push('\0'),
+                    b'0' => {
+                        if matches!(self.peek(), Some(b'0'..=b'9')) {
+                            legacy_octal = true;
+                        }
+                        buf.push('\0');
+                    }
                     b'x' => {
                         let ch = self.lex_hex_escape(2, start)?;
                         buf.push(ch);
@@ -907,7 +953,12 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                             buf.push(ch);
                         }
                     }
-                    other => buf.push(other as char),
+                    other => {
+                        if other.is_ascii_digit() {
+                            legacy_octal = true;
+                        }
+                        buf.push(other as char);
+                    }
                 }
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();

@@ -13,5 +13,5 @@ pub use ast::{
     VarKind,
 };
 pub use lexer::{LexError, Lexer};
-pub use parser::{parse_program, ParseError, Parser};
+pub use parser::{parse_module, parse_program, parse_script_with_strict, ParseError, Parser};
 pub use token::{Token, TokenKind};

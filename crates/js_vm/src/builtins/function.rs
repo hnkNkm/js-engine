@@ -76,7 +76,8 @@ fn global_eval(
         return Ok(first);
     }
     let src = rt.format_value(first);
-    rt.eval_script(realm, &src, false)
+    let inherited_strict = rt.current_strict();
+    rt.eval_script_with_strict(realm, &src, false, inherited_strict)
 }
 
 fn proto_call(

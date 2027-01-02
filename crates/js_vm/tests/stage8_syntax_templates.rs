@@ -178,7 +178,7 @@ fn array_named_props_length_truncate_freeze_and_regexp_exec_meta() {
 
         const frozen = Object.freeze([10, 20]);
         let threwAssign = false;
-        try { frozen[0] = 99; } catch (e) { threwAssign = e.name === "TypeError"; }
+        try { (function() { "use strict"; frozen[0] = 99; })(); } catch (e) { threwAssign = e.name === "TypeError"; }
         let threwPush = false;
         try { frozen.push(30); } catch (e) { threwPush = e.name === "TypeError"; }
 

@@ -1,5 +1,6 @@
 /*---
 description: Array supports named properties, length truncation, and Object.freeze
+flags: [onlyStrict]
 ---*/
 const arr = [1, 2, 3, 4];
 arr.meta = "ok";

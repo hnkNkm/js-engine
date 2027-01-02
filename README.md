@@ -137,7 +137,7 @@ cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json re
 
 | カテゴリ | 対応状況 |
 | :--- | :--- |
-| 構文・制御フロー | `let`/`const`/`var` (TDZ), `if`/`switch`/`while`/`do-while`/`for`/`for-in`/`for-of`, ラベル付き文 (`label:`・`break`/`continue` 時の `finally` 実行対応), `try`/`catch`/`finally`, テンプレート / タグ付きテンプレート (`String.raw`・frozen `raw`), `?.`, `??`, 論理代入 (`&&=`/`\|\|=`/`??=`), 分割代入 (宣言・代入式・ホール・デフォルト・Rest), デフォルト/Rest/Spread, `arguments` (アロー関数継承含む) |
+| 構文・制御フロー | `let`/`const`/`var` (TDZ), `if`/`switch`/`while`/`do-while`/`for`/`for-in`/`for-of`, ラベル付き文 (`label:`・`break`/`continue` 時の `finally` 実行対応), `try`/`catch`/`finally`, テンプレート / タグ付きテンプレート (`String.raw`・frozen `raw`), `?.`, `??`, 論理代入 (`&&=`/`\|\|=`/`??=`), 分割代入 (宣言・代入式・ホール・デフォルト・Rest), デフォルト/Rest/Spread, `arguments` (アロー関数継承含む), strict mode (`"use strict"`・モジュール/クラス常時 strict・early error・strict `this`/代入/`delete`・script/module パース文脈検証) |
 | 関数・非同期・ジェネレータ | アロー関数, クロージャ (Upvalue), `Function.prototype.{call,apply,bind,toString}`, `Function` コンストラクタ, `eval`, `Promise` (`all`/`allSettled`/`any`/`race`/`withResolvers`/`try`) / `async-await` + `MicrotaskQueue`, `queueMicrotask`, Generators (`function*`, `*method()`, `yield`, `yield*`, `.next(v)`/`.return(v)`/`.throw(e)`) |
 | クラス・モジュール | `class`/`extends`/`super`/`static`, `static { ... }` 初期化ブロック, public / static / `#private` フィールド・メソッド・getter/setter, `#field in obj`, ES Modules (`import`/`export`, 循環参照・キャッシュ), 動的 `import()` |
 | 型・値 | IEEE 754 `Number`, 任意精度 `BigInt` (`+ - * / % ** ~ & \| ^ << >>`, `asIntN`/`asUintN`), 3階層 `String` (6B SSO / Atom / Latin-1 & UTF-16), `Symbol` (`@@iterator`, `@@toStringTag`, `@@toPrimitive`, `@@hasInstance`, `@@isConcatSpreadable`) |

@@ -161,6 +161,7 @@ pub struct FunctionData {
     pub is_arrow_expr: bool,
     pub is_async: bool,
     pub is_generator: bool,
+    pub is_strict: bool,
     pub expr_body: Option<ExprId>,
     pub span: Span,
 }
@@ -452,4 +453,5 @@ impl AstArena {
 #[derive(Debug)]
 pub struct Program {
     pub body: Vec<StmtId>,
+    pub is_strict: bool,
 }
