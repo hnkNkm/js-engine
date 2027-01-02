@@ -45,6 +45,7 @@ pub struct FunctionProto {
     pub is_strict: bool,
     pub is_method: bool,
     pub is_class_constructor: bool,
+    pub is_derived_constructor: bool,
     pub code: Vec<Instruction>,
     pub constants: Vec<Constant>,
     pub upvalues: Vec<UpvalueDesc>,

@@ -137,6 +137,8 @@ pub struct SuspendedAsyncFrame {
     pub resume_mode_reg: Option<usize>,
     pub regs: Vec<JsValue>,
     pub this_val: JsValue,
+    pub new_target: JsValue,
+    pub this_cell: Option<UpvalueId>,
     pub upvalues: Vec<UpvalueId>,
     pub raw_args: Vec<JsValue>,
     /// Settlement promise for async functions/modules; `None` for async
@@ -344,6 +346,12 @@ pub(crate) fn parse_canonical_index(key: &str) -> Option<usize> {
     usize::try_from(value).ok()
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum LexicalThis {
+    Value(JsValue),
+    Cell(UpvalueId),
+}
+
 #[derive(Clone, Debug)]
 pub struct JsFunction {
     pub proto_id: u32,
@@ -352,6 +360,12 @@ pub struct JsFunction {
     pub backing_object: Option<ObjectId>,
     pub prototype_prop: Option<ObjectId>,
     pub home_object: Option<ObjectId>,
+    /// Arrow functions capture the defining lexical `this` binding here.
+    pub lexical_this: Option<LexicalThis>,
+    /// Arrow functions capture the defining frame's `new.target` here.
+    pub lexical_new_target: JsValue,
+    /// Arrow functions capture the defining constructor (for `super()`).
+    pub lexical_super_owner: Option<FunctionId>,
     pub is_constructor: bool,
     pub prototype_writable: bool,
     pub name_override: Option<AtomId>,
@@ -713,6 +727,9 @@ impl Heap {
             backing_object: None,
             prototype_prop: None,
             home_object: None,
+            lexical_this: None,
+            lexical_new_target: JsValue::UNDEFINED,
+            lexical_super_owner: None,
             is_constructor,
             prototype_writable,
             name_override: None,

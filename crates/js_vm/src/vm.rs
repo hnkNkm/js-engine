@@ -29,8 +29,8 @@ use crate::embedder::{
 };
 use crate::gc::{GcNode, TraceSink, Tracer};
 use crate::heap::{
-    AsyncGeneratorRequest, ExoticData, GeneratorState, GeneratorStatus, Heap, NativeKind,
-    ObjectRecord, SuspendedAsyncFrame, SuspendedAsyncKind, UpvalueState,
+    AsyncGeneratorRequest, ExoticData, GeneratorState, GeneratorStatus, Heap, LexicalThis,
+    NativeKind, ObjectRecord, SuspendedAsyncFrame, SuspendedAsyncKind, UpvalueState,
 };
 use crate::shape::{PropKey, PropertyFlags};
 use crate::string::JsHeapString;
@@ -64,6 +64,7 @@ struct CallFrame {
     is_super_construct: bool,
     module_ns: Option<ObjectId>,
     module_entry_initial: bool,
+    this_cell: Option<UpvalueId>,
 }
 
 #[derive(Debug, Default)]
@@ -1318,6 +1319,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell: None,
         });
 
         let root_mark = self.push_root(JsValue::from_object(gen_id));
@@ -1682,6 +1684,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell: None,
         });
         let gen_root = self.push_root(JsValue::from_object(gen_id));
         let outcome = (|| -> Result<(), VmError> {
@@ -1796,6 +1799,8 @@ impl Runtime {
             resume_mode_reg,
             regs,
             this_val,
+            new_target: JsValue::UNDEFINED,
+            this_cell: None,
             upvalues,
             raw_args,
             promise: None,
@@ -1923,6 +1928,8 @@ impl Runtime {
             resume_mode_reg,
             regs,
             this_val,
+            new_target,
+            this_cell,
             upvalues,
             raw_args,
             generator_id,
@@ -2016,7 +2023,7 @@ impl Runtime {
                 max_regs,
                 ret_reg: 0,
                 this_val,
-                new_target: JsValue::UNDEFINED,
+                new_target,
                 upvalues,
                 raw_args,
                 async_promise: None,
@@ -2026,6 +2033,7 @@ impl Runtime {
                 is_super_construct: false,
                 module_ns: None,
                 module_entry_initial: false,
+                this_cell,
             });
             if is_reject {
                 if let Some(mode_reg) = resume_mode_reg {
@@ -2169,7 +2177,7 @@ impl Runtime {
                 max_regs,
                 ret_reg: 0,
                 this_val: snap.this_val,
-                new_target: JsValue::UNDEFINED,
+                new_target: snap.new_target,
                 upvalues: snap.upvalues.clone(),
                 raw_args: snap.raw_args.clone(),
                 async_promise: Some(promise),
@@ -2179,6 +2187,7 @@ impl Runtime {
                 is_super_construct: false,
                 module_ns: snap.module_ns,
                 module_entry_initial: false,
+                this_cell: snap.this_cell,
             });
             if is_reject {
                 if let Err(err) =
@@ -2935,6 +2944,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell: None,
         });
 
         let result = self.run_loop(self.frames.len() - 1);
@@ -3010,6 +3020,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: Some(namespace),
             module_entry_initial: true,
+            this_cell: None,
         });
         let result = self.run_loop(self.frames.len() - 1);
         self.pop_roots(promise_root);
@@ -3077,20 +3088,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn coerce_call_this(
-        &self,
-        realm: RealmId,
-        this_val: JsValue,
-        is_arrow: bool,
-        is_strict: bool,
-    ) -> JsValue {
-        if is_arrow {
-            return self
-                .frames
-                .last()
-                .map(|f| f.this_val)
-                .unwrap_or(JsValue::UNDEFINED);
-        }
+    fn coerce_call_this(&self, realm: RealmId, this_val: JsValue, is_strict: bool) -> JsValue {
         if is_strict {
             return this_val;
         }
@@ -3098,6 +3096,45 @@ impl Runtime {
             JsValue::from_object(self.realms[realm.0 as usize].global_object)
         } else {
             this_val
+        }
+    }
+
+    fn upvalue_value(&self, uv: UpvalueId) -> JsValue {
+        match self.heap.upvalues.get(uv.0).state {
+            UpvalueState::Open(slot) => self.regs[slot],
+            UpvalueState::Closed(v) => v,
+        }
+    }
+
+    fn frame_this_value(&self, frame_idx: usize) -> JsValue {
+        if let Some(cell) = self.frames[frame_idx].this_cell {
+            self.upvalue_value(cell)
+        } else {
+            self.frames[frame_idx].this_val
+        }
+    }
+
+    fn set_upvalue_cell(&mut self, cell: UpvalueId, val: JsValue) {
+        self.heap.write_barrier(val);
+        self.heap.upvalues.get_mut(cell.0).state = UpvalueState::Closed(val);
+    }
+
+    fn set_frame_this(&mut self, frame_idx: usize, val: JsValue) {
+        self.frames[frame_idx].this_val = val;
+        if let Some(cell) = self.frames[frame_idx].this_cell {
+            self.set_upvalue_cell(cell, val);
+        }
+    }
+
+    fn alloc_this_cell(&mut self, initial: JsValue) -> UpvalueId {
+        self.heap.alloc_upvalue(UpvalueState::Closed(initial))
+    }
+
+    fn resolve_arrow_this(&self, func_id: FunctionId) -> (JsValue, Option<UpvalueId>) {
+        match self.heap.functions.get(func_id.0).lexical_this {
+            Some(LexicalThis::Value(v)) => (v, None),
+            Some(LexicalThis::Cell(cell)) => (self.upvalue_value(cell), Some(cell)),
+            None => (JsValue::UNDEFINED, None),
         }
     }
 
@@ -3143,6 +3180,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell: None,
         });
         let res = self.run_loop(target_depth);
         if res.is_err() {
@@ -3201,9 +3239,17 @@ impl Runtime {
         let Some(fn_id) = callee.as_function() else {
             return Err(VmError::TypeError("value is not a constructor".into()));
         };
-        let (proto_id, upvalues, fn_realm, is_constructor) = {
+        let (proto_id, upvalues, fn_realm, is_constructor, is_derived_constructor) = {
             let f = self.heap.functions.get(fn_id.0);
-            (f.proto_id, f.upvalues.clone(), f.realm, f.is_constructor)
+            let proto_id = f.proto_id;
+            let is_derived_constructor = self.heap.protos[proto_id as usize].is_derived_constructor;
+            (
+                proto_id,
+                f.upvalues.clone(),
+                f.realm,
+                f.is_constructor,
+                is_derived_constructor,
+            )
         };
         if !is_constructor {
             return Err(VmError::TypeError("value is not a constructor".into()));
@@ -3225,6 +3271,11 @@ impl Runtime {
         let proto_obj = self.ensure_function_prototype(realm, fn_id);
         let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
         self.push_root(actual_this);
+        let this_cell = if is_derived_constructor {
+            Some(self.alloc_this_cell(actual_this))
+        } else {
+            None
+        };
         if self.frames.len() >= self.max_call_stack_depth {
             self.pop_roots(root_mark);
             return Err(VmError::RangeError(
@@ -3255,6 +3306,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell,
         });
         self.pop_roots(root_mark);
         let res = self.run_loop(target_depth);
@@ -3294,9 +3346,14 @@ impl Runtime {
         let Some(fn_id) = callee.as_function() else {
             return Err(VmError::TypeError("value is not callable".into()));
         };
-        let (proto_id, upvalues, fn_realm) = {
+        let (proto_id, upvalues, fn_realm, lexical_new_target) = {
             let js_fn = self.heap.functions.get(fn_id.0);
-            (js_fn.proto_id, js_fn.upvalues.clone(), js_fn.realm)
+            (
+                js_fn.proto_id,
+                js_fn.upvalues.clone(),
+                js_fn.realm,
+                js_fn.lexical_new_target,
+            )
         };
         if !self.is_realm_alive(fn_realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
@@ -3312,7 +3369,16 @@ impl Runtime {
                 proto.is_strict,
             )
         };
-        let actual_this = self.coerce_call_this(fn_realm, this_val, is_arrow, is_strict);
+        let (actual_this, this_cell, new_target) = if is_arrow {
+            let (this_value, cell) = self.resolve_arrow_this(fn_id);
+            (this_value, cell, lexical_new_target)
+        } else {
+            (
+                self.coerce_call_this(fn_realm, this_val, is_strict),
+                None,
+                JsValue::UNDEFINED,
+            )
+        };
 
         if is_generator {
             let _ = (max_regs, param_count, is_async);
@@ -3353,7 +3419,7 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val: actual_this,
-            new_target: JsValue::UNDEFINED,
+            new_target,
             upvalues,
             raw_args: args.to_vec(),
             async_promise,
@@ -3363,6 +3429,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell,
         });
         let res = self.run_loop(target_depth);
         if let Some(p) = async_promise {
@@ -3984,6 +4051,9 @@ impl Runtime {
             tracer.mark_value(frame.func_val);
             tracer.mark_value(frame.this_val);
             tracer.mark_value(frame.new_target);
+            if let Some(cell) = frame.this_cell {
+                tracer.mark_upvalue(cell);
+            }
             for &uv in &frame.upvalues {
                 tracer.mark_upvalue(uv);
             }
@@ -4213,6 +4283,15 @@ impl Runtime {
                 if let Some(h) = func.home_object {
                     tracer.mark_object(h);
                 }
+                if let Some(owner) = func.lexical_super_owner {
+                    tracer.mark_function(owner);
+                }
+                match func.lexical_this {
+                    Some(LexicalThis::Value(v)) => tracer.mark_value(v),
+                    Some(LexicalThis::Cell(cell)) => tracer.mark_upvalue(cell),
+                    None => {}
+                }
+                tracer.mark_value(func.lexical_new_target);
             }
             GcNode::Upvalue(id) => {
                 if !self.heap.upvalues.is_live(id.0)
@@ -4374,6 +4453,10 @@ impl Runtime {
                 let snap = self.heap.async_frames.get(id.0);
                 tracer.mark_value(snap.func_val);
                 tracer.mark_value(snap.this_val);
+                tracer.mark_value(snap.new_target);
+                if let Some(cell) = snap.this_cell {
+                    tracer.mark_upvalue(cell);
+                }
                 if let Some(promise) = snap.promise {
                     tracer.mark_object(promise);
                 }
@@ -5279,9 +5362,14 @@ impl Runtime {
         if is_construct && !self.heap.functions.get(fn_id.0).is_constructor {
             return Err(VmError::TypeError("value is not a constructor".into()));
         }
-        let (new_proto_id, new_upvalues, new_realm) = {
+        let (new_proto_id, new_upvalues, new_realm, lexical_new_target) = {
             let f = self.heap.functions.get(fn_id.0);
-            (f.proto_id, f.upvalues.clone(), f.realm)
+            (
+                f.proto_id,
+                f.upvalues.clone(),
+                f.realm,
+                f.lexical_new_target,
+            )
         };
         if !self.is_realm_alive(new_realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
@@ -5297,21 +5385,27 @@ impl Runtime {
                 p.is_strict,
             )
         };
-        let actual_this = if is_construct {
+        let is_derived_constructor = self.heap.protos[new_proto_id as usize].is_derived_constructor;
+        let (actual_this, this_cell, new_target) = if is_construct {
             let proto_obj = self.ensure_function_prototype(realm, fn_id);
-            JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
-        } else {
-            self.coerce_call_this(new_realm, this_val, is_arrow, is_strict)
-        };
-        let new_target = if is_construct {
-            callee
+            let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
+            let this_cell = if is_derived_constructor {
+                Some(self.alloc_this_cell(actual_this))
+            } else {
+                None
+            };
+            (actual_this, this_cell, callee)
         } else if is_arrow {
-            self.frames
-                .last()
-                .map(|f| f.new_target)
-                .unwrap_or(JsValue::UNDEFINED)
+            let (this_value, cell) = self.resolve_arrow_this(fn_id);
+            (this_value, cell, lexical_new_target)
         } else {
-            JsValue::UNDEFINED
+            let actual_this = self.coerce_call_this(new_realm, this_val, is_strict);
+            let this_cell = if is_derived_constructor {
+                Some(self.alloc_this_cell(actual_this))
+            } else {
+                None
+            };
+            (actual_this, this_cell, JsValue::UNDEFINED)
         };
         if is_generator {
             let _ = (new_max_regs, param_count, is_async);
@@ -5360,6 +5454,7 @@ impl Runtime {
             is_super_construct: false,
             module_ns: None,
             module_entry_initial: false,
+            this_cell,
         });
         Ok(None)
     }
@@ -5378,6 +5473,7 @@ impl Runtime {
         }
         let reg_base = self.frames[frame_idx].reg_base;
         let suspended_upvalues = self.suspend_upvalues_from(reg_base);
+        let this_val = self.frame_this_value(frame_idx);
         let popped = self.frames.pop().unwrap();
         let saved_regs = self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
         self.regs.truncate(popped.reg_base);
@@ -5389,7 +5485,9 @@ impl Runtime {
             resume_reg: resume_reg as usize,
             resume_mode_reg: None,
             regs: saved_regs,
-            this_val: popped.this_val,
+            this_val,
+            new_target: popped.new_target,
+            this_cell: popped.this_cell,
             upvalues: popped.upvalues,
             raw_args: popped.raw_args,
             promise: async_p,
@@ -5480,7 +5578,7 @@ impl Runtime {
                     self.regs[reg_base + a] = self.regs[reg_base + b];
                 }
                 OpCode::LoadThis => {
-                    self.regs[reg_base + a] = self.frames[frame_idx].this_val;
+                    self.regs[reg_base + a] = self.frame_this_value(frame_idx);
                 }
                 OpCode::LoadCallee => {
                     self.regs[reg_base + a] = self.frames[frame_idx].func_val;
@@ -5819,6 +5917,7 @@ impl Runtime {
                     try_vm!(realm, self.gc_safepoint());
                     let nested_proto_id =
                         self.heap.protos[proto_id as usize].nested_protos[inst.bx() as usize];
+                    let nested_is_arrow = self.heap.protos[nested_proto_id as usize].is_arrow;
                     let uv_descs = self.heap.protos[nested_proto_id as usize].upvalues.clone();
                     let mut uvs = Vec::with_capacity(uv_descs.len());
                     for desc in uv_descs {
@@ -5830,7 +5929,54 @@ impl Runtime {
                             uvs.push(uv);
                         }
                     }
+                    let arrow_capture = if nested_is_arrow {
+                        let def_this = self.frame_this_value(frame_idx);
+                        let def_cell = self.frames[frame_idx].this_cell;
+                        let def_new_target = self.frames[frame_idx].new_target;
+                        let (home_object, super_owner) =
+                            match self.frames[frame_idx].func_val.as_function() {
+                                Some(def_fid) => {
+                                    let def_proto_id = self.heap.functions.get(def_fid.0).proto_id;
+                                    let def_is_arrow =
+                                        self.heap.protos[def_proto_id as usize].is_arrow;
+                                    let func = self.heap.functions.get(def_fid.0);
+                                    let home = func.home_object;
+                                    let owner = if def_is_arrow {
+                                        func.lexical_super_owner
+                                    } else {
+                                        Some(def_fid)
+                                    };
+                                    (home, owner)
+                                }
+                                None => (None, None),
+                            };
+                        Some((def_this, def_cell, def_new_target, home_object, super_owner))
+                    } else {
+                        None
+                    };
                     let fn_id = self.heap.alloc_function(nested_proto_id, uvs, realm);
+                    if let Some((def_this, def_cell, def_new_target, home_object, super_owner)) =
+                        arrow_capture
+                    {
+                        let lexical_this = match def_cell {
+                            Some(cell) => LexicalThis::Cell(cell),
+                            None => LexicalThis::Value(def_this),
+                        };
+                        {
+                            let func = self.heap.functions.get_mut(fn_id.0);
+                            func.home_object = home_object;
+                            func.lexical_this = Some(lexical_this);
+                            func.lexical_new_target = def_new_target;
+                            func.lexical_super_owner = super_owner;
+                        }
+                        self.heap.write_barrier(def_new_target);
+                        if let LexicalThis::Value(v) = lexical_this {
+                            self.heap.write_barrier(v);
+                        }
+                        if let Some(home) = home_object {
+                            self.heap.write_barrier(JsValue::from_object(home));
+                        }
+                    }
                     self.regs[reg_base + a] = JsValue::from_function(fn_id);
                 }
                 OpCode::Add => {
@@ -6945,6 +7091,16 @@ impl Runtime {
                         }
                     }
                 }
+                OpCode::SetHomeObject => {
+                    let fn_val = self.regs[reg_base + a];
+                    let target_val = self.regs[reg_base + inst.b() as usize];
+                    if let Some(fid) = fn_val.as_function() {
+                        if let Some(obj_id) = self.ensure_define_target(realm, target_val) {
+                            self.heap.functions.get_mut(fid.0).home_object = Some(obj_id);
+                            self.heap.write_barrier(JsValue::from_object(obj_id));
+                        }
+                    }
+                }
                 OpCode::GetSuperProp => {
                     let key_val = self.regs[reg_base + inst.b() as usize];
                     let key = self.value_to_prop_key(key_val);
@@ -6956,8 +7112,12 @@ impl Runtime {
                         let s = self.heap.objects.get(h.0).shape;
                         self.heap.shapes.get(s).prototype
                     });
+                    let receiver = self.frame_this_value(frame_idx);
                     let val = if let Some(sp) = super_proto {
-                        try_vm!(realm, self.get_object_prop_with_getter(realm, sp, key))
+                        try_vm!(
+                            realm,
+                            self.get_object_prop_with_receiver(realm, sp, receiver, key)
+                        )
                     } else {
                         JsValue::UNDEFINED
                     };
@@ -6971,9 +7131,17 @@ impl Runtime {
                         .map(|aid| self.heap.arrays.get(aid.0).elements.clone())
                         .unwrap_or_default();
                     let cur_fn = self.frames[frame_idx].func_val;
-                    let this_val = self.frames[frame_idx].this_val;
+                    let this_val = self.frame_this_value(frame_idx);
                     let caller_new_target = self.frames[frame_idx].new_target;
-                    let super_ctor = cur_fn.as_function().and_then(|fid| {
+                    let owner_fid = cur_fn.as_function().and_then(|fid| {
+                        let proto_id = self.heap.functions.get(fid.0).proto_id;
+                        if self.heap.protos[proto_id as usize].is_arrow {
+                            self.heap.functions.get(fid.0).lexical_super_owner
+                        } else {
+                            Some(fid)
+                        }
+                    });
+                    let super_ctor = owner_fid.and_then(|fid| {
                         let backing = self.heap.functions.get(fid.0).backing_object?;
                         let s = self.heap.objects.get(backing.0).shape;
                         let super_back = self.heap.shapes.get(s).prototype?;
@@ -7004,11 +7172,11 @@ impl Runtime {
                                         self.heap
                                             .set_object_prototype(ret_obj, Some(derived_proto));
                                     }
-                                    self.frames[frame_idx].this_val = ret;
+                                    self.set_frame_this(frame_idx, ret);
                                 } else if ret.is_array() || ret.is_function() {
-                                    self.frames[frame_idx].this_val = ret;
+                                    self.set_frame_this(frame_idx, ret);
                                 }
-                                self.regs[reg_base + a] = self.frames[frame_idx].this_val;
+                                self.regs[reg_base + a] = self.frame_this_value(frame_idx);
                             }
                             None => {
                                 let last = self.frames.len() - 1;
@@ -7196,6 +7364,7 @@ impl Runtime {
                 OpCode::Return => {
                     let mut ret_val = self.regs[reg_base + a];
                     self.close_upvalues_from(reg_base);
+                    let popped_this = self.frame_this_value(frame_idx);
                     let popped = self.frames.pop().unwrap();
                     self.regs.truncate(popped.reg_base);
                     if let Some(gen_id) = popped.active_generator {
@@ -7217,14 +7386,14 @@ impl Runtime {
                         && !ret_val.is_array()
                         && !ret_val.is_function()
                     {
-                        ret_val = popped.this_val;
+                        ret_val = popped_this;
                     }
                     if popped.is_top || self.frames.len() <= base_depth {
                         return Ok(ret_val);
                     }
                     if popped.is_super_construct {
                         let caller_idx = self.frames.len() - 1;
-                        self.frames[caller_idx].this_val = ret_val;
+                        self.set_frame_this(caller_idx, ret_val);
                     }
                     self.regs[popped.ret_reg] = ret_val;
                 }
@@ -7257,6 +7426,7 @@ impl Runtime {
                     if self.generator_is_async(gen_id) {
                         if op == OpCode::YieldStar {
                             let suspended_upvalues = self.suspend_upvalues_from(reg_base);
+                            let this_val = self.frame_this_value(frame_idx);
                             let popped = self.frames.pop().unwrap();
                             let saved_regs = self.regs
                                 [popped.reg_base..popped.reg_base + popped.max_regs]
@@ -7278,7 +7448,7 @@ impl Runtime {
                                 gen.resume_reg = a;
                                 gen.resume_mode_reg = mode_reg;
                                 gen.regs = saved_regs;
-                                gen.this_val = popped.this_val;
+                                gen.this_val = this_val;
                                 gen.upvalues = popped.upvalues;
                                 gen.raw_args = popped.raw_args;
                                 gen.suspended_upvalues = suspended_upvalues;
@@ -7303,6 +7473,7 @@ impl Runtime {
                             let target_root = self.push_root(JsValue::from_object(target_p));
                             self.push_root(JsValue::from_object(gen_id));
                             let suspended_upvalues = self.suspend_upvalues_from(reg_base);
+                            let this_val = self.frame_this_value(frame_idx);
                             let popped = self.frames.pop().unwrap();
                             let saved_regs = self.regs
                                 [popped.reg_base..popped.reg_base + popped.max_regs]
@@ -7316,7 +7487,9 @@ impl Runtime {
                                 resume_reg: a,
                                 resume_mode_reg: mode_reg,
                                 regs: saved_regs,
-                                this_val: popped.this_val,
+                                this_val,
+                                new_target: popped.new_target,
+                                this_cell: popped.this_cell,
                                 upvalues: popped.upvalues,
                                 raw_args: popped.raw_args,
                                 promise: None,
@@ -7338,6 +7511,7 @@ impl Runtime {
                         }
                     } else {
                         let suspended_upvalues = self.suspend_upvalues_from(reg_base);
+                        let this_val = self.frame_this_value(frame_idx);
                         let popped = self.frames.pop().unwrap();
                         let saved_regs =
                             self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
@@ -7349,7 +7523,7 @@ impl Runtime {
                             gen.resume_reg = a;
                             gen.resume_mode_reg = mode_reg;
                             gen.regs = saved_regs;
-                            gen.this_val = popped.this_val;
+                            gen.this_val = this_val;
                             gen.upvalues = popped.upvalues;
                             gen.raw_args = popped.raw_args;
                             gen.suspended_upvalues = suspended_upvalues;

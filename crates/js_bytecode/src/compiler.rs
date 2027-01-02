@@ -166,6 +166,10 @@ struct FnCompiler {
     is_strict: bool,
     is_method: bool,
     is_class_constructor: bool,
+    is_derived_constructor: bool,
+    /// True inside class field initializers and static blocks, where
+    /// `new.target` evaluates to `undefined` and arrows inherit that.
+    new_target_is_undefined: bool,
     is_script: bool,
     is_module: bool,
     arguments_slot: Option<u16>,
@@ -429,6 +433,8 @@ impl FnCompiler {
             is_strict: false,
             is_method: false,
             is_class_constructor: false,
+            is_derived_constructor: false,
+            new_target_is_undefined: false,
             is_script: false,
             is_module: false,
             arguments_slot: None,
@@ -2969,7 +2975,7 @@ impl FnCompiler {
         arena: &AstArena,
         builder: &mut ChunkBuilder,
     ) -> Result<u32, CompileError> {
-        self.compile_function_proto_with_fields(data, &[], &[], arena, builder, false)
+        self.compile_function_proto_with_fields(data, &[], &[], arena, builder, false, false)
     }
 
     fn compile_function_proto_expr(
@@ -2978,7 +2984,7 @@ impl FnCompiler {
         arena: &AstArena,
         builder: &mut ChunkBuilder,
     ) -> Result<u32, CompileError> {
-        self.compile_function_proto_with_fields(data, &[], &[], arena, builder, true)
+        self.compile_function_proto_with_fields(data, &[], &[], arena, builder, true, false)
     }
 
     fn emit_class_fields(
@@ -2994,9 +3000,13 @@ impl FnCompiler {
         let saved = self.next_reg;
         let val_reg = self.alloc_temp(fields[0].span)?;
         let key_reg = self.alloc_temp(fields[0].span)?;
+        let outer_new_target_is_undefined = self.new_target_is_undefined;
         for field in fields {
             if let Some(init) = field.init {
-                self.compile_expr(init, val_reg, arena, builder)?;
+                self.new_target_is_undefined = true;
+                let init_result = self.compile_expr(init, val_reg, arena, builder);
+                self.new_target_is_undefined = outer_new_target_is_undefined;
+                init_result?;
                 if let PropKeyKind::Atom(atom) = &field.key {
                     if is_anonymous_function_definition(arena, init) {
                         self.emit_set_function_name(val_reg, *atom, field.span)?;
@@ -3035,6 +3045,7 @@ impl FnCompiler {
         arena: &AstArena,
         builder: &mut ChunkBuilder,
         is_named_expression: bool,
+        is_derived_constructor: bool,
     ) -> Result<u32, CompileError> {
         let fixed_params = data.params.iter().filter(|p| !p.is_rest).count();
         let function_length = data
@@ -3048,6 +3059,7 @@ impl FnCompiler {
                 span: data.span,
             });
         }
+        let parent_new_target_is_undefined = self.new_target_is_undefined;
         let parent = std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
         let mut child = FnCompiler::new(
             data.name,
@@ -3060,6 +3072,8 @@ impl FnCompiler {
         child.is_strict = data.is_strict;
         child.is_method = data.is_method;
         child.is_class_constructor = data.is_class_constructor;
+        child.is_derived_constructor = is_derived_constructor;
+        child.new_target_is_undefined = data.is_arrow && parent_new_target_is_undefined;
         child.function_length = function_length as u8;
         child.pending_super_fields = pending_super_fields.to_vec();
         child.with_scopes = child.capture_enclosing_with_scopes(data.span)?;
@@ -3278,6 +3292,7 @@ impl FnCompiler {
                     arena,
                     builder,
                     false,
+                    true,
                 )?
             } else {
                 self.compile_function_proto_with_fields(
@@ -3286,6 +3301,7 @@ impl FnCompiler {
                     &[],
                     arena,
                     builder,
+                    false,
                     false,
                 )?
             };
@@ -3297,6 +3313,7 @@ impl FnCompiler {
             let mut default_ctor = FnCompiler::new(data.name, 0, false, false, false, Some(parent));
             default_ctor.is_strict = true;
             default_ctor.is_class_constructor = true;
+            default_ctor.is_derived_constructor = data.super_class.is_some();
             let res = (|| -> Result<(), CompileError> {
                 if data.super_class.is_some() {
                     let args_reg = default_ctor.alloc_temp(data.span)?;
@@ -3347,6 +3364,12 @@ impl FnCompiler {
         let ic = self.alloc_ic_slot(data.span)?;
         self.emit(Instruction::abc(OpCode::GetProp, proto_reg, ctor_reg, 0));
         self.emit(Instruction::prop_extra(proto_atom, ic));
+        self.emit(Instruction::abc(
+            OpCode::SetHomeObject,
+            ctor_reg,
+            proto_reg,
+            0,
+        ));
 
         let key_reg = self.alloc_temp(data.span)?;
         let fn_reg = self.alloc_temp(data.span)?;
@@ -3400,6 +3423,7 @@ impl FnCompiler {
             let mut static_init = FnCompiler::new(None, 0, false, false, false, Some(parent));
             static_init.is_strict = true;
             static_init.is_method = true;
+            static_init.new_target_is_undefined = true;
             let res = (|| -> Result<(), CompileError> {
                 let this_reg = static_init.alloc_temp(data.span)?;
                 static_init.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
@@ -3444,6 +3468,12 @@ impl FnCompiler {
             self.emit(Instruction::abc(OpCode::Move, call_base, ctor_reg, 0));
             self.emit(Instruction::abx(OpCode::Closure, call_base + 1, idx));
             self.emit(Instruction::abc(
+                OpCode::SetHomeObject,
+                call_base + 1,
+                ctor_reg,
+                0,
+            ));
+            self.emit(Instruction::abc(
                 OpCode::CallMethod,
                 call_dst,
                 call_base + 1,
@@ -3477,6 +3507,7 @@ impl FnCompiler {
             is_strict: self.is_strict,
             is_method: self.is_method,
             is_class_constructor: self.is_class_constructor,
+            is_derived_constructor: self.is_derived_constructor,
             code: self.code,
             constants: self.constants,
             upvalues: self.upvalues,
@@ -4969,7 +5000,11 @@ impl FnCompiler {
                 self.next_reg = saved;
             }
             ExprKind::NewTarget => {
-                self.emit(Instruction::abx(OpCode::LoadNewTarget, dst, 0));
+                if self.new_target_is_undefined {
+                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                } else {
+                    self.emit(Instruction::abx(OpCode::LoadNewTarget, dst, 0));
+                }
             }
             ExprKind::ImportMeta => {
                 self.emit(Instruction::abx(OpCode::LoadImportMeta, dst, 0));

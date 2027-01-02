@@ -1263,7 +1263,7 @@ impl<'a> Parser<'a> {
                 self.in_class_initializer = true;
                 self.allow_super = true;
                 self.allow_super_call = false;
-                self.new_target_allowed = false;
+                self.new_target_allowed = true;
                 let block = self.parse_block();
                 self.in_function = saved_in_function;
                 self.in_async = saved_in_async;
@@ -1357,7 +1357,7 @@ impl<'a> Parser<'a> {
                     self.in_class_initializer = true;
                     self.allow_super = true;
                     self.allow_super_call = false;
-                    self.new_target_allowed = false;
+                    self.new_target_allowed = true;
                     let init = self.parse_assignment();
                     self.in_function = saved_in_function;
                     self.in_async = saved_in_async;
@@ -4686,7 +4686,6 @@ mod tests {
             "export * as ns from \"a\"; export const ns = 1;",
             "new.target;",
             "const f = () => new.target;",
-            "class C { x = new.target; }",
         ] {
             let _ = parse_module_err(src);
         }

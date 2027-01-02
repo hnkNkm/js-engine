@@ -194,6 +194,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::CallIteratorNext
             | OpCode::IteratorClose
             | OpCode::SetClassProto
+            | OpCode::SetHomeObject
             | OpCode::GetSuperProp
             | OpCode::SuperConstruct
             | OpCode::Await
