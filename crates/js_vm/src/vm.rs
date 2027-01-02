@@ -6323,22 +6323,34 @@ impl Runtime {
                 OpCode::CopyProps => {
                     let dst_val = self.regs[reg_base + a];
                     let src_val = self.regs[reg_base + inst.b() as usize];
-                    if let (Some(dst_id), Some(host_id)) =
-                        (dst_val.as_object(), src_val.as_host_object())
-                    {
-                        let root_mark = self.push_root(src_val);
+                    if let Some(dst_id) = dst_val.as_object() {
+                        let root_mark = self.roots.len();
+                        self.push_root(dst_val);
+                        self.push_root(src_val);
                         let res = (|| -> Result<(), VmError> {
-                            let keys = self.host_enumerable_own_keys(realm, host_id, true)?;
-                            for key in keys {
-                                let item_mark = self.roots.len();
-                                if let PropKey::Symbol(sym) = key {
-                                    self.push_root(JsValue::from_symbol(sym));
+                            if src_val.is_nullish() {
+                                return Ok(());
+                            }
+                            let keys = crate::builtins::proxy_reflect::own_property_keys(
+                                self, realm, src_val,
+                            )?;
+                            for &k in &keys {
+                                self.push_root(k);
+                            }
+                            for k in keys {
+                                let key = self.value_to_prop_key(k);
+                                let Some(desc) = crate::builtins::proxy_reflect::target_own_desc(
+                                    self, realm, src_val, key,
+                                )?
+                                else {
+                                    continue;
+                                };
+                                if !desc.enumerable {
+                                    continue;
                                 }
-                                let v = self.host_get_prop(realm, host_id, key)?;
+                                let v = self.get_value_prop_with_getter_key(realm, src_val, key)?;
                                 self.push_root(v);
-                                let set = self.heap.set_own_property_key(dst_id, key, v);
-                                self.pop_roots(item_mark);
-                                if !set {
+                                if !self.heap.set_own_property_key(dst_id, key, v) {
                                     return Err(VmError::TypeError(
                                         "Cannot assign property while spreading".into(),
                                     ));
@@ -6348,104 +6360,13 @@ impl Runtime {
                         })();
                         self.pop_roots(root_mark);
                         try_vm!(realm, res);
-                    } else if let (Some(dst_id), Some(src_id)) =
-                        (dst_val.as_object(), src_val.as_object())
-                    {
-                        let atoms = self.heap.own_enumerable_atoms(src_id);
-                        for atom in atoms {
-                            if self.atoms.get(atom).starts_with('\0') {
-                                continue;
-                            }
-                            let v = try_vm!(
-                                realm,
-                                self.get_object_prop_with_getter(realm, src_id, atom.into())
-                            );
-                            self.heap.set_own_property(dst_id, atom, v);
-                        }
-                    } else if let (Some(dst_id), Some(arr_id)) =
-                        (dst_val.as_object(), src_val.as_array())
-                    {
-                        let elements = self.heap.arrays.get(arr_id.0).elements.clone();
-                        for (i, v) in elements.into_iter().enumerate() {
-                            let key = self.atoms.intern(&i.to_string());
-                            self.heap.set_own_property(dst_id, key, v);
-                        }
-                    } else if let (Some(dst_id), true) = (dst_val.as_object(), src_val.is_string())
-                    {
-                        let s = self.format_value(src_val);
-                        let units: Vec<u16> = s.encode_utf16().collect();
-                        for (i, unit) in units.into_iter().enumerate() {
-                            let ch = String::from_utf16_lossy(&[unit]);
-                            let v = self.alloc_string_value(&ch);
-                            let key = self.atoms.intern(&i.to_string());
-                            self.heap.set_own_property(dst_id, key, v);
-                        }
                     }
                 }
                 OpCode::ForInKeys => {
                     try_vm!(realm, self.gc_safepoint());
                     let obj_val = self.regs[reg_base + inst.b() as usize];
-                    let mut keys = Vec::new();
-                    let root_mark = self.push_root(obj_val);
-                    if let Some(obj_id) = obj_val.as_object() {
-                        let atoms = self.heap.all_enumerable_atoms(obj_id);
-                        for atom in atoms {
-                            let s = self.atoms.get(atom);
-                            if s.starts_with('\0') {
-                                continue;
-                            }
-                            let s = s.to_string();
-                            let k = self.alloc_string_value(&s);
-                            self.push_root(k);
-                            keys.push(k);
-                        }
-                    } else if let Some(host_id) = obj_val.as_host_object() {
-                        let res = (|| -> Result<(), VmError> {
-                            let own_keys = self.host_enumerable_own_keys(realm, host_id, false)?;
-                            let mut seen: Vec<AtomId> = Vec::new();
-                            for key in own_keys {
-                                if let PropKey::Atom(atom) = key {
-                                    if seen.contains(&atom) {
-                                        continue;
-                                    }
-                                    seen.push(atom);
-                                    let s = self.atoms.get(atom).to_string();
-                                    let k = self.alloc_string_value(&s);
-                                    self.push_root(k);
-                                    keys.push(k);
-                                }
-                            }
-                            if let Some(proto_id) = self.host_prototype(realm, host_id) {
-                                for atom in self.heap.all_enumerable_atoms(proto_id) {
-                                    if self.atoms.get(atom).starts_with('\0')
-                                        || seen.contains(&atom)
-                                    {
-                                        continue;
-                                    }
-                                    seen.push(atom);
-                                    let s = self.atoms.get(atom).to_string();
-                                    let k = self.alloc_string_value(&s);
-                                    self.push_root(k);
-                                    keys.push(k);
-                                }
-                            }
-                            Ok(())
-                        })();
-                        if let Err(err) = res {
-                            self.pop_roots(root_mark);
-                            try_vm!(realm, Err(err));
-                        }
-                    } else if let Some(arr_id) = obj_val.as_array() {
-                        let len = self.heap.arrays.get(arr_id.0).elements.len();
-                        for i in 0..len {
-                            let s = i.to_string();
-                            let k = self.alloc_string_value(&s);
-                            self.push_root(k);
-                            keys.push(k);
-                        }
-                    }
+                    let keys = try_vm!(realm, self.for_in_keys(realm, obj_val));
                     self.regs[reg_base + a] = JsValue::from_array(self.heap.alloc_array(keys));
-                    self.pop_roots(root_mark);
                 }
                 OpCode::RestArgs => {
                     try_vm!(realm, self.gc_safepoint());
@@ -7749,6 +7670,78 @@ impl Runtime {
             PropKey::Atom(AtomId::LENGTH) => !func.length_deleted,
             _ => false,
         }
+    }
+
+    fn for_in_prototype(&mut self, realm: RealmId, value: JsValue) -> Result<JsValue, VmError> {
+        let r = &self.realms[realm.0 as usize];
+        if let Some(arr_id) = value.as_array() {
+            if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+                let shape = self.heap.objects.get(props.0).shape;
+                if let Some(proto) = self.heap.shapes.get(shape).prototype {
+                    return Ok(JsValue::from_object(proto));
+                }
+            }
+            return Ok(JsValue::from_object(r.array_proto));
+        }
+        if value.is_string() {
+            return Ok(JsValue::from_object(r.string_proto));
+        }
+        if value.is_number() {
+            return Ok(JsValue::from_object(r.number_proto));
+        }
+        if value.is_bool() {
+            return Ok(JsValue::from_object(r.boolean_proto));
+        }
+        if value.is_symbol() {
+            return Ok(JsValue::from_object(r.symbol_proto));
+        }
+        if value.is_bigint() {
+            return Ok(JsValue::from_object(r.bigint_proto));
+        }
+        crate::builtins::proxy_reflect::target_get_prototype(self, realm, value)
+    }
+
+    pub(crate) fn for_in_keys(
+        &mut self,
+        realm: RealmId,
+        start: JsValue,
+    ) -> Result<Vec<JsValue>, VmError> {
+        let root_mark = self.roots.len();
+        self.push_root(start);
+        let result = (|| -> Result<Vec<JsValue>, VmError> {
+            let mut keys = Vec::new();
+            let mut seen: Vec<PropKey> = Vec::new();
+            let mut current = start;
+            let mut depth = 0usize;
+            while !current.is_nullish() && depth < 1024 {
+                depth += 1;
+                self.push_root(current);
+                let own_keys =
+                    crate::builtins::proxy_reflect::own_property_keys(self, realm, current)?;
+                for &k in &own_keys {
+                    self.push_root(k);
+                }
+                for k in own_keys {
+                    if k.is_symbol() {
+                        continue;
+                    }
+                    let pk = self.value_to_prop_key(k);
+                    if seen.contains(&pk) {
+                        continue;
+                    }
+                    seen.push(pk);
+                    let desc =
+                        crate::builtins::proxy_reflect::target_own_desc(self, realm, current, pk)?;
+                    if desc.is_some_and(|desc| desc.enumerable) {
+                        keys.push(k);
+                    }
+                }
+                current = self.for_in_prototype(realm, current)?;
+            }
+            Ok(keys)
+        })();
+        self.pop_roots(root_mark);
+        result
     }
 
     /// Implements `key in val` (and shared property-existence lookups) across

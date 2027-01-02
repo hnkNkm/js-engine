@@ -737,7 +737,7 @@ fn function_prototype_value(rt: &Runtime, realm: RealmId, backing: Option<Object
     JsValue::from_object(fn_proto)
 }
 
-fn target_get_prototype(
+pub(crate) fn target_get_prototype(
     rt: &mut Runtime,
     realm: RealmId,
     target: JsValue,
