@@ -1,6 +1,6 @@
 use js_common::AtomId;
 
-use crate::arena::RealmId;
+use crate::arena::{BigIntId, RealmId};
 use crate::builtins::{define_method, define_method_atom};
 use crate::embedder::VmError;
 use crate::shape::PropertyFlags;
@@ -19,7 +19,11 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, num_proto, "toFixed", num_to_fixed);
     define_method(rt, num_proto, "toExponential", num_to_exponential);
     define_method(rt, num_proto, "toPrecision", num_to_precision);
-    let num_ctor = rt.heap.register_native_ctor(AtomId::NUMBER, ctor_number);
+    define_method(rt, num_proto, "toLocaleString", num_to_locale_string);
+    rt.set_primitive_wrapper_value(num_proto, JsValue::from_int32(0));
+    let number_name = rt.atoms.intern("Number");
+    let num_ctor = rt.heap.register_native_ctor(number_name, ctor_number);
+    rt.heap.set_native_fn_length(num_ctor, 1);
     let num_val = JsValue::from_native_fn(num_ctor);
     let num_backing = rt.heap.ensure_native_backing_object(num_ctor, obj_proto);
     rt.heap.set_own_property_with_flags(
@@ -27,6 +31,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         AtomId::PROTOTYPE.into(),
         JsValue::from_object(num_proto),
         PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        num_proto,
+        AtomId::CONSTRUCTOR.into(),
+        num_val,
+        PropertyFlags::BUILTIN_METHOD,
     );
     define_method(rt, num_backing, "isNaN", num_is_nan);
     define_method(rt, num_backing, "isFinite", num_is_finite);
@@ -58,13 +68,15 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::NAN,
         PropertyFlags::NON_ENUM_CONST,
     );
-    let number_name = rt.atoms.intern("Number");
     rt.set_global(realm, number_name, num_val);
 
     // Boolean
     define_method(rt, bool_proto, "toString", bool_to_string);
     define_method(rt, bool_proto, "valueOf", bool_value_of);
-    let bool_ctor = rt.heap.register_native_ctor(AtomId::BOOLEAN, ctor_boolean);
+    rt.set_primitive_wrapper_value(bool_proto, JsValue::FALSE);
+    let boolean_name = rt.atoms.intern("Boolean");
+    let bool_ctor = rt.heap.register_native_ctor(boolean_name, ctor_boolean);
+    rt.heap.set_native_fn_length(bool_ctor, 1);
     let bool_val = JsValue::from_native_fn(bool_ctor);
     let bool_backing = rt.heap.ensure_native_backing_object(bool_ctor, obj_proto);
     rt.heap.set_own_property_with_flags(
@@ -73,7 +85,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_object(bool_proto),
         PropertyFlags::NON_ENUM_CONST,
     );
-    let boolean_name = rt.atoms.intern("Boolean");
+    rt.heap.set_own_property_with_flags(
+        bool_proto,
+        AtomId::CONSTRUCTOR.into(),
+        bool_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
     rt.set_global(realm, boolean_name, bool_val);
 
     // Globals: parseInt, parseFloat, isNaN, isFinite
@@ -201,9 +218,107 @@ pub fn to_number_strict(rt: &Runtime, v: JsValue) -> f64 {
         let s = rt.format_value(v);
         let t = s.trim();
         parse_js_numeric_string(t)
+    } else if let Some(obj_id) = v.as_object() {
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if let Some(n) = prim.as_number() {
+                return n;
+            }
+            if let Some(b) = prim.as_bool() {
+                return if b { 1.0 } else { 0.0 };
+            }
+        }
+        v.to_number_lossy()
     } else {
         v.to_number_lossy()
     }
+}
+
+fn bigint_value_to_f64(rt: &Runtime, id: BigIntId) -> f64 {
+    let bi = rt.heap.bigints.get(id.0);
+    let negative = bi.is_negative();
+    match bi.to_string_radix(10) {
+        Ok(text) => text.parse::<f64>().unwrap_or(if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }),
+        Err(_) => {
+            if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }
+    }
+}
+
+fn number_constructor_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    first: Option<JsValue>,
+) -> Result<f64, VmError> {
+    let Some(first) = first else {
+        return Ok(0.0);
+    };
+    let prim = if Runtime::is_object_like(first) {
+        rt.to_primitive(realm, first, "number")?
+    } else {
+        first
+    };
+    if prim.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a number".into(),
+        ));
+    }
+    if let Some(id) = prim.as_bigint() {
+        return Ok(bigint_value_to_f64(rt, id));
+    }
+    if let Some(n) = prim.as_number() {
+        return Ok(n);
+    }
+    if prim.is_string() {
+        let s = rt.format_value(prim);
+        return Ok(parse_js_numeric_string(s.trim()));
+    }
+    if let Some(b) = prim.as_bool() {
+        return Ok(if b { 1.0 } else { 0.0 });
+    }
+    if prim.is_null() {
+        return Ok(0.0);
+    }
+    Ok(f64::NAN)
+}
+
+fn number_receiver(rt: &Runtime, this: JsValue, method: &str) -> Result<f64, VmError> {
+    if let Some(n) = this.as_number() {
+        return Ok(n);
+    }
+    if let Some(obj_id) = this.as_object() {
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if let Some(n) = prim.as_number() {
+                return Ok(n);
+            }
+        }
+    }
+    Err(VmError::TypeError(format!(
+        "Number.prototype.{method} requires that 'this' be a Number"
+    )))
+}
+
+fn boolean_receiver(rt: &Runtime, this: JsValue, method: &str) -> Result<bool, VmError> {
+    if let Some(b) = this.as_bool() {
+        return Ok(b);
+    }
+    if let Some(obj_id) = this.as_object() {
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if let Some(b) = prim.as_bool() {
+                return Ok(b);
+            }
+        }
+    }
+    Err(VmError::TypeError(format!(
+        "Boolean.prototype.{method} requires that 'this' be a Boolean"
+    )))
 }
 
 fn ctor_number(
@@ -212,38 +327,40 @@ fn ctor_number(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let Some(&first) = args.first() else {
-        return Ok(JsValue::from_int32(0));
-    };
-    let prim = if first.is_object() {
-        rt.to_primitive(realm, first, "number")?
+    let n = number_constructor_value(rt, realm, args.first().copied())?;
+    let value = JsValue::from_number(n);
+    if rt.is_native_construct_call() {
+        let proto = rt.realms[realm.0 as usize].number_proto;
+        Ok(rt.alloc_primitive_wrapper(realm, proto, value))
     } else {
-        first
-    };
-    Ok(JsValue::from_number(to_number_strict(rt, prim)))
+        Ok(value)
+    }
 }
 
 fn ctor_boolean(
     rt: &mut Runtime,
-    _r: RealmId,
+    realm: RealmId,
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let b = args.first().map(|&v| rt.is_truthy(v)).unwrap_or(false);
-    Ok(JsValue::from_bool(b))
+    let value = JsValue::from_bool(b);
+    if rt.is_native_construct_call() {
+        let proto = rt.realms[realm.0 as usize].boolean_proto;
+        Ok(rt.alloc_primitive_wrapper(realm, proto, value))
+    } else {
+        Ok(value)
+    }
 }
 
 fn bool_to_string(
-    _rt: &mut Runtime,
+    rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = if this.as_bool().unwrap_or(false) {
-        "true"
-    } else {
-        "false"
-    };
+    let b = boolean_receiver(rt, this, "toString")?;
+    let s = if b { "true" } else { "false" };
     Ok(JsValue::try_from_inline_ascii(s).unwrap())
 }
 
@@ -253,22 +370,8 @@ fn bool_value_of(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if this.as_bool().is_some() {
-        Ok(this)
-    } else if let Some(obj_id) = this.as_object() {
-        if let Some(v) = rt.primitive_wrapper_value(obj_id) {
-            if v.as_bool().is_some() {
-                return Ok(v);
-            }
-        }
-        Err(VmError::TypeError(
-            "Boolean.prototype.valueOf called on non-boolean".into(),
-        ))
-    } else {
-        Err(VmError::TypeError(
-            "Boolean.prototype.valueOf called on non-boolean".into(),
-        ))
-    }
+    let b = boolean_receiver(rt, this, "valueOf")?;
+    Ok(JsValue::from_bool(b))
 }
 
 fn num_value_of(
@@ -277,22 +380,8 @@ fn num_value_of(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if this.is_number() {
-        Ok(this)
-    } else if let Some(obj_id) = this.as_object() {
-        if let Some(v) = rt.primitive_wrapper_value(obj_id) {
-            if v.is_number() {
-                return Ok(v);
-            }
-        }
-        Err(VmError::TypeError(
-            "Number.prototype.valueOf called on non-number".into(),
-        ))
-    } else {
-        Err(VmError::TypeError(
-            "Number.prototype.valueOf called on non-number".into(),
-        ))
-    }
+    let n = number_receiver(rt, this, "valueOf")?;
+    Ok(JsValue::from_number(n))
 }
 
 fn num_to_string(
@@ -301,7 +390,7 @@ fn num_to_string(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let n = to_number_strict(rt, this);
+    let n = number_receiver(rt, this, "toString")?;
     let radix = args
         .first()
         .filter(|v| !v.is_undefined())
@@ -341,7 +430,7 @@ fn num_to_fixed(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let n = to_number_strict(rt, this);
+    let n = number_receiver(rt, this, "toFixed")?;
     let digits = args
         .first()
         .map(|v| v.to_number_lossy() as i32)
@@ -387,7 +476,7 @@ fn num_to_exponential(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let n = to_number_strict(rt, this);
+    let n = number_receiver(rt, this, "toExponential")?;
     let digits = match args.first().copied() {
         None => None,
         Some(v) if v.is_undefined() => None,
@@ -411,7 +500,7 @@ fn num_to_precision(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let n = to_number_strict(rt, this);
+    let n = number_receiver(rt, this, "toPrecision")?;
     let Some(first) = args.first().copied().filter(|v| !v.is_undefined()) else {
         let s = rt.format_value(JsValue::from_number(n));
         return Ok(rt.alloc_string_value(&s));
@@ -443,6 +532,67 @@ fn num_to_precision(
         }
     };
     Ok(rt.alloc_string_value(&s))
+}
+
+fn num_to_locale_string(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let n = number_receiver(rt, this, "toLocaleString")?;
+    let s = format_locale_number(rt, n);
+    Ok(rt.alloc_string_value(&s))
+}
+
+fn format_locale_number(rt: &Runtime, n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".into();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "∞".into()
+        } else {
+            "-∞".into()
+        };
+    }
+    if n == 0.0 {
+        return if n.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
+    }
+    let negative = n.is_sign_negative();
+    let abs = n.abs();
+    let text = if abs >= 1e21 {
+        rt.format_value(JsValue::from_number(abs))
+    } else {
+        let rounded = format!("{abs:.3}");
+        let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+        trimmed.to_string()
+    };
+    let (integer, fraction) = match text.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (text.as_str(), None),
+    };
+    let mut grouped = String::new();
+    for (idx, ch) in integer.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    out.extend(grouped.chars().rev());
+    if let Some(fraction) = fraction {
+        out.push('.');
+        out.push_str(fraction);
+    }
+    out
 }
 
 fn num_is_safe_integer(

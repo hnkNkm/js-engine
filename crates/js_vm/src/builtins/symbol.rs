@@ -3,7 +3,7 @@ use js_common::AtomId;
 use crate::arena::{RealmId, SymbolId};
 use crate::builtins::define_method;
 use crate::embedder::VmError;
-use crate::shape::PropertyFlags;
+use crate::shape::{PropKey, PropertyFlags};
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -36,9 +36,22 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     };
 
     define_method(rt, sym_proto, "toString", proto_to_string);
-    rt.define_accessor_fns(sym_proto, "description", Some(proto_description), None);
+    define_method(rt, sym_proto, "valueOf", proto_value_of);
+    let description_atom = rt.atoms.intern("description");
+    let description_getter_name = rt.atoms.intern("get description");
+    let description_getter = rt
+        .heap
+        .register_native_fn(description_getter_name, proto_description);
+    rt.heap.define_accessor_with_flags(
+        sym_proto,
+        description_atom.into(),
+        Some(JsValue::from_native_fn(description_getter)),
+        None,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
 
-    let ctor_id = rt.heap.register_native_fn(AtomId::SYMBOL, ctor_symbol);
+    let sym_name = rt.atoms.intern("Symbol");
+    let ctor_id = rt.heap.register_native_fn(sym_name, ctor_symbol);
     let ctor_val = JsValue::from_native_fn(ctor_id);
     let backing = rt.heap.ensure_native_backing_object(ctor_id, obj_proto);
     rt.heap.set_own_property_with_flags(
@@ -46,6 +59,28 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         AtomId::PROTOTYPE.into(),
         JsValue::from_object(sym_proto),
         PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        sym_proto,
+        AtomId::CONSTRUCTOR.into(),
+        ctor_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    let symbol_tag = rt.alloc_string_value("Symbol");
+    rt.heap.set_own_property_with_flags(
+        sym_proto,
+        PropKey::Symbol(SymbolId::TO_STRING_TAG),
+        symbol_tag,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
+    let to_prim_name = rt.atoms.intern("[Symbol.toPrimitive]");
+    let to_prim_fn = rt.heap.register_native_fn(to_prim_name, proto_to_primitive);
+    rt.heap.set_native_fn_length(to_prim_fn, 1);
+    rt.heap.set_own_property_with_flags(
+        sym_proto,
+        PropKey::Symbol(SymbolId::TO_PRIMITIVE),
+        JsValue::from_native_fn(to_prim_fn),
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
     );
     rt.heap.set_own_property_with_flags(
         backing,
@@ -107,7 +142,6 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "for", static_for);
     define_method(rt, backing, "keyFor", static_key_for);
 
-    let sym_name = rt.atoms.intern("Symbol");
     rt.set_global(realm, sym_name, ctor_val);
 }
 
@@ -169,19 +203,51 @@ fn static_key_for(
     }
 }
 
+fn symbol_receiver(rt: &Runtime, this: JsValue, method: &str) -> Result<SymbolId, VmError> {
+    if let Some(sym) = this.as_symbol() {
+        return Ok(sym);
+    }
+    if let Some(obj_id) = this.as_object() {
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if let Some(sym) = prim.as_symbol() {
+                return Ok(sym);
+            }
+        }
+    }
+    Err(VmError::TypeError(format!(
+        "Symbol.prototype.{method} requires that 'this' be a Symbol"
+    )))
+}
+
 fn proto_to_string(
     rt: &mut Runtime,
     _realm: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if !this.is_symbol() {
-        return Err(VmError::TypeError(
-            "Symbol.prototype.toString requires a symbol".into(),
-        ));
-    }
-    let s = rt.format_value(this);
+    let sym = symbol_receiver(rt, this, "toString")?;
+    let s = rt.format_value(JsValue::from_symbol(sym));
     Ok(rt.alloc_string_value(&s))
+}
+
+fn proto_value_of(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let sym = symbol_receiver(rt, this, "valueOf")?;
+    Ok(JsValue::from_symbol(sym))
+}
+
+fn proto_to_primitive(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let sym = symbol_receiver(rt, this, "[Symbol.toPrimitive]")?;
+    Ok(JsValue::from_symbol(sym))
 }
 
 fn proto_description(
@@ -190,11 +256,7 @@ fn proto_description(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let Some(sym) = this.as_symbol() else {
-        return Err(VmError::TypeError(
-            "Symbol.prototype.description requires a symbol".into(),
-        ));
-    };
+    let sym = symbol_receiver(rt, this, "description")?;
     let desc = rt.heap.symbol_entry(sym).and_then(|e| e.description);
     match desc {
         Some(atom) => {

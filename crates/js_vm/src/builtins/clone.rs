@@ -448,6 +448,32 @@ fn clone_value(
     }
 
     if let Some(obj_id) = val.as_object() {
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if prim.is_symbol() {
+                return Err(data_clone_error("Symbol object could not be cloned"));
+            }
+            let new_val = if prim.is_number() {
+                let proto = rt.realms[realm.0 as usize].number_proto;
+                rt.alloc_primitive_wrapper(realm, proto, prim)
+            } else if prim.is_bool() {
+                let proto = rt.realms[realm.0 as usize].boolean_proto;
+                rt.alloc_primitive_wrapper(realm, proto, prim)
+            } else if prim.is_bigint() {
+                let proto = rt.realms[realm.0 as usize].bigint_proto;
+                rt.alloc_primitive_wrapper(realm, proto, prim)
+            } else {
+                return Err(data_clone_error("Object cannot be cloned"));
+            };
+            rt.push_root(new_val);
+            ctx.memo.insert(bits, new_val);
+            return Ok(new_val);
+        }
+        if let Some(s) = rt.string_wrapper_value(obj_id) {
+            let new_val = rt.construct_string_wrapper(realm, &[s])?;
+            rt.push_root(new_val);
+            ctx.memo.insert(bits, new_val);
+            return Ok(new_val);
+        }
         let ex = rt.heap.objects.get(obj_id.0).exotic;
         if ex != ObjectRecord::NO_EXOTIC {
             let kind = rt.heap.exotics.get(ex).clone();

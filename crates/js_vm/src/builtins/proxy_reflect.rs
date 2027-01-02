@@ -542,6 +542,11 @@ pub(crate) fn target_own_desc(
     target: JsValue,
     key: PropKey,
 ) -> Result<Option<PropDescriptor>, VmError> {
+    if let PropKey::Atom(atom) = key {
+        if rt.is_wrapper_internal_atom(atom) {
+            return Ok(None);
+        }
+    }
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
             let desc_val = proxy_get_own_property_descriptor(rt, realm, obj_id, key)?;
@@ -552,11 +557,6 @@ pub(crate) fn target_own_desc(
             return Ok(Some(complete_descriptor(&desc)));
         }
         if let Some(string_val) = rt.string_wrapper_value(obj_id) {
-            if let PropKey::Atom(atom) = key {
-                if rt.atoms.get(atom).starts_with('\0') {
-                    return Ok(None);
-                }
-            }
             if let Some(desc) = string_own_desc(rt, string_val, key) {
                 return Ok(Some(desc));
             }

@@ -4707,6 +4707,11 @@ impl Runtime {
         receiver: JsValue,
         key: PropKey,
     ) -> Result<JsValue, VmError> {
+        if let PropKey::Atom(atom) = key {
+            if self.is_wrapper_internal_atom(atom) {
+                return Ok(JsValue::UNDEFINED);
+            }
+        }
         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
             return crate::builtins::proxy_reflect::proxy_get(self, realm, obj_id, key, receiver);
         }
@@ -6030,6 +6035,14 @@ impl Runtime {
                     if Self::is_object_like(v) {
                         v = try_vm!(realm, self.to_primitive(realm, v, "number"));
                     }
+                    if v.is_symbol() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot convert a Symbol value to a number".into(),
+                            ))
+                        );
+                    }
                     if let Some(bi) = v.as_bigint() {
                         let neg = self.heap.bigints.get(bi.0).neg();
                         self.regs[reg_base + a] = self.alloc_bigint_value(neg);
@@ -6055,6 +6068,14 @@ impl Runtime {
                             realm,
                             Err(VmError::TypeError(
                                 "Cannot convert a BigInt value to a number".into(),
+                            ))
+                        );
+                    }
+                    if prim.is_symbol() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot convert a Symbol value to a number".into(),
                             ))
                         );
                     }
@@ -6248,15 +6269,21 @@ impl Runtime {
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     self.regs[reg_base + a] = JsValue::from_bool(!self.strict_eq(lhs, rhs));
                 }
-                OpCode::Eq => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
-                    self.regs[reg_base + a] = JsValue::from_bool(self.abstract_eq(lhs, rhs));
-                }
-                OpCode::NotEq => {
-                    let lhs = self.regs[reg_base + inst.b() as usize];
-                    let rhs = self.regs[reg_base + inst.c() as usize];
-                    self.regs[reg_base + a] = JsValue::from_bool(!self.abstract_eq(lhs, rhs));
+                OpCode::Eq | OpCode::NotEq => {
+                    let mut lhs = self.regs[reg_base + inst.b() as usize];
+                    let mut rhs = self.regs[reg_base + inst.c() as usize];
+                    let lhs_obj = Self::is_object_like(lhs);
+                    let rhs_obj = Self::is_object_like(rhs);
+                    if !lhs.is_nullish() && !rhs.is_nullish() {
+                        if lhs_obj && !rhs_obj {
+                            lhs = try_vm!(realm, self.to_primitive(realm, lhs, "default"));
+                        } else if rhs_obj && !lhs_obj {
+                            rhs = try_vm!(realm, self.to_primitive(realm, rhs, "default"));
+                        }
+                    }
+                    let eq = self.abstract_eq(lhs, rhs);
+                    self.regs[reg_base + a] =
+                        JsValue::from_bool(if op == OpCode::Eq { eq } else { !eq });
                 }
                 OpCode::Lt => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
@@ -8349,6 +8376,11 @@ impl Runtime {
         val: JsValue,
         key: PropKey,
     ) -> Result<bool, VmError> {
+        if let PropKey::Atom(atom) = key {
+            if self.is_wrapper_internal_atom(atom) {
+                return Ok(false);
+            }
+        }
         if let Some(obj_id) = val.as_object() {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
                 return crate::builtins::proxy_reflect::proxy_has(self, realm, obj_id, key);
@@ -9564,6 +9596,20 @@ impl Runtime {
             .map(|(value, _)| value)
     }
 
+    pub(crate) fn is_wrapper_internal_atom(&self, atom: AtomId) -> bool {
+        atom == self.primitive_object_atom || atom == self.string_object_atom
+    }
+
+    pub(crate) fn set_primitive_wrapper_value(&mut self, obj_id: ObjectId, value: JsValue) {
+        self.heap.write_barrier(value);
+        self.heap.set_own_property_with_flags(
+            obj_id,
+            self.primitive_object_atom.into(),
+            value,
+            PropertyFlags(0),
+        );
+    }
+
     pub(crate) fn alloc_primitive_wrapper(
         &mut self,
         _realm: RealmId,
@@ -9573,13 +9619,7 @@ impl Runtime {
         let _ = self.gc_safepoint();
         let obj = self.heap.alloc_object(Some(proto));
         let obj_val = JsValue::from_object(obj);
-        self.heap.write_barrier(value);
-        self.heap.set_own_property_with_flags(
-            obj,
-            self.primitive_object_atom.into(),
-            value,
-            PropertyFlags(0),
-        );
+        self.set_primitive_wrapper_value(obj, value);
         obj_val
     }
 
@@ -9894,6 +9934,9 @@ impl Runtime {
         } else if let Some(obj_id) = v.as_object() {
             if let Some(s) = self.string_wrapper_value(obj_id) {
                 return self.format_value(s);
+            }
+            if let Some(prim) = self.primitive_wrapper_value(obj_id) {
+                return self.format_value(prim);
             }
             let rec = self.heap.objects.get(obj_id.0);
             if rec.exotic != ObjectRecord::NO_EXOTIC {

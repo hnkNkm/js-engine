@@ -885,6 +885,28 @@ fn stringify_serialized(
         return Ok(Some(out));
     }
     if let Some(obj_id) = val.as_object() {
+        if let Some(s) = rt.string_wrapper_value(obj_id) {
+            let units = js_string_utf16(rt, s).unwrap_or_default();
+            let escaped = escape_json_string_utf16(rt, &mut state.work, &units)?;
+            return Ok(Some(Utf16Buf::from_str(&escaped)));
+        }
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            if let Some(n) = prim.as_number() {
+                return Ok(Some(if n.is_finite() {
+                    Utf16Buf::from_str(&rt.format_value(prim))
+                } else {
+                    Utf16Buf::from_str("null")
+                }));
+            }
+            if let Some(b) = prim.as_bool() {
+                return Ok(Some(Utf16Buf::from_str(if b { "true" } else { "false" })));
+            }
+            if prim.is_bigint() {
+                return Err(VmError::TypeError(
+                    "Do not know how to serialize a BigInt".into(),
+                ));
+            }
+        }
         let bits = val.raw_bits();
         if !state.visited.insert(bits) {
             return Err(VmError::TypeError(
