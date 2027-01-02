@@ -456,6 +456,246 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+#[derive(Default)]
+struct Utf16Buf(Vec<u16>);
+
+impl Utf16Buf {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn from_str(s: &str) -> Self {
+        Self(s.encode_utf16().collect())
+    }
+
+    fn push_str(&mut self, s: &str) {
+        self.0.extend(s.encode_utf16());
+    }
+
+    fn push(&mut self, ch: char) {
+        let mut buf = [0u16; 2];
+        self.0.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+
+    fn push_buf(&mut self, other: &Utf16Buf) {
+        self.0.extend_from_slice(&other.0);
+    }
+
+    fn push_indent(&mut self, gap: &Utf16Buf, depth: usize) {
+        for _ in 0..depth {
+            self.0.extend_from_slice(&gap.0);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn units(&self) -> &[u16] {
+        &self.0
+    }
+}
+
+enum JsonReplacer {
+    None,
+    Function(JsValue),
+    PropertyList(Vec<AtomId>),
+}
+
+struct StringifyState<'a> {
+    replacer: &'a JsonReplacer,
+    gap: &'a Utf16Buf,
+    visited: HashSet<u64>,
+    work: usize,
+}
+
+fn json_to_primitive(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+    hint: &str,
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = val.as_object() else {
+        return Ok(val);
+    };
+    let root = rt.push_root(val);
+    let result = (|| -> Result<JsValue, VmError> {
+        let to_prim = rt.get_object_prop_with_getter(
+            realm,
+            obj_id,
+            PropKey::Symbol(crate::arena::SymbolId::TO_PRIMITIVE),
+        )?;
+        if !to_prim.is_nullish() {
+            if !rt.is_callable_value(to_prim) {
+                return Err(VmError::TypeError("@@toPrimitive is not a function".into()));
+            }
+            let hint_val = rt.alloc_string_value(hint);
+            let mark = rt.push_root(hint_val);
+            let res = rt.call_value(realm, to_prim, val, &[hint_val]);
+            rt.pop_roots(mark);
+            let prim = res?;
+            if prim.is_object() || prim.is_array() || prim.is_function() {
+                return Err(VmError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return Ok(prim);
+        }
+        let order = if hint == "string" {
+            [AtomId::TO_STRING, AtomId::VALUE_OF]
+        } else {
+            [AtomId::VALUE_OF, AtomId::TO_STRING]
+        };
+        for m_atom in order {
+            let m = rt.get_object_prop_with_getter(realm, obj_id, m_atom.into())?;
+            if rt.is_callable_value(m) {
+                let mark = rt.push_root(m);
+                let res = rt.call_value(realm, m, val, &[]);
+                rt.pop_roots(mark);
+                let prim = res?;
+                if !prim.is_object() && !prim.is_array() && !prim.is_function() {
+                    return Ok(prim);
+                }
+            }
+        }
+        Err(VmError::TypeError(
+            "Cannot convert object to primitive value".into(),
+        ))
+    })();
+    rt.pop_roots(root);
+    result
+}
+
+fn json_to_string_spec(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+) -> Result<Vec<u16>, VmError> {
+    let prim = if val.as_object().is_some() || val.as_array().is_some() || val.is_function() {
+        json_to_primitive(rt, realm, val, "string")?
+    } else {
+        val
+    };
+    if prim.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    if prim.is_string() {
+        Ok(js_string_utf16(rt, prim).unwrap_or_default())
+    } else {
+        Ok(rt.format_value(prim).encode_utf16().collect())
+    }
+}
+
+fn build_json_replacer(
+    rt: &mut Runtime,
+    realm: RealmId,
+    replacer: JsValue,
+) -> Result<JsonReplacer, VmError> {
+    if rt.is_callable_value(replacer) {
+        return Ok(JsonReplacer::Function(replacer));
+    }
+    let Some(arr_id) = replacer.as_array() else {
+        return Ok(JsonReplacer::None);
+    };
+    let elems = rt.heap.arrays.get(arr_id.0).elements.clone();
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for el in elems {
+        let units = if el.is_string() {
+            js_string_utf16(rt, el).unwrap_or_default()
+        } else if el.is_number() {
+            rt.format_value(el).encode_utf16().collect()
+        } else if let Some(obj_id) = el.as_object() {
+            if rt.string_wrapper_value(obj_id).is_some() {
+                json_to_string_spec(rt, realm, el)?
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        let atom = rt.atoms.intern_utf16(&units);
+        if seen.insert(atom) {
+            list.push(atom);
+        }
+    }
+    Ok(JsonReplacer::PropertyList(list))
+}
+
+fn compute_json_gap(rt: &mut Runtime, realm: RealmId, space: JsValue) -> Result<Utf16Buf, VmError> {
+    if let Some(obj_id) = space.as_object() {
+        if rt.string_wrapper_value(obj_id).is_some() {
+            let units = json_to_string_spec(rt, realm, space)?;
+            return Ok(Utf16Buf(units.into_iter().take(10).collect()));
+        }
+        return Ok(Utf16Buf::new());
+    }
+    if space.is_number() {
+        let n = space.to_number_lossy();
+        let count = if n.is_nan() || n < 1.0 {
+            0
+        } else if n >= 10.0 {
+            10
+        } else {
+            n.floor() as usize
+        };
+        let mut gap = Utf16Buf::new();
+        for _ in 0..count {
+            gap.push(' ');
+        }
+        return Ok(gap);
+    }
+    if space.is_string() {
+        let units = js_string_utf16(rt, space).unwrap_or_default();
+        return Ok(Utf16Buf(units.into_iter().take(10).collect()));
+    }
+    Ok(Utf16Buf::new())
+}
+
+fn atom_key_value(rt: &mut Runtime, atom: AtomId) -> JsValue {
+    match rt.atoms.utf16_units(atom) {
+        Some(units) => {
+            let units = units.to_vec();
+            alloc_js_string_utf16(rt, &units)
+        }
+        None => {
+            let key = rt.atoms.get(atom).to_string();
+            rt.alloc_string_value(&key)
+        }
+    }
+}
+
+fn escape_atom_key(rt: &mut Runtime, work: &mut usize, atom: AtomId) -> Result<Utf16Buf, VmError> {
+    let escaped = match rt.atoms.utf16_units(atom) {
+        Some(units) => {
+            let units = units.to_vec();
+            escape_json_string_utf16(rt, work, &units)?
+        }
+        None => {
+            let key = rt.atoms.get(atom).to_string();
+            escape_json_string(rt, work, &key)?
+        }
+    };
+    Ok(Utf16Buf::from_str(&escaped))
+}
+
+fn escape_value_key(rt: &mut Runtime, work: &mut usize, key: JsValue) -> Result<Utf16Buf, VmError> {
+    let escaped = match js_string_utf16(rt, key) {
+        Some(units) => escape_json_string_utf16(rt, work, &units)?,
+        None => {
+            let key = rt.format_value(key);
+            escape_json_string(rt, work, &key)?
+        }
+    };
+    Ok(Utf16Buf::from_str(&escaped))
+}
+
 fn json_stringify(
     rt: &mut Runtime,
     realm: RealmId,
@@ -485,9 +725,15 @@ fn json_stringify(
     } else {
         JsValue::UNDEFINED
     };
-    let mut visited = HashSet::new();
-    let mut work = 0usize;
-    let Some(out) = stringify_value(rt, realm, value, &indent, 0, &mut visited, &mut work)? else {
+    let mut state = StringifyState {
+        replacer: &replacer,
+        gap: &gap,
+        visited: HashSet::new(),
+        work: 0,
+    };
+    let result = stringify_value(rt, realm, value, JsValue::EMPTY_STR, holder, 0, &mut state);
+    rt.pop_roots(root_mark);
+    let Some(out) = result? else {
         return Ok(JsValue::UNDEFINED);
     };
     ensure_json_output(rt, out.len())?;
@@ -508,15 +754,35 @@ fn stringify_value(
             "JSON.stringify nesting depth limit exceeded".into(),
         ));
     }
-    rt.work_step(work)?;
-    if let Some(obj_id) = val.as_object() {
-        let to_json = rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_JSON.into())?;
-        if rt.is_callable_value(to_json) {
-            let mark = rt.roots.len();
-            rt.push_root(val);
-            let converted = rt.call_value(realm, to_json, val, &[]);
-            rt.pop_roots(mark);
-            val = converted?;
+    let outer_mark = rt.roots.len();
+    rt.push_root(val);
+    rt.push_root(key);
+    rt.push_root(holder);
+    rt.work_step(&mut state.work)?;
+    let transformed = (|| -> Result<JsValue, VmError> {
+        let mut current = val;
+        if let Some(obj_id) = current.as_object() {
+            let to_json = rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_JSON.into())?;
+            if rt.is_callable_value(to_json) {
+                let mark = rt.roots.len();
+                rt.push_root(current);
+                rt.push_root(key);
+                rt.push_root(to_json);
+                let converted = rt.call_value(realm, to_json, current, &[key]);
+                rt.pop_roots(mark);
+                current = converted?;
+            }
+        } else if let Some(host_id) = current.as_host_object() {
+            let to_json = rt.host_get_prop(realm, host_id, AtomId::TO_JSON.into())?;
+            if rt.is_callable_value(to_json) {
+                let mark = rt.roots.len();
+                rt.push_root(current);
+                rt.push_root(key);
+                rt.push_root(to_json);
+                let converted = rt.call_value(realm, to_json, current, &[key]);
+                rt.pop_roots(mark);
+                current = converted?;
+            }
         }
         if let JsonReplacer::Function(repl_fn) = *state.replacer {
             let mark = rt.roots.len();
@@ -528,7 +794,16 @@ fn stringify_value(
             rt.pop_roots(mark);
             current = res?;
         }
-    }
+        Ok(current)
+    })();
+    rt.pop_roots(outer_mark);
+    let val = transformed?;
+    let mark = rt.roots.len();
+    rt.push_root(val);
+    let result = stringify_serialized(rt, realm, val, depth, state);
+    rt.pop_roots(mark);
+    result
+}
 
 fn stringify_serialized(
     rt: &mut Runtime,
@@ -589,8 +864,14 @@ fn stringify_serialized(
                 out.push('\n');
                 out.push_indent(state.gap, next_depth);
             }
-            match stringify_value(rt, realm, el, indent, next_depth, visited, work)? {
-                Some(s) => out.push_str(&s),
+            let key = rt.alloc_string_value(&i.to_string());
+            let mark = rt.roots.len();
+            rt.push_root(el);
+            rt.push_root(key);
+            let child = stringify_value(rt, realm, el, key, val, next_depth, state);
+            rt.pop_roots(mark);
+            match child? {
+                Some(s) => out.push_buf(&s),
                 None => out.push_str("null"),
             }
         }
@@ -611,61 +892,58 @@ fn stringify_serialized(
             ));
         }
         let next_depth = depth + 1;
-        if crate::builtins::proxy_reflect::get_proxy(rt, obj_id).is_some() {
-            let mark = rt.roots.len();
-            rt.push_root(val);
-            let res = (|| -> Result<Option<String>, VmError> {
-                let keys = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj_id)?;
-                let mut pairs = Vec::new();
-                for k in keys {
-                    rt.work_step(work)?;
-                    if k.is_symbol() {
-                        continue;
-                    }
-                    rt.push_root(k);
-                    let key = rt.value_to_prop_key(k);
-                    let desc = crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(
-                        rt, realm, obj_id, key,
-                    )?;
-                    let Some(desc_obj) = desc.as_object() else {
-                        continue;
-                    };
-                    if !rt.is_truthy(rt.heap.get_property(desc_obj, AtomId::ENUMERABLE)) {
-                        continue;
-                    }
-                    let prop_val = rt.get_object_prop_with_getter(realm, obj_id, key)?;
+        let mut pairs: Vec<Utf16Buf> = Vec::new();
+        match state.replacer {
+            JsonReplacer::PropertyList(list) => {
+                for &atom in list {
+                    rt.work_step(&mut state.work)?;
+                    let key = atom_key_value(rt, atom);
+                    let mark = rt.roots.len();
+                    rt.push_root(key);
+                    let prop_val = rt.get_object_prop_with_getter(realm, obj_id, atom.into())?;
                     rt.push_root(prop_val);
-                    if let Some(s) =
-                        stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
-                    {
-                        let mut entry = match js_string_utf16(rt, k) {
-                            Some(units) => escape_json_string_utf16(rt, work, &units)?,
-                            None => {
-                                let k = rt.format_value(k);
-                                escape_json_string(rt, work, &k)?
-                            }
-                        };
-                        if indent.is_empty() {
-                            entry.push(':');
-                        } else {
-                            entry.push_str(": ");
-                        }
-                        entry.push_str(&s);
+                    let child = stringify_value(rt, realm, prop_val, key, val, next_depth, state);
+                    rt.pop_roots(mark);
+                    if let Some(s) = child? {
+                        let mut entry = escape_atom_key(rt, &mut state.work, atom)?;
+                        entry.push_str(if state.gap.is_empty() { ":" } else { ": " });
+                        entry.push_buf(&s);
                         pairs.push(entry);
                     }
                 }
-                if pairs.is_empty() {
-                    return Ok(Some("{}".into()));
-                }
-                let mut out = String::from("{");
-                for (i, p) in pairs.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    if !indent.is_empty() {
-                        out.push('\n');
-                        for _ in 0..next_depth {
-                            out.push_str(indent);
+            }
+            _ if crate::builtins::proxy_reflect::get_proxy(rt, obj_id).is_some() => {
+                let mark = rt.roots.len();
+                rt.push_root(val);
+                let res = (|| -> Result<(), VmError> {
+                    let keys = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj_id)?;
+                    for k in keys {
+                        rt.work_step(&mut state.work)?;
+                        if k.is_symbol() {
+                            continue;
+                        }
+                        rt.push_root(k);
+                        let prop_key = rt.value_to_prop_key(k);
+                        let desc =
+                            crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(
+                                rt, realm, obj_id, prop_key,
+                            )?;
+                        let Some(desc_obj) = desc.as_object() else {
+                            continue;
+                        };
+                        if !rt.is_truthy(rt.heap.get_property(desc_obj, AtomId::ENUMERABLE)) {
+                            continue;
+                        }
+                        let prop_val = rt.get_object_prop_with_getter(realm, obj_id, prop_key)?;
+                        let child_mark = rt.roots.len();
+                        rt.push_root(prop_val);
+                        let child = stringify_value(rt, realm, prop_val, k, val, next_depth, state);
+                        rt.pop_roots(child_mark);
+                        if let Some(s) = child? {
+                            let mut entry = escape_value_key(rt, &mut state.work, k)?;
+                            entry.push_str(if state.gap.is_empty() { ":" } else { ": " });
+                            entry.push_buf(&s);
+                            pairs.push(entry);
                         }
                     }
                     Ok(())
@@ -680,9 +958,18 @@ fn stringify_serialized(
                     if rt.atoms.get(a).starts_with('\0') {
                         continue;
                     }
-                    None => {
-                        let k = rt.atoms.get(a).to_string();
-                        escape_json_string(rt, work, &k)?
+                    let key = atom_key_value(rt, a);
+                    let mark = rt.roots.len();
+                    rt.push_root(key);
+                    let prop_val = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
+                    rt.push_root(prop_val);
+                    let child = stringify_value(rt, realm, prop_val, key, val, next_depth, state);
+                    rt.pop_roots(mark);
+                    if let Some(s) = child? {
+                        let mut entry = escape_atom_key(rt, &mut state.work, a)?;
+                        entry.push_str(if state.gap.is_empty() { ":" } else { ": " });
+                        entry.push_buf(&s);
+                        pairs.push(entry);
                     }
                 }
             }
@@ -720,20 +1007,27 @@ fn stringify_serialized(
         let next_depth = depth + 1;
         let mark = rt.roots.len();
         rt.push_root(val);
-        let res = (|| -> Result<Option<String>, VmError> {
-            let keys = rt.host_enumerable_own_keys(realm, host_id, false)?;
-            let mut pairs = Vec::new();
-            for key in keys {
-                rt.work_step(work)?;
-                let PropKey::Atom(atom) = key else {
-                    continue;
-                };
-                let item_mark = rt.roots.len();
-                let prop_val = match rt.host_get_prop(realm, host_id, key) {
-                    Ok(value) => value,
-                    Err(err) => {
-                        rt.pop_roots(item_mark);
-                        return Err(err);
+        let res = (|| -> Result<Option<Utf16Buf>, VmError> {
+            let mut pairs: Vec<Utf16Buf> = Vec::new();
+            let list: Option<Vec<AtomId>> = match state.replacer {
+                JsonReplacer::PropertyList(list) => Some(list.clone()),
+                _ => None,
+            };
+            if let Some(list) = list {
+                for atom in list {
+                    rt.work_step(&mut state.work)?;
+                    let key = atom_key_value(rt, atom);
+                    let child_mark = rt.roots.len();
+                    rt.push_root(key);
+                    let prop_val = rt.host_get_prop(realm, host_id, PropKey::Atom(atom))?;
+                    rt.push_root(prop_val);
+                    let child = stringify_value(rt, realm, prop_val, key, val, next_depth, state);
+                    rt.pop_roots(child_mark);
+                    if let Some(s) = child? {
+                        let mut entry = escape_atom_key(rt, &mut state.work, atom)?;
+                        entry.push_str(if state.gap.is_empty() { ":" } else { ": " });
+                        entry.push_buf(&s);
+                        pairs.push(entry);
                     }
                 }
             } else {
@@ -751,10 +1045,16 @@ fn stringify_serialized(
                             return Err(err);
                         }
                     };
-                    if indent.is_empty() {
-                        entry.push(':');
-                    } else {
-                        entry.push_str(": ");
+                    rt.push_root(prop_val);
+                    let key_val = atom_key_value(rt, atom);
+                    rt.push_root(key_val);
+                    let out = stringify_value(rt, realm, prop_val, key_val, val, next_depth, state);
+                    rt.pop_roots(item_mark);
+                    if let Some(s) = out? {
+                        let mut entry = escape_atom_key(rt, &mut state.work, atom)?;
+                        entry.push_str(if state.gap.is_empty() { ":" } else { ": " });
+                        entry.push_buf(&s);
+                        pairs.push(entry);
                     }
                 }
             }
