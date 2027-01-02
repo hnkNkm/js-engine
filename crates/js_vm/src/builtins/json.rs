@@ -386,9 +386,13 @@ fn stringify_value(
     visited: &mut HashSet<u64>,
 ) -> Result<Option<String>, VmError> {
     if let Some(obj_id) = val.as_object() {
-        let to_json = rt.heap.get_property(obj_id, AtomId::TO_JSON);
+        let to_json = rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_JSON.into())?;
         if to_json.is_function() {
-            val = rt.call_value(realm, to_json, val, &[])?;
+            let mark = rt.roots.len();
+            rt.push_root(val);
+            let converted = rt.call_value(realm, to_json, val, &[]);
+            rt.pop_roots(mark);
+            val = converted?;
         }
     }
 
@@ -458,9 +462,75 @@ fn stringify_value(
                 "Converting circular structure to JSON".into(),
             ));
         }
+        let next_depth = depth + 1;
+        if crate::builtins::proxy_reflect::get_proxy(rt, obj_id).is_some() {
+            let mark = rt.roots.len();
+            rt.push_root(val);
+            let res = (|| -> Result<Option<String>, VmError> {
+                let keys = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj_id)?;
+                let mut pairs = Vec::new();
+                for k in keys {
+                    if k.is_symbol() {
+                        continue;
+                    }
+                    rt.push_root(k);
+                    let key = rt.value_to_prop_key(k);
+                    let desc = crate::builtins::proxy_reflect::proxy_get_own_property_descriptor(
+                        rt, realm, obj_id, key,
+                    )?;
+                    let Some(desc_obj) = desc.as_object() else {
+                        continue;
+                    };
+                    if !rt.is_truthy(rt.heap.get_property(desc_obj, AtomId::ENUMERABLE)) {
+                        continue;
+                    }
+                    let prop_val = rt.get_object_prop_with_getter(realm, obj_id, key)?;
+                    rt.push_root(prop_val);
+                    if let Some(s) =
+                        stringify_value(rt, realm, prop_val, indent, next_depth, visited)?
+                    {
+                        let k = rt.format_value(k);
+                        let mut entry = escape_json_string(&k);
+                        if indent.is_empty() {
+                            entry.push(':');
+                        } else {
+                            entry.push_str(": ");
+                        }
+                        entry.push_str(&s);
+                        pairs.push(entry);
+                    }
+                }
+                if pairs.is_empty() {
+                    return Ok(Some("{}".into()));
+                }
+                let mut out = String::from("{");
+                for (i, p) in pairs.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    if !indent.is_empty() {
+                        out.push('\n');
+                        for _ in 0..next_depth {
+                            out.push_str(indent);
+                        }
+                    }
+                    out.push_str(&p);
+                }
+                if !indent.is_empty() {
+                    out.push('\n');
+                    for _ in 0..depth {
+                        out.push_str(indent);
+                    }
+                }
+                out.push('}');
+                Ok(Some(out))
+            })();
+            rt.pop_roots(mark);
+            visited.remove(&bits);
+            return res;
+        }
         let keys = rt.heap.own_enumerable_atoms(obj_id);
         let mut pairs = Vec::new();
-        let next_depth = depth + 1;
         for a in keys {
             if rt.atoms.get(a).starts_with('\0') {
                 continue;

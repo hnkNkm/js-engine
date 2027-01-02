@@ -1,12 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use js_common::AtomId;
 
 use crate::arena::{BufferId, ObjectId, RealmId};
 use crate::builtins::collections::{MapRecord, SetRecord};
-use crate::builtins::error::make_error;
 use crate::builtins::regexp::alloc_regexp;
-use crate::builtins::typed_array::{alloc_buffer_obj, wrap_ta, TypedArrayRecord};
+use crate::builtins::typed_array::{wrap_ta, TypedArrayRecord};
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, ObjectRecord};
 use crate::shape::PropertyFlags;
@@ -34,6 +33,25 @@ fn global_queue_microtask(
     Ok(JsValue::UNDEFINED)
 }
 
+#[derive(Clone, Debug)]
+enum ViewInfo {
+    TypedArray(TypedArrayRecord),
+    DataView {
+        byte_offset: usize,
+        byte_length: usize,
+    },
+}
+
+struct CloneContext {
+    memo: HashMap<u64, JsValue>,
+    transfers: HashMap<u32, JsValue>,
+    view_info: HashMap<u32, ViewInfo>,
+}
+
+fn data_clone_error(msg: &str) -> VmError {
+    VmError::TypeError(format!("DataCloneError: {msg}"))
+}
+
 fn global_structured_clone(
     rt: &mut Runtime,
     realm: RealmId,
@@ -41,22 +59,183 @@ fn global_structured_clone(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let options = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let root_start = rt.roots.len();
     rt.push_root(val);
-    let mut memo = HashMap::new();
-    let res = clone_value(rt, realm, val, &mut memo);
+    rt.push_root(options);
+
+    let mut ctx = CloneContext {
+        memo: HashMap::new(),
+        transfers: HashMap::new(),
+        view_info: HashMap::new(),
+    };
+
+    let result = (|| -> Result<JsValue, VmError> {
+        let mut transfer_entries: Vec<(ObjectId, BufferId)> = Vec::new();
+        if !options.is_undefined() && !options.is_null() {
+            let Some(opts_obj) = options.as_object() else {
+                return Err(VmError::TypeError(
+                    "structuredClone options must be an object".into(),
+                ));
+            };
+            let transfer_atom = rt.intern("transfer");
+            let transfer_val =
+                rt.get_object_prop_with_getter(realm, opts_obj, transfer_atom.into())?;
+            rt.push_root(transfer_val);
+            if !transfer_val.is_undefined() && !transfer_val.is_null() {
+                let Some(transfer_arr) = transfer_val.as_array() else {
+                    return Err(VmError::TypeError(
+                        "structuredClone transfer option must be an array".into(),
+                    ));
+                };
+                let entries = rt.heap.arrays.get(transfer_arr.0).elements.clone();
+                let mut seen = HashSet::new();
+                for entry in entries {
+                    let Some(orig_id) = entry.as_object() else {
+                        return Err(data_clone_error(
+                            "transfer list contains a non-transferable value",
+                        ));
+                    };
+                    let ex = rt.heap.objects.get(orig_id.0).exotic;
+                    if ex == ObjectRecord::NO_EXOTIC {
+                        return Err(data_clone_error(
+                            "transfer list contains a non-transferable value",
+                        ));
+                    }
+                    let buf_id = match rt.heap.exotics.get(ex) {
+                        ExoticData::ArrayBuffer(b) => *b,
+                        _ => {
+                            return Err(data_clone_error(
+                                "transfer list contains a non-transferable value",
+                            ));
+                        }
+                    };
+                    if !seen.insert(orig_id.0) {
+                        return Err(data_clone_error(
+                            "transfer list contains a duplicate ArrayBuffer",
+                        ));
+                    }
+                    rt.push_root(entry);
+                    transfer_entries.push((orig_id, buf_id));
+                }
+            }
+        }
+
+        // Detach all views that reference buffers being transferred before any
+        // allocation can observe a half-transferred state.
+        let transfer_buf_ids: HashSet<u32> = transfer_entries.iter().map(|&(_, b)| b.0).collect();
+        if !transfer_buf_ids.is_empty() {
+            detach_views_for_buffers(rt, &transfer_buf_ids, &mut ctx);
+        }
+
+        for &(orig_id, buf_id) in &transfer_entries {
+            let bytes = std::mem::take(rt.heap.buffers.get_mut(buf_id.0));
+            let new_val = rt.alloc_array_buffer(realm, bytes);
+            rt.push_root(new_val);
+            let orig_val = JsValue::from_object(orig_id);
+            ctx.memo.insert(orig_val.raw_bits(), new_val);
+            ctx.transfers.insert(orig_id.0, new_val);
+            rt.heap.set_own_property_with_flags(
+                orig_id,
+                AtomId::BYTE_LENGTH.into(),
+                JsValue::from_int32(0),
+                PropertyFlags::NON_ENUM_CONST,
+            );
+        }
+
+        clone_value(rt, realm, val, &mut ctx)
+    })();
+
     rt.pop_roots(root_start);
-    res
+    result
+}
+
+fn detach_views_for_buffers(
+    rt: &mut Runtime,
+    transfer_buf_ids: &HashSet<u32>,
+    ctx: &mut CloneContext,
+) {
+    let object_ids: Vec<u32> = rt.heap.objects.iter_live_ids().collect();
+    for id in object_ids {
+        let obj_id = ObjectId(id);
+        let ex = rt.heap.objects.get(id).exotic;
+        if ex == ObjectRecord::NO_EXOTIC {
+            continue;
+        }
+        match rt.heap.exotics.get(ex).clone() {
+            ExoticData::TypedArray(rec) if transfer_buf_ids.contains(&rec.buffer_id.0) => {
+                ctx.view_info.insert(id, ViewInfo::TypedArray(rec));
+                if let ExoticData::TypedArray(cur) = rt.heap.exotics.get_mut(ex) {
+                    cur.length = 0;
+                    cur.byte_offset = 0;
+                }
+                rt.heap.set_own_property_with_flags(
+                    obj_id,
+                    AtomId::LENGTH.into(),
+                    JsValue::from_int32(0),
+                    PropertyFlags::NON_ENUM_CONST,
+                );
+                rt.heap.set_own_property_with_flags(
+                    obj_id,
+                    AtomId::BYTE_LENGTH.into(),
+                    JsValue::from_int32(0),
+                    PropertyFlags::NON_ENUM_CONST,
+                );
+                rt.heap.set_own_property_with_flags(
+                    obj_id,
+                    AtomId::BYTE_OFFSET.into(),
+                    JsValue::from_int32(0),
+                    PropertyFlags::NON_ENUM_CONST,
+                );
+            }
+            ExoticData::DataView {
+                buffer_id,
+                byte_offset,
+                byte_length,
+                ..
+            } if transfer_buf_ids.contains(&buffer_id.0) => {
+                ctx.view_info.insert(
+                    id,
+                    ViewInfo::DataView {
+                        byte_offset,
+                        byte_length,
+                    },
+                );
+                if let ExoticData::DataView {
+                    byte_offset: off,
+                    byte_length: len,
+                    ..
+                } = rt.heap.exotics.get_mut(ex)
+                {
+                    *off = 0;
+                    *len = 0;
+                }
+                rt.heap.set_own_property_with_flags(
+                    obj_id,
+                    AtomId::BYTE_LENGTH.into(),
+                    JsValue::from_int32(0),
+                    PropertyFlags::NON_ENUM_CONST,
+                );
+                rt.heap.set_own_property_with_flags(
+                    obj_id,
+                    AtomId::BYTE_OFFSET.into(),
+                    JsValue::from_int32(0),
+                    PropertyFlags::NON_ENUM_CONST,
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 fn clone_buffer_obj(
     rt: &mut Runtime,
     realm: RealmId,
     orig_buf_obj: ObjectId,
-    memo: &mut HashMap<u64, JsValue>,
+    ctx: &mut CloneContext,
 ) -> Result<(ObjectId, BufferId), VmError> {
     let orig_val = JsValue::from_object(orig_buf_obj);
-    let cloned_val = clone_value(rt, realm, orig_val, memo)?;
+    let cloned_val = clone_value(rt, realm, orig_val, ctx)?;
     let new_obj = cloned_val
         .as_object()
         .ok_or_else(|| VmError::TypeError("Failed to clone ArrayBuffer".into()))?;
@@ -68,11 +247,122 @@ fn clone_buffer_obj(
     Ok((new_obj, buf_id))
 }
 
+fn error_proto_for_kind(rt: &Runtime, realm: RealmId, kind: AtomId) -> ObjectId {
+    let r = &rt.realms[realm.0 as usize];
+    if kind == AtomId::TYPE_ERROR {
+        r.type_error_proto
+    } else if kind == AtomId::REFERENCE_ERROR {
+        r.reference_error_proto
+    } else if kind == AtomId::SYNTAX_ERROR {
+        r.syntax_error_proto
+    } else if kind == AtomId::RANGE_ERROR {
+        r.range_error_proto
+    } else if kind == AtomId::URI_ERROR {
+        r.uri_error_proto
+    } else if kind == AtomId::EVAL_ERROR {
+        r.eval_error_proto
+    } else if rt.atoms.get(kind) == "AggregateError" {
+        r.aggregate_error_proto
+    } else {
+        r.error_proto
+    }
+}
+
+fn clone_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    obj_id: ObjectId,
+    kind: AtomId,
+    bits: u64,
+    ctx: &mut CloneContext,
+) -> Result<JsValue, VmError> {
+    let proto = error_proto_for_kind(rt, realm, kind);
+    let new_obj = rt
+        .heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::Error { name: kind });
+    let new_val = JsValue::from_object(new_obj);
+    rt.push_root(new_val);
+    ctx.memo.insert(bits, new_val);
+
+    for atom in [AtomId::NAME, AtomId::MESSAGE, AtomId::STACK] {
+        if rt.heap.has_property(obj_id, atom.into()) {
+            let orig = rt.get_object_prop_with_getter(realm, obj_id, atom.into())?;
+            rt.push_root(orig);
+            let cloned = clone_value(rt, realm, orig, ctx)?;
+            rt.push_root(cloned);
+            rt.heap.set_own_property_with_flags(
+                new_obj,
+                atom.into(),
+                cloned,
+                PropertyFlags::BUILTIN_METHOD,
+            );
+        }
+    }
+
+    let cause_atom = AtomId::CAUSE;
+    if rt
+        .heap
+        .lookup_own_property_entry(obj_id, cause_atom.into())
+        .is_some()
+    {
+        let orig = rt.get_object_prop_with_getter(realm, obj_id, cause_atom.into())?;
+        rt.push_root(orig);
+        let cloned = clone_value(rt, realm, orig, ctx)?;
+        rt.push_root(cloned);
+        rt.heap.set_own_property_with_flags(
+            new_obj,
+            cause_atom.into(),
+            cloned,
+            PropertyFlags::BUILTIN_METHOD,
+        );
+    }
+
+    let errors_atom = rt.intern("errors");
+    if rt.atoms.get(kind) == "AggregateError"
+        && rt
+            .heap
+            .lookup_own_property_entry(obj_id, errors_atom.into())
+            .is_some()
+    {
+        let orig = rt.get_object_prop_with_getter(realm, obj_id, errors_atom.into())?;
+        rt.push_root(orig);
+        let cloned = clone_value(rt, realm, orig, ctx)?;
+        rt.push_root(cloned);
+        rt.heap.set_own_property_with_flags(
+            new_obj,
+            errors_atom.into(),
+            cloned,
+            PropertyFlags::BUILTIN_METHOD,
+        );
+    }
+
+    let atoms = rt.heap.own_enumerable_atoms(obj_id);
+    for a in atoms {
+        if rt.atoms.get(a).starts_with('\0') {
+            continue;
+        }
+        if a == AtomId::NAME
+            || a == AtomId::MESSAGE
+            || a == AtomId::STACK
+            || a == cause_atom
+            || a == errors_atom
+        {
+            continue;
+        }
+        let orig = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
+        rt.push_root(orig);
+        let cloned = clone_value(rt, realm, orig, ctx)?;
+        rt.push_root(cloned);
+        rt.heap.set_own_property(new_obj, a, cloned);
+    }
+    Ok(new_val)
+}
+
 fn clone_value(
     rt: &mut Runtime,
     realm: RealmId,
     val: JsValue,
-    memo: &mut HashMap<u64, JsValue>,
+    ctx: &mut CloneContext,
 ) -> Result<JsValue, VmError> {
     if val.is_undefined()
         || val.is_null()
@@ -84,11 +374,12 @@ fn clone_value(
         return Ok(val);
     }
     if val.is_function() || val.is_symbol() || val.is_host_object() {
-        return Err(VmError::TypeError("Value cannot be cloned".into()));
+        return Err(data_clone_error("Value cannot be cloned"));
     }
 
+    rt.push_root(val);
     let bits = val.raw_bits();
-    if let Some(&existing) = memo.get(&bits) {
+    if let Some(&existing) = ctx.memo.get(&bits) {
         return Ok(existing);
     }
 
@@ -97,13 +388,14 @@ fn clone_value(
         let new_arr = rt.heap.alloc_array(Vec::with_capacity(len));
         let new_val = JsValue::from_array(new_arr);
         rt.push_root(new_val);
-        memo.insert(bits, new_val);
+        ctx.memo.insert(bits, new_val);
 
         let orig_elems = rt.heap.arrays.get(arr_id.0).elements.clone();
         let mut cloned_elems = Vec::with_capacity(orig_elems.len());
         for el in orig_elems {
-            let cel = clone_value(rt, realm, el, memo)?;
+            let cel = clone_value(rt, realm, el, ctx)?;
             rt.push_root(cel);
+            rt.heap.write_barrier(cel);
             cloned_elems.push(cel);
         }
         rt.heap.arrays.get_mut(new_arr.0).elements = cloned_elems;
@@ -115,7 +407,9 @@ fn clone_value(
                     continue;
                 }
                 let pv = rt.get_object_prop_with_getter(realm, props_obj, a.into())?;
-                let cpv = clone_value(rt, realm, pv, memo)?;
+                rt.push_root(pv);
+                let cpv = clone_value(rt, realm, pv, ctx)?;
+                rt.push_root(cpv);
                 let backing = rt.heap.ensure_array_backing_object(new_arr);
                 rt.heap.set_own_property(backing, a, cpv);
             }
@@ -135,45 +429,45 @@ fn clone_value(
                         .alloc_object_with_exotic(Some(proto), ExoticData::Date(ms));
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     return Ok(new_val);
                 }
                 ExoticData::RegExp(re) => {
                     let new_obj = alloc_regexp(rt, realm, &re.pattern, &re.flags)?;
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     return Ok(new_val);
                 }
                 ExoticData::ArrayBuffer(buf_id) => {
                     let bytes = rt.heap.buffers.get(buf_id.0).clone();
-                    let (new_obj, new_buf_id) = alloc_buffer_obj(rt, realm, bytes.len());
-                    rt.heap
-                        .buffers
-                        .get_mut(new_buf_id.0)
-                        .copy_from_slice(&bytes);
-                    let new_val = JsValue::from_object(new_obj);
+                    rt.gc_safepoint()?;
+                    let new_val = rt.alloc_array_buffer(realm, bytes);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     return Ok(new_val);
                 }
                 ExoticData::TypedArray(ta) => {
+                    let orig_rec = match ctx.view_info.get(&obj_id.0) {
+                        Some(ViewInfo::TypedArray(rec)) => *rec,
+                        _ => ta,
+                    };
                     let (new_buf_obj, new_buf_id) =
-                        clone_buffer_obj(rt, realm, ta.buffer_obj, memo)?;
+                        clone_buffer_obj(rt, realm, orig_rec.buffer_obj, ctx)?;
                     let new_obj = wrap_ta(
                         rt,
                         realm,
                         TypedArrayRecord {
-                            kind: ta.kind,
+                            kind: orig_rec.kind,
                             buffer_obj: new_buf_obj,
                             buffer_id: new_buf_id,
-                            byte_offset: ta.byte_offset,
-                            length: ta.length,
+                            byte_offset: orig_rec.byte_offset,
+                            length: orig_rec.length,
                         },
                     );
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     return Ok(new_val);
                 }
                 ExoticData::DataView {
@@ -182,15 +476,22 @@ fn clone_value(
                     byte_length,
                     ..
                 } => {
-                    let (new_buf_obj, new_buf_id) = clone_buffer_obj(rt, realm, buffer_obj, memo)?;
+                    let (orig_offset, orig_length) = match ctx.view_info.get(&obj_id.0) {
+                        Some(ViewInfo::DataView {
+                            byte_offset,
+                            byte_length,
+                        }) => (*byte_offset, *byte_length),
+                        _ => (byte_offset, byte_length),
+                    };
+                    let (new_buf_obj, new_buf_id) = clone_buffer_obj(rt, realm, buffer_obj, ctx)?;
                     let proto = rt.realms[realm.0 as usize].data_view_proto;
                     let new_obj = rt.heap.alloc_object_with_exotic(
                         Some(proto),
                         ExoticData::DataView {
                             buffer_obj: new_buf_obj,
                             buffer_id: new_buf_id,
-                            byte_offset,
-                            byte_length,
+                            byte_offset: orig_offset,
+                            byte_length: orig_length,
                         },
                     );
                     let new_val = JsValue::from_object(new_obj);
@@ -204,16 +505,16 @@ fn clone_value(
                     rt.heap.set_own_property_with_flags(
                         new_obj,
                         AtomId::BYTE_OFFSET.into(),
-                        JsValue::from_int32(byte_offset as i32),
+                        JsValue::from_int32(orig_offset as i32),
                         PropertyFlags::NON_ENUM_CONST,
                     );
                     rt.heap.set_own_property_with_flags(
                         new_obj,
                         AtomId::BYTE_LENGTH.into(),
-                        JsValue::from_int32(byte_length as i32),
+                        JsValue::from_int32(orig_length as i32),
                         PropertyFlags::NON_ENUM_CONST,
                     );
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     return Ok(new_val);
                 }
                 ExoticData::Map(m) => {
@@ -224,13 +525,15 @@ fn clone_value(
                     );
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     let new_ex = rt.heap.objects.get(new_obj.0).exotic;
                     for (k, v) in m.entries {
-                        let ck = clone_value(rt, realm, k, memo)?;
+                        let ck = clone_value(rt, realm, k, ctx)?;
                         rt.push_root(ck);
-                        let cv = clone_value(rt, realm, v, memo)?;
+                        let cv = clone_value(rt, realm, v, ctx)?;
                         rt.push_root(cv);
+                        rt.heap.write_barrier(ck);
+                        rt.heap.write_barrier(cv);
                         if let ExoticData::Map(nm) = rt.heap.exotics.get_mut(new_ex) {
                             nm.entries.push((ck, cv));
                         }
@@ -245,11 +548,12 @@ fn clone_value(
                     );
                     let new_val = JsValue::from_object(new_obj);
                     rt.push_root(new_val);
-                    memo.insert(bits, new_val);
+                    ctx.memo.insert(bits, new_val);
                     let new_ex = rt.heap.objects.get(new_obj.0).exotic;
                     for v in s.values {
-                        let cv = clone_value(rt, realm, v, memo)?;
+                        let cv = clone_value(rt, realm, v, ctx)?;
                         rt.push_root(cv);
+                        rt.heap.write_barrier(cv);
                         if let ExoticData::Set(ns) = rt.heap.exotics.get_mut(new_ex) {
                             ns.values.push(cv);
                         }
@@ -257,16 +561,7 @@ fn clone_value(
                     return Ok(new_val);
                 }
                 ExoticData::Error { name } => {
-                    let msg_val = rt.heap.get_property(obj_id, AtomId::MESSAGE);
-                    let msg = if msg_val.is_undefined() {
-                        String::new()
-                    } else {
-                        rt.format_value(msg_val)
-                    };
-                    let new_val = make_error(rt, realm, name, &msg);
-                    rt.push_root(new_val);
-                    memo.insert(bits, new_val);
-                    return Ok(new_val);
+                    return clone_error(rt, realm, obj_id, name, bits, ctx);
                 }
                 ExoticData::Promise(_)
                 | ExoticData::Generator(_)
@@ -275,7 +570,7 @@ fn clone_value(
                 | ExoticData::WeakRef(_)
                 | ExoticData::Proxy { .. }
                 | ExoticData::HtmlDda => {
-                    return Err(VmError::TypeError("Object cannot be cloned".into()));
+                    return Err(data_clone_error("Object cannot be cloned"));
                 }
             }
         }
@@ -285,7 +580,7 @@ fn clone_value(
         let new_obj = rt.heap.alloc_object(Some(proto));
         let new_val = JsValue::from_object(new_obj);
         rt.push_root(new_val);
-        memo.insert(bits, new_val);
+        ctx.memo.insert(bits, new_val);
 
         let atoms = rt.heap.own_enumerable_atoms(obj_id);
         for a in atoms {
@@ -293,11 +588,13 @@ fn clone_value(
                 continue;
             }
             let pv = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
-            let cpv = clone_value(rt, realm, pv, memo)?;
+            rt.push_root(pv);
+            let cpv = clone_value(rt, realm, pv, ctx)?;
+            rt.push_root(cpv);
             rt.heap.set_own_property(new_obj, a, cpv);
         }
         return Ok(new_val);
     }
 
-    Err(VmError::TypeError("Value cannot be cloned".into()))
+    Err(data_clone_error("Value cannot be cloned"))
 }
