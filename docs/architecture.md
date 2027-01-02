@@ -50,7 +50,7 @@ js-engine/
     │                          # Incremental Tri-color Mark & Sweep GC (Mark/Sweep分割・
     │                          # Ephemeron・native fn/Symbol GC・Realm破棄・write barrier),
     │                          # RegExp (PikeVM + bounded backtracking),
-    │                          # Register VM (Generators/async-await/arguments/dynamic import),
+    │                          # Register VM (Generators/async generators/async-await/for-await/arguments/dynamic import),
     │                          # Built-ins (Object/Function/Array/String/Number/BigInt/Math/Date/
     │                          #            URI/Error/Symbol/JSON/Promise/RegExp/Map/Set/
     │                          #            WeakMap/WeakSet/Proxy/Reflect/Generator/
@@ -58,10 +58,10 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (97 `.js` / 7 `_FIXTURE.js` 除外で90 collected)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (105 `.js` / 7 `_FIXTURE.js` 除外で98 collected)
 ```
 
-補足: 現在のワークスペースは7クレート（`js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_ffi` / `js_cli` / `js_test262`）。テストは `crates/js_vm/tests/`（`integration.rs` + `stage1`〜`stage20`）、`crates/js_vm/examples/bench.rs`、`crates/js_vm/tests/stage16_fuzz_smoke.rs`、`crates/js_test262/tests/cli_exit_codes.rs` を参照。関連ドキュメントは [README.md](../README.md), [AGENTS.md](../AGENTS.md), [CHANGELOG.md](../CHANGELOG.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [include/js_engine.h](../include/js_engine.h)。
+補足: 現在のワークスペースは7クレート（`js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_ffi` / `js_cli` / `js_test262`）。テストは `crates/js_vm/tests/`（`integration.rs` + `stage1`〜`stage21`）、`crates/js_vm/examples/bench.rs`、`crates/js_vm/tests/stage16_fuzz_smoke.rs`、`crates/js_test262/tests/cli_exit_codes.rs` を参照。関連ドキュメントは [README.md](../README.md), [AGENTS.md](../AGENTS.md), [CHANGELOG.md](../CHANGELOG.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [include/js_engine.h](../include/js_engine.h)。
 
 ---
 
@@ -152,6 +152,8 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 - ゼロコスト例外テーブル (`ExceptionHandler`) による `try / catch / finally` 実装。
 - Lua方式の **Open / Closed Upvalue** クロージャ、`SuspendedAsyncFrame` による `async / await`。
+- **非同期ジェネレータ / `for await...of`**: `async function*` (宣言/式・オブジェクト/クラスの async generator メソッド) は Promise を返す `next`/`return`/`throw` を持つ async generator オブジェクトを生成する。複数呼び出しは FIFO キュー (`AsyncGeneratorRequest`) で処理され、`Symbol.asyncIterator` は自身を返し、`Object.prototype.toString` は `[object AsyncGenerator]` になる。本体では `await` と `yield` が使え、`yield` はオペランドを Promise 解決して待機し (thenable 含む)、reject 時は yield 位置に throw を注入する。async `yield*` は sync/async iterable を反復する。`for await (... of ...)` は async 関数/generator と module の top-level await で利用でき、`Symbol.asyncIterator` を優先して `Symbol.iterator` にフォールバックし、next 結果オブジェクトと value を await する。`GetAsyncIterator` / `CallIteratorNext` / `RequireObject` オペコードを追加し、`RealmData` は `async_iterator_proto` / `async_generator_proto` を保持する。パーサは sync 文脈の `for await`、`for await...in`、classic `for await (;;)` を拒否する。
+- **非同期反復の制限**: sync/async `yield*` は委譲先へ受け取った `next`/`throw`/`return` 引数を転送しない。sync/async `for-of` の abrupt な `break`/`continue`/`throw`/`return` での iterator close (`return()`) は未実装。suspended-yield の async generator への `return(v)` は sync と同様に pending `finally` を実行せず即完了する。`await` をまたぐ open upvalue は既存 async-frame 制約を引き継ぎ、closure が変更した outer local は再開後に同期されない。sync fallback は完全な `AsyncFromSyncIterator` オブジェクト/プロトタイプ (throw/return 転送) を持たず sync iterator を直接使う。async generator の開始は `next()` 内で最初の await/yield まで同期実行され得る (microtask timing の近似)。
 - レキシカルに隔離された **ES Modules** (`compile_module` + cell ベース live binding (`NewCell` / `GetCell` / `SetCell` / `InitCell`) + `ImportModule` / `ImportBinding` / `ExportBinding` / `RegisterReExport` / `RegisterStarExport` / `FinalizeModule` + `module_cache` / `module_records` による循環参照対応)。名前付き再エクスポート・`export *` / `export * as`・不変 namespace (`Symbol.toStringTag = "Module"`・非拡張・データプロパティを cell から同期) を実装し、top-level `await` は `SuspendedAsyncFrame` と `MicrotaskQueue` で中断・再開する。module 評価 Promise は namespace で解決され、静的 importer は未完了の非同期依存を待機し、動的 `import()` は評価 Promise に連鎖する。循環参照では実行中スタック上の module を待機せず、未初期化 lexical export の読み出しは TDZ `ReferenceError` を返す。
 - **正規表現エンジン** (`crates/js_vm/src/regexp.rs`): 通常パターンは AST からの前方ワンパスコンパイル + 入力位置ごとの定数世代重複排除 + 非アンカー検索の開始位置同時シードにより `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。後方参照 (`\1`…, `\k<name>`) と後読み (`(?<=...)`/`(?<!...)`) を含むパターンはステップ上限付きバックトラッカで実行し、上限超過時は `RangeError` を返す。
 - **RegExp の制限**: `MAX_PIKE_STEPS = 50_000_000`、`MAX_BACKTRACK_STEPS = 500_000` で、いずれも超過時は catch 可能な `RangeError`（"RegExp execution step limit exceeded"）を返す。`\p{...}`/`\P{...}` は限定サブセット（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`、`ASCII`、`White_Space`、`Script=Latin/Greek/Cyrillic`）のみ。`v` は `u` 相当の基本動作と `unicodeSets` プロパティのみで、集合演算 (`--`/`&&`)、ネストクラス、`\q{...}` は `SyntaxError`。`RegExp.prototype[Symbol.match/replace/search/split]` は未実装で、`String.prototype.{match,matchAll,replace,replaceAll,search,split}` が組み込み RegExp を直接処理する。`index`/`indices`/`lastIndex` は UTF-16 コード単位へ変換する。
@@ -183,6 +185,8 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 - マイクロタスクジョブは `QueuedMicrotask { realm, job }` として発生元 `RealmId` を保持し、`Runtime::drain_microtasks(realm)` はその Realm のジョブだけを FIFO で実行して他 Realm のジョブを残す。Promise reaction は `PromiseRecord.realm`、async 再開は `SuspendedAsyncFrame.realm`、`queueMicrotask` は呼び出し元 Realm を使用する。`Runtime::destroy_realm` は破棄 Realm の待機ジョブを削除し、予約済みホストタスクは `HostHooks::cancel_task` でキャンセルして `scheduled_tasks` から除去する。`Runtime::schedule_task` のコールバックは `scheduled_tasks` に保持され GC ルートとしてトレースされる。
 - Host プロパティの getter/setter 呼び出し・`call`/`construct`・`own_keys` 等のホストコールバック実行前には `HostObject::trace` の結果を一時ルートへスナップショットし、`RefMut` ボロー中に再入 GC が発生しても `RefCell` の `try_borrow` 失敗でホスト保持値が回収されないようにする。新たに symbol キーや JS 値をホストへ保存する変更には write barrier を適用する。
+
+- async generator の `GeneratorState.requests` / `current_request`、`SuspendedAsyncFrame.generator_id` / `raw_args`、`RealmData.async_iterator_proto` / `async_generator_proto` は GC ルート/トレース対象。Realm 破棄時は async generator の待機リクエストも回収対象になる。
 
 ### 7.3 ブラウザ DOM 循環参照の回収 (`HostObject::trace`)
 `HostObject` トレイトの `fn trace(&self, tracer: &mut dyn TraceSink)` により、`DOM Element -> JS Closure -> Outer Scope -> DOM Element` の言語境界をまたぐ循環参照も確実に回収する。
@@ -236,7 +240,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `Proxy` の全13 trap (`get`/`set`/`has`/`deleteProperty`/`ownKeys`/`getOwnPropertyDescriptor`/`defineProperty`/`getPrototypeOf`/`setPrototypeOf`/`isExtensible`/`preventExtensions`/`apply`/`construct`) を実装し、receiver 引数と `null`/`undefined` trap の target フォールバック、非設定可能/非拡張 target に対する仕様の不変条件（`ownKeys` の重複・欠落・余分、`getOwnPropertyDescriptor` の互換性、`apply`/`construct` の呼び出し可能性・コンストラクタ性など）を `TypeError` で強制。`Reflect.*` は Proxy trap を経由し、`revoke` 済み Proxy では全操作が `TypeError`。
    - `Object.keys`/`values`/`entries`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`getOwnPropertyDescriptor(s)`/`defineProperty`/`assign`/`isExtensible`/`preventExtensions`/`getPrototypeOf`/`setPrototypeOf` と `JSON.stringify` が Proxy の `ownKeys`/`getOwnPropertyDescriptor`/`get`/`set`/`defineProperty` 等を尊重。
    - `structuredClone` は `transfer` で ArrayBuffer をコピーせず移動し元バッファと参照ビューを切断（`byteLength`/`length` を0化）、Error の `name`/`message`/`stack`/`cause`/独自列挙プロパティ（および AggregateError の `errors`）を保持、Map/Set/Date/RegExp/TypedArray/DataView/ArrayBuffer/配列/プレーンオブジェクト/循環を複製し、関数/シンボル/WeakMap/WeakSet/WeakRef/Promise/Proxy/HtmlDda を `TypeError` で拒否。
-   - `stage18_proxy_clone.rs` と Test262 ケース (`built-ins/Proxy/{traps-and-invariants,enumeration-and-json}.js`, `built-ins/structuredClone/{transfer,types-and-errors}.js`) で検証。同梱 Test262 準拠スイートは90ケース。既知の制約として `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap 非対応。
+   - `stage18_proxy_clone.rs` と Test262 ケース (`built-ins/Proxy/{traps-and-invariants,enumeration-and-json}.js`, `built-ins/structuredClone/{transfer,types-and-errors}.js`) で検証。同梱 Test262 準拠スイートは現在 105 `.js` 中 98 collected（`_FIXTURE.js` 7件除外）。既知の制約として `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap 非対応。
 12. **Embedder / Host API 拡張と Realm 別マイクロタスク（完了）**:
    - `HostObject` に symbol キー、ownKeys、`HostPropertyDescriptor` (data/accessor と writable/enumerable/configurable)、define/delete/has、拡張性、callable/constructable をデフォルト実装付きで追加し、VM のプロパティ読み書き・`typeof`・`instanceof`・`Function.prototype.{call,apply,bind,toString}`・`Object.*` 列挙・`JSON.stringify`・`for...in`・スプレッドへ統合した。HostFunction で状態付きコールバックと GC トレースを提供し、`browser_dom.rs` で独自 descriptor/ownKeys と呼び出し可能ホストを実演。
    - `HostHooks` に `on_unhandled_rejection` とホスト駆動タスクスケジューラ (`schedule_task`/`cancel_task`、`setTimeout`/`clearTimeout`) を追加。`Runtime::scheduled_tasks` はコールバックを GC ルートとしてトレースする。
@@ -251,7 +255,12 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - builtin ループに 1024 回ごとの work checkpoint (`work_step`/`alloc_work_step`) を追加し、`tick_work` で fuel/中断フラグ/`HostHooks::check_interrupt` を確認。`max_fuel == 0` でも中断ポーリングは継続する。
    - RegExp に `StepLimiter`（4096 ステップごとのポーリング）と `MAX_PIKE_STEPS`/`MAX_BACKTRACK_STEPS` を導入し、超過を `RangeError` 化。`drain_microtasks` の燃料リセットと generator/async 再開の呼び出し深さチェックを追加。
    - パーサ 128 / コンパイラ 70 / JSON 128 / clone 128 のネスト上限、`ensure_heap_bytes` と 512 MiB 単一割り当て上限、法外な配列/文字列/BigInt/Promise 結果長のチェックを追加。`approx_heap_bytes` に BigInt limbs・プロパティスロット値・protos/shapes を反映。
-   - `stage20_limits.rs` で検証。ワークスペースのテストは全224件（`#[test]`）、同梱 Test262 は 97 `.js` 中 90 collected（`_FIXTURE.js` 7件除外）、`compliance_suite` は `passed >= 90` を要求する。
+   - `stage20_limits.rs` で検証。ワークスペースのテストは全231件（`#[test]`）、同梱 Test262 は 105 `.js` 中 98 collected（`_FIXTURE.js` 7件除外）、`compliance_suite` は `passed >= 98` を要求する。
 15. **グローバル環境統一とブラウザ埋め込み（完了）**:
    - グローバルオブジェクトを単一の真実の源とし、`globalThis` を追加。script トップレベル `let`/`const`/`class` は `global_lexicals` に置き、TDZ・const 代入・再宣言を検査。未宣言識別子の読み出しは `ReferenceError`、`typeof` は `GetGlobalOrUndef` で未宣言名を `"undefined"` にする。
    - `Runtime::new` / `HostObject` / `HostHooks` によるブラウザ埋め込み API（`stage11_browser_embed.rs`）、strict mode（`stage13_strict_mode.rs`）、拡張組み込み（`stage14_builtins.rs`）を検証。
+16. **非同期ジェネレータと `for await...of`（完了）**:
+   - `async function*` (宣言/式・オブジェクト/クラスの async generator メソッド)、Promise を返す `next`/`return`/`throw`、FIFO 同時リクエストキュー、`Symbol.asyncIterator`/`[object AsyncGenerator]`、`await`/`yield` (yield オペランドの await、reject 時の throw 注入)、async `yield*` を実装。
+   - `GetAsyncIterator`/`CallIteratorNext`/`RequireObject` を追加し、`for await...of` を async 関数/generator と module top-level await でサポート。async iterable 優先・sync iterable フォールバック、next 結果と value の await、sync 文脈/`for await...in`/`for await (;;)` のパースエラーを実装。
+   - `RealmData.async_iterator_proto`/`async_generator_proto` と GC トレース (リクエストキュー/`current_request`/async frame の `generator_id`/`raw_args`) を追加。`stage21_async_generators.rs` (7 tests) と Test262 の async-generator/for-await-of ケースで検証。
+   - 制約: `yield*` の next/throw/return 引数転送なし、sync/async `for-of` の IteratorClose なし、suspended-yield async generator の `return(v)` は pending `finally` を実行せず即完了、`await` をまたぐ open upvalue の同期なし、完全な `AsyncFromSyncIterator` なし、開始が `next()` 内で同期実行され得る (microtask timing の近似)。

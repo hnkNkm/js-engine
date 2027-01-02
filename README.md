@@ -24,7 +24,7 @@
 | `js_vm` | VM本体, Heap/GC, Built-ins, リソース制限, `Runtime`/`Realm`/`HostObject` Embedder API |
 | `js_ffi` | 他言語製ブラウザ向け C ABI (`rlib` / `staticlib` / `cdylib`) |
 | `js_cli` | スタンドアロン CLI / REPL (`--module`, `--dump-bc`, `--stress-gc`, `--gc-stats`, `--max-fuel`) |
-| `js_test262` | 外部依存ゼロの ECMAScript Test262 互換テストランナー & 同梱準拠スイート (90 collected / 97 `.js`) |
+| `js_test262` | 外部依存ゼロの ECMAScript Test262 互換テストランナー & 同梱準拠スイート (98 collected / 105 `.js`) |
 
 ---
 
@@ -154,7 +154,7 @@ cargo run -p js_test262 -- /path/to/test262/test/language/statements --limit 500
 cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json report.json
 ```
 
-終了コード: 0 = 成功（skip・`--help` を含む）、1 = 失敗・クラッシュ・タイムアウト・存在しないパス・JSON 書き込み失敗、2 = 引数エラー。同梱スイートは `.js` 全体97件のうち `_FIXTURE.js` 7件を除いた90件を収集し、`compliance_suite` は `passed >= 90` を要求します。ワークスペースの Rust テストは全224件（`#[test]`）です。
+終了コード: 0 = 成功（skip・`--help` を含む）、1 = 失敗・クラッシュ・タイムアウト・存在しないパス・JSON 書き込み失敗、2 = 引数エラー。同梱スイートは `.js` 全体105件のうち `_FIXTURE.js` 7件を除いた98件を収集し、`compliance_suite` は `passed >= 98` を要求します。ワークスペースの Rust テストは全231件（`#[test]`）です。
 
 ---
 
@@ -162,6 +162,8 @@ cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json re
 
 | カテゴリ | 対応状況 |
 | :--- | :--- |
+| 非同期ジェネレータ | `async function*` (宣言/式・オブジェクト/クラスの async generator メソッド), Promise を返す `next`/`return`/`throw`, FIFO キューによる並行リクエスト処理, `Symbol.asyncIterator` が自身を返す, `[object AsyncGenerator]` タグ, 本体の `await`/`yield` (yield はオペランド/thenable を await、reject 時は throw を注入), async `yield*` は sync/async iterable を反復 |
+| `for await...of` | async 関数/generator と module top-level await で利用可能。`Symbol.asyncIterator` を優先し、なければ sync `Symbol.iterator` にフォールバック。next 結果オブジェクトと value を await。sync 文脈・`for await...in`・classic `for await (;;)` は `SyntaxError` |
 | 構文・制御フロー | `let`/`const`/`var` (TDZ), `if`/`switch`/`while`/`do-while`/`for`/`for-in`/`for-of`, ラベル付き文 (`label:`・`break`/`continue` 時の `finally` 実行対応), `try`/`catch`/`finally`, テンプレート / タグ付きテンプレート (`String.raw`・frozen `raw`), `?.`, `??`, 論理代入 (`&&=`/`\|\|=`/`??=`), 分割代入 (宣言・代入式・ホール・デフォルト・Rest), デフォルト/Rest/Spread, `arguments` (アロー関数継承含む), strict mode (`"use strict"`・モジュール/クラス常時 strict・early error・strict `this`/代入/`delete`・script/module パース文脈検証) |
 | 関数・非同期・ジェネレータ | アロー関数, クロージャ (Upvalue), `Function.prototype.{call,apply,bind,toString}`, `Function` コンストラクタ, `eval`, `Promise` (thenable 解決手順・`finally`・`all`/`allSettled`/`any`/`race`/`withResolvers`/`try`) / `async-await` + Realm ごとの `MicrotaskQueue`, `queueMicrotask`, ホスト駆動 `setTimeout`/`clearTimeout`（`HostHooks::schedule_task` 委譲・delay は助言的）, Generators (`function*`, `*method()`, `yield`, `yield*`, `.next(v)`/`.return(v)`/`.throw(e)`) |
 | クラス・モジュール | `class`/`extends`/`super`/`static`, `static { ... }` 初期化ブロック, public / static / `#private` フィールド・メソッド・getter/setter, `#field in obj`, ES Modules (`import`/`export`, live bindings, 名前付き再エクスポート/`export *`/`export * as`, 不変 namespace (`Symbol.toStringTag = "Module"`・非拡張・TDZ対応), 循環参照・キャッシュ, 動的 `import()`, `import.meta`, top-level `await`)（namespace の制約は下記参照） |
@@ -171,6 +173,8 @@ cargo run -p js_test262 -- /path/to/test262/test --skip-feature BigInt --json re
 | コレクション・メタ・バイナリ・Web基盤 | `Map` (`groupBy` 含む)/`Set` (ES2025 `union`/`intersection`/`difference`/`symmetricDifference`/`isSubsetOf`/`isSupersetOf`/`isDisjointFrom`), `WeakMap`/`WeakSet`/`WeakRef` (Ephemeron GC), `Proxy` (`revocable` 含む・全trapと不変条件検証・`Reflect` 転送・`Object.keys`/`values`/`entries`/`getOwnProperty*`/`assign` と `JSON.stringify` のProxy対応。`for...in`/スプレッドはtrap非対応) / `Reflect`, `ArrayBuffer`, 全11種 `TypedArray` (`Int8`〜`Float64`, `Uint8Clamped`, `BigInt64`/`BigUint64`), `DataView` (BE/LE), `structuredClone` (循環参照・`transfer` はArrayBufferのみ・元バッファ切断・Errorの`stack`/`cause`保持・関数/symbol/WeakMap/WeakSet/WeakRef/Promise/Generator/Proxy/HtmlDda/ホストオブジェクトを拒否) |
 
 ### 既知の制約
+
+- **非同期ジェネレータ / `for await`**: async/sync `yield*` は委譲先へ受け取った `next`/`throw`/`return` 引数を転送しない。sync/async `for-of` の abrupt な `break`/`continue`/`throw`/`return` で iterator の `return()` を呼ぶ IteratorClose は未実装。suspended-yield の async generator への `return(v)` は sync と同様に pending `finally` を実行せず即完了する。`await` をまたぐ open upvalue は既存の async-frame 制約を引き継ぎ、closure が変更した outer local は再開後のフレームへ同期されない。sync fallback 用の完全な `AsyncFromSyncIterator` オブジェクト/プロトタイプ（throw/return 転送）は持たず sync iterator を直接使う。async generator の開始は `next()` 内で最初の await/yield まで同期実行され得る（microtask timing は近似）。
 
 - **RegExp**: 通常パターンは PikeVM（`MAX_PIKE_STEPS = 50_000_000`）、後方参照/後読みはバックトラッカ（`MAX_BACKTRACK_STEPS = 500_000`）で、上限超過は catchable な `RangeError`。`\p{...}` は限定サブセット（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`・`ASCII`・`White_Space`・`Script=Latin/Greek/Cyrillic`）のみ。`v` は集合演算 (`--`/`&&`)・ネストクラス・`\q{...}` を `SyntaxError` で拒否。`RegExp.prototype[Symbol.match/replace/search/split]` は未実装で、`String.prototype` 側が組み込み RegExp を直接処理する。
 - **Proxy**: `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap を経由しない。ホストオブジェクトは Proxy target にできない。

@@ -40,6 +40,22 @@ All notable changes to this project are documented in this file. The format is b
   `Runtime::schedule_task`/`cancel_task` (whose callbacks are GC-traced while
   pending) and host-driven JS `setTimeout`/`clearTimeout` globals (the delay
   argument is advisory; no internal event loop or timer thread is created).
+- **Async generators and `for await...of`**: `async function*`
+  declarations/expressions and object/class async generator methods return async
+  generator objects with promise-returning `next`/`return`/`throw`, FIFO-queued
+  concurrent requests, `Symbol.asyncIterator` returning self, and
+  `[object AsyncGenerator]` tagging. Async generators support `await`, `yield`
+  (the operand/thenable is awaited; a rejected operand injects a throw at the
+  yield point), and async `yield*` over sync/async iterables. `for await (... of
+  ...)` works in async functions/generators and module top-level await, prefers
+  `Symbol.asyncIterator` and falls back to sync iterables, awaits the next-result
+  object and value, and is rejected in sync contexts, `for await...in`, and
+  classic `for await (;;)`. Adds `GetAsyncIterator`/`CallIteratorNext`/
+  `RequireObject` opcodes, `RealmData` async iterator/generator prototypes, and
+  GC tracing for request queues, `current_request`, and async-frame
+  `generator_id`/`raw_args`. Covered by `stage21_async_generators.rs` and the
+  curated Test262 async-generator/for-await-of cases; see Known limitations
+  below.
 - **Resource limits and runtime hardening**: `tick_work`/`work_step`/
   `alloc_work_step` checkpoints in built-in loops (every 1024 iterations;
   allocation steps also run `gc_safepoint`); RegExp `StepLimiter` polling every
@@ -77,6 +93,20 @@ All notable changes to this project are documented in this file. The format is b
   checkpoints instead of running unthrottled; allocations enforce the
   single-allocation cap and approximate byte budget. `max_fuel == 0` disables
   only fuel accounting, not interrupt polling.
+
+### Known limitations
+
+- **Async generators / `for await`**: sync and async `yield*` do not forward
+  received `next`/`throw`/`return` arguments to the delegated iterator; iterator
+  close (`return()`) on abrupt `break`/`continue`/`throw`/`return` is not
+  implemented for sync or async `for-of`; `return(v)` on a suspended-yield async
+  generator completes immediately without running pending `finally` blocks
+  (mirrors sync generators); open upvalues across `await` are closed at
+  suspension and closure-mutated outer locals are not synced back on resume; the
+  sync `for await` fallback returns the sync iterator directly rather than a full
+  `AsyncFromSyncIterator` object/prototype with `throw`/`return` forwarding;
+  async generator execution may start synchronously inside `next()` up to the
+  first await/yield (microtask timing approximation).
 
 ## [0.1.0] - 2027-01-02
 

@@ -99,6 +99,17 @@ custom browser. Its security posture is deliberately conservative:
 - **HostObject**: there are no dedicated `Object.freeze`/`Object.seal` hooks (only
   `is_extensible`/`prevent_extensions`), and `HostObject::trace`/`HostFunction::with_trace`
   must mark every stored JS reference.
+- **Async generators and `for await`**: async generator request queues are FIFO,
+  promise-backed, and GC-traced. Limitations: sync/async `yield*` does not forward
+  received `next`/`throw`/`return` arguments to the delegated iterator; iterator close
+  (`return()`) on abrupt `break`/`continue`/`throw`/`return` is not implemented for
+  sync or async `for-of`; `return(v)` on a suspended-yield async generator completes
+  immediately without running pending `finally` blocks; open upvalues across `await` are
+  closed at suspension so closure-mutated outer locals are not synced back on resume;
+  the sync `for await` fallback returns the sync iterator directly rather than a full
+  `AsyncFromSyncIterator` object/prototype with `throw`/`return` forwarding; async
+  generator start may run synchronously inside `next()` up to the first await/yield
+  (microtask timing approximation).
 - **Heap accounting is approximate**: `max_heap_bytes` omits Map/Set payloads and other
   inline storage not listed above; use `max_heap_objects`, process isolation, or OS-level
   memory limits for hard guarantees.
@@ -113,7 +124,7 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (90 collected cases from 97 `.js` files
+  ES6+ compatibility and a curated Test262 suite (98 collected cases from 105 `.js` files
   at this revision); treat conformance gaps as correctness issues, not as sandbox
   guarantees.
 
