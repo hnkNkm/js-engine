@@ -97,6 +97,7 @@ pub fn is_promise(rt: &Runtime, val: JsValue) -> Option<ObjectId> {
 }
 
 pub fn resolve_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
+    rt.heap.write_barrier(value);
     let ex = rt.heap.objects.get(promise.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {
         return;
@@ -115,6 +116,7 @@ pub fn resolve_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
 }
 
 pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
+    rt.heap.write_barrier(reason);
     let ex = rt.heap.objects.get(promise.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {
         return;
@@ -167,6 +169,18 @@ fn schedule_reactions(
 }
 
 pub fn attach_reaction(rt: &mut Runtime, promise: ObjectId, reaction: PromiseReaction) {
+    if let PromiseReaction::Callback {
+        on_fulfill,
+        on_reject,
+        target,
+    } = &reaction
+    {
+        rt.heap.write_barrier(*on_fulfill);
+        rt.heap.write_barrier(*on_reject);
+        if let Some(target) = target {
+            rt.heap.write_barrier(JsValue::from_object(*target));
+        }
+    }
     let ex = rt.heap.objects.get(promise.0).exotic;
     let (state, notify_handled) = match rt.heap.exotics.get_mut(ex) {
         ExoticData::Promise(rec) => {
@@ -268,11 +282,18 @@ fn ctor_promise(
         JsValue::UNDEFINED,
         &[resolve_fn, reject_fn],
     );
+    let outcome = match res {
+        Ok(_) => Ok(()),
+        Err(err) => match rt.vm_error_to_thrown_public(realm, err) {
+            Ok(reason) => {
+                reject_promise(rt, promise, reason);
+                Ok(())
+            }
+            Err(err) => Err(err),
+        },
+    };
     rt.pop_roots(root_mark);
-    if let Err(err) = res {
-        let reason = rt.vm_error_to_thrown_public(realm, err)?;
-        reject_promise(rt, promise, reason);
-    }
+    outcome?;
     Ok(p_val)
 }
 

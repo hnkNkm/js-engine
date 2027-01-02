@@ -59,11 +59,20 @@ struct CallFrame {
 }
 
 #[derive(Debug, Default)]
+struct SweepState {
+    started: bool,
+    arena: usize,
+    cursor: usize,
+}
+
+const SWEEP_ARENA_COUNT: usize = 14;
+
+#[derive(Debug, Default)]
 enum GcPhase {
     #[default]
     Idle,
     Marking(Tracer),
-    Sweeping,
+    Sweeping(SweepState),
 }
 
 pub struct Runtime {
@@ -121,8 +130,14 @@ impl Runtime {
         rt
     }
 
+    /// Creates a realm. Destroyed realm slots are reused (except the default
+    /// realm 0, which cannot be destroyed) to keep the realm table bounded.
     pub fn create_realm(&mut self) -> RealmId {
-        let id = RealmId(u32::try_from(self.realms.len()).expect("too many realms"));
+        let reuse_index = self.realms.iter().position(|realm| realm.destroyed);
+        let id = match reuse_index {
+            Some(idx) => RealmId(idx as u32),
+            None => RealmId(u32::try_from(self.realms.len()).expect("too many realms")),
+        };
         let object_proto = self.heap.alloc_object(None);
         let array_proto = self.heap.alloc_object(Some(object_proto));
         let string_proto = self.heap.alloc_object(Some(object_proto));
@@ -152,7 +167,7 @@ impl Runtime {
         let eval_error_proto = self.heap.alloc_object(Some(error_proto));
         let aggregate_error_proto = self.heap.alloc_object(Some(error_proto));
         let global_object = self.heap.alloc_object(Some(object_proto));
-        self.realms.push(RealmData {
+        let realm_data = RealmData {
             id,
             object_proto,
             array_proto,
@@ -186,9 +201,48 @@ impl Runtime {
             global_lexicals: HashMap::new(),
             module_cache: HashMap::new(),
             promise_rejection_tracker: JsValue::UNDEFINED,
-        });
+            destroyed: false,
+        };
+        if let Some(idx) = reuse_index {
+            self.realms[idx] = realm_data;
+        } else {
+            self.realms.push(realm_data);
+        }
         install_default_builtins(self, id);
         id
+    }
+
+    /// Returns true when `realm` exists and has not been destroyed.
+    #[inline]
+    pub fn is_realm_alive(&self, realm: RealmId) -> bool {
+        self.realms
+            .get(realm.0 as usize)
+            .is_some_and(|data| !data.destroyed)
+    }
+
+    /// Destroys a non-default realm and releases its root set. Prototypes,
+    /// globals, lexicals, module cache entries and the rejection tracker become
+    /// collectible on the next GC; `RealmId` indices are never shifted and the
+    /// slot may be reused by a later `create_realm()`.
+    ///
+    /// Returns `false` for the default realm (realm 0), unknown or already
+    /// destroyed realms. Jobs already sitting in the shared microtask queue are
+    /// not tagged with a realm and are left for the embedder to drain first.
+    pub fn destroy_realm(&mut self, realm: RealmId) -> bool {
+        if realm.0 == 0 {
+            return false;
+        }
+        let Some(data) = self.realms.get_mut(realm.0 as usize) else {
+            return false;
+        };
+        if data.destroyed {
+            return false;
+        }
+        data.destroyed = true;
+        data.global_lexicals.clear();
+        data.module_cache.clear();
+        data.promise_rejection_tracker = JsValue::UNDEFINED;
+        true
     }
 
     pub fn next_random_u64(&mut self) -> u64 {
@@ -222,7 +276,11 @@ impl Runtime {
     }
 
     pub fn set_promise_rejection_tracker(&mut self, realm: RealmId, callback: JsValue) {
+        if !self.is_realm_alive(realm) {
+            return;
+        }
         self.realms[realm.0 as usize].promise_rejection_tracker = callback;
+        self.heap.write_barrier(callback);
     }
 
     pub(crate) fn notify_promise_rejection(
@@ -235,6 +293,9 @@ impl Runtime {
             return;
         }
         let realm = self.default_realm();
+        if !self.is_realm_alive(realm) {
+            return;
+        }
         let tracker = self.realms[realm.0 as usize].promise_rejection_tracker;
         if !tracker.is_function() && !tracker.is_native_fn() {
             return;
@@ -267,6 +328,12 @@ impl Runtime {
         total = total.saturating_add(self.heap.bigints.live_count().saturating_mul(48));
         total = total.saturating_add(self.heap.host_objects.live_count().saturating_mul(64));
         total = total.saturating_add(self.heap.async_frames.live_count().saturating_mul(256));
+        total = total.saturating_add(
+            self.heap
+                .native_fns_live_count()
+                .saturating_mul(std::mem::size_of::<crate::heap::NativeFunctionEntry>()),
+        );
+        total = total.saturating_add(self.heap.symbols_live_count().saturating_mul(24));
         for id in self.heap.buffers.iter_live_ids() {
             total = total.saturating_add(self.heap.buffers.get(id).len());
         }
@@ -296,6 +363,9 @@ impl Runtime {
     }
 
     pub fn set_global(&mut self, realm: RealmId, name: AtomId, value: JsValue) {
+        if !self.is_realm_alive(realm) {
+            return;
+        }
         let global_obj = self.realms[realm.0 as usize].global_object;
         self.heap.set_own_property_with_flags(
             global_obj,
@@ -306,6 +376,9 @@ impl Runtime {
     }
 
     pub fn get_global(&self, realm: RealmId, name: AtomId) -> JsValue {
+        if !self.is_realm_alive(realm) {
+            return JsValue::UNDEFINED;
+        }
         if let Some(binding) = self.realms[realm.0 as usize].global_lexicals.get(&name) {
             return if binding.value.is_tdz() {
                 JsValue::UNDEFINED
@@ -323,6 +396,9 @@ impl Runtime {
     }
 
     pub fn delete_global_str(&mut self, realm: RealmId, name: &str) -> bool {
+        if !self.is_realm_alive(realm) {
+            return false;
+        }
         let atom = self.atoms.intern(name);
         let global_obj = self.realms[realm.0 as usize].global_object;
         self.heap.delete_own_property(global_obj, atom.into())
@@ -356,10 +432,14 @@ impl Runtime {
         let _ = self.gc_safepoint();
         let buf_len = bytes.len();
         let buf_id = self.heap.alloc_buffer(bytes);
-        let proto = self.realms[realm.0 as usize].array_buffer_proto;
+        let proto = self
+            .realms
+            .get(realm.0 as usize)
+            .filter(|r| !r.destroyed)
+            .map(|r| r.array_buffer_proto);
         let obj = self
             .heap
-            .alloc_object_with_exotic(Some(proto), ExoticData::ArrayBuffer(buf_id));
+            .alloc_object_with_exotic(proto, ExoticData::ArrayBuffer(buf_id));
         self.heap.set_own_property_with_flags(
             obj,
             AtomId::BYTE_LENGTH.into(),
@@ -439,8 +519,25 @@ impl Runtime {
 
     pub fn alloc_object(&mut self, realm: RealmId) -> ObjectId {
         let _ = self.gc_safepoint();
-        let proto = self.realms[realm.0 as usize].object_proto;
-        self.heap.alloc_object(Some(proto))
+        let proto = self
+            .realms
+            .get(realm.0 as usize)
+            .filter(|r| !r.destroyed)
+            .map(|r| r.object_proto);
+        self.heap.alloc_object(proto)
+    }
+
+    /// Number of live, GC-managed native function entries.
+    #[inline]
+    pub fn native_fn_count(&self) -> usize {
+        self.heap.native_fns_live_count()
+    }
+
+    /// Number of live symbols (well-known, `Symbol.for` registry and reachable
+    /// ordinary symbols).
+    #[inline]
+    pub fn live_symbol_count(&self) -> usize {
+        self.heap.symbols_live_count()
     }
 
     pub fn get_object_prop_str(
@@ -677,6 +774,7 @@ impl Runtime {
     }
 
     pub fn enqueue_microtask(&mut self, job: JsValue) {
+        self.heap.write_barrier(job);
         self.microtasks.enqueue(job);
     }
 
@@ -688,6 +786,12 @@ impl Runtime {
         settled_val: JsValue,
         is_reject: bool,
     ) {
+        self.heap.write_barrier(on_fulfill);
+        self.heap.write_barrier(on_reject);
+        if let Some(target) = target {
+            self.heap.write_barrier(JsValue::from_object(target));
+        }
+        self.heap.write_barrier(settled_val);
         self.microtasks.enqueue_job(MicrotaskJob::PromiseReaction {
             on_fulfill,
             on_reject,
@@ -711,6 +815,9 @@ impl Runtime {
     }
 
     pub fn drain_microtasks(&mut self, realm: RealmId) -> Result<usize, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let mut count = 0usize;
         while let Some(job) = self.microtasks.pop() {
             match job {
@@ -790,6 +897,9 @@ impl Runtime {
         gen_id: ObjectId,
         mode: ResumeMode,
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let ex = self.heap.objects.get(gen_id.0).exotic;
         let (status, snap) = match self.heap.exotics.get_mut(ex) {
             ExoticData::Generator(gen_state) => {
@@ -905,6 +1015,9 @@ impl Runtime {
         is_reject: bool,
     ) -> Result<(), VmError> {
         let snap = self.heap.async_frames.get(frame_id.0).clone();
+        if !self.is_realm_alive(snap.realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let max_regs = snap.regs.len();
         let reg_base = self.regs.len();
         self.regs.extend_from_slice(&snap.regs);
@@ -1047,6 +1160,9 @@ impl Runtime {
         source_override: Option<&str>,
         dump_bc: bool,
     ) -> Result<ObjectId, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let (canonical_id, source) = if let Some(s) = source_override {
             (specifier.to_string(), s.to_string())
         } else {
@@ -1123,6 +1239,9 @@ impl Runtime {
         source: &str,
         dump_bc: bool,
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let chunk = self
             .compile(source, dump_bc)
             .map_err(VmError::SyntaxError)?;
@@ -1136,6 +1255,9 @@ impl Runtime {
         dump_bc: bool,
         inherited_strict: bool,
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let chunk = self
             .compile_script_with_strict(source, dump_bc, inherited_strict)
             .map_err(VmError::SyntaxError)?;
@@ -1147,6 +1269,9 @@ impl Runtime {
         realm: RealmId,
         chunk: BytecodeChunk,
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let global_this = JsValue::from_object(self.realms[realm.0 as usize].global_object);
         self.execute_chunk_with_this(realm, chunk, global_this)
     }
@@ -1157,6 +1282,9 @@ impl Runtime {
         chunk: BytecodeChunk,
         this_val: JsValue,
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         if self.frames.is_empty() {
             self.fuel = self.max_fuel;
             self.interrupt.clear();
@@ -1291,6 +1419,9 @@ impl Runtime {
         this_val: JsValue,
         args: &[JsValue],
     ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         if let Some(nf_id) = callee.as_native_fn() {
             return self.call_native(nf_id, realm, this_val, args);
         }
@@ -1308,6 +1439,9 @@ impl Runtime {
             let js_fn = self.heap.functions.get(fn_id.0);
             (js_fn.proto_id, js_fn.upvalues.clone(), js_fn.realm)
         };
+        if !self.is_realm_alive(fn_realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let (max_regs, param_count, is_async, is_generator, is_arrow, is_strict) = {
             let proto = &self.heap.protos[proto_id as usize];
             (
@@ -1418,7 +1552,25 @@ impl Runtime {
         this_val: JsValue,
         args: &[JsValue],
     ) -> Result<JsValue, VmError> {
-        let kind = self.heap.native_fns[nf_id.0 as usize].kind.clone();
+        let Some(entry) = self.heap.native_fn(nf_id) else {
+            return Err(VmError::TypeError(
+                "native function is no longer alive".into(),
+            ));
+        };
+        let kind = entry.kind.clone();
+        let root = self.push_root(JsValue::from_native_fn(nf_id));
+        let result = self.call_native_kind(kind, realm, this_val, args);
+        self.pop_roots(root);
+        result
+    }
+
+    fn call_native_kind(
+        &mut self,
+        kind: NativeKind,
+        realm: RealmId,
+        this_val: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
         match kind {
             NativeKind::Plain(func) => func(self, realm, this_val, args),
             NativeKind::PromiseSettler { promise, is_reject } => {
@@ -1638,26 +1790,71 @@ impl Runtime {
                         self.trace_one_node(node, &mut tracer);
                     }
                     self.mark_ephemerons(&mut tracer);
-                    self.gc_phase = GcPhase::Sweeping;
+                    self.gc_phase = GcPhase::Sweeping(SweepState::default());
                 } else {
                     self.gc_phase = GcPhase::Marking(tracer);
                 }
                 false
             }
-            GcPhase::Sweeping => {
-                let mut tracer = Tracer::new();
-                let barriers = std::mem::take(&mut self.heap.barrier_buffer);
-                for v in barriers {
-                    tracer.mark_value(v);
+            GcPhase::Sweeping(mut state) => {
+                if !state.started {
+                    let mut tracer = Tracer::new();
+                    let barriers = std::mem::take(&mut self.heap.barrier_buffer);
+                    for v in barriers {
+                        tracer.mark_value(v);
+                    }
+                    self.scan_roots(&mut tracer);
+                    while let Some(node) = tracer.gray_stack.pop() {
+                        self.trace_one_node(node, &mut tracer);
+                    }
+                    self.mark_ephemerons(&mut tracer);
+                    self.prune_weak_containers();
+                    self.heap.begin_sweep_all();
+                    state.started = true;
                 }
-                self.scan_roots(&mut tracer);
-                while let Some(node) = tracer.gray_stack.pop() {
-                    self.trace_one_node(node, &mut tracer);
+                let budget = work_budget.max(1);
+                let mut used = 0usize;
+                while used < budget && state.arena < SWEEP_ARENA_COUNT {
+                    let remaining = budget - used;
+                    let arena = state.arena;
+                    let cursor = &mut state.cursor;
+                    let (scanned, done) = match arena {
+                        0 => self.heap.objects.sweep_white_prefix(cursor, remaining),
+                        1 => self.heap.prop_slots.sweep_white_prefix(cursor, remaining),
+                        2 => self.heap.accessors.sweep_white_prefix(cursor, remaining),
+                        3 => self.heap.exotics.sweep_white_prefix(cursor, remaining),
+                        4 => self.heap.async_frames.sweep_white_prefix(cursor, remaining),
+                        5 => self.heap.buffers.sweep_white_prefix(cursor, remaining),
+                        6 => self.heap.arrays.sweep_white_prefix(cursor, remaining),
+                        7 => self.heap.functions.sweep_white_prefix(cursor, remaining),
+                        8 => self.heap.upvalues.sweep_white_prefix(cursor, remaining),
+                        9 => self.heap.strings.sweep_white_prefix(cursor, remaining),
+                        10 => self.heap.bigints.sweep_white_prefix(cursor, remaining),
+                        11 => self.heap.host_objects.sweep_white_prefix(cursor, remaining),
+                        12 => self.heap.native_fns.sweep_prefix(cursor, remaining),
+                        _ => self.heap.symbols.sweep_white_prefix(cursor, remaining),
+                    };
+                    used = used.saturating_add(scanned);
+                    if done {
+                        state.arena += 1;
+                        state.cursor = 0;
+                    } else if scanned == 0 {
+                        break;
+                    }
                 }
-                self.mark_ephemerons(&mut tracer);
-                self.sweep_all();
-                self.gc_phase = GcPhase::Idle;
-                true
+                if state.arena >= SWEEP_ARENA_COUNT {
+                    self.heap.finish_sweep_all();
+                    self.heap.incremental_active = false;
+                    self.heap.barrier_buffer.clear();
+                    self.heap.gc_collections += 1;
+                    self.heap.allocs_since_gc = 0;
+                    self.heap.gc_threshold = (self.heap.total_live_allocations() * 2).max(2048);
+                    self.gc_phase = GcPhase::Idle;
+                    true
+                } else {
+                    self.gc_phase = GcPhase::Sweeping(state);
+                    false
+                }
             }
         }
     }
@@ -1699,6 +1896,9 @@ impl Runtime {
         }
 
         for realm in &self.realms {
+            if realm.destroyed {
+                continue;
+            }
             tracer.mark_object(realm.object_proto);
             tracer.mark_object(realm.array_proto);
             tracer.mark_object(realm.string_proto);
@@ -1737,56 +1937,15 @@ impl Runtime {
             }
         }
 
-        for nf in &self.heap.native_fns {
-            if let Some(backing) = nf.backing_object {
-                tracer.mark_object(backing);
-            }
-            match &nf.kind {
-                NativeKind::Plain(_) => {}
-                NativeKind::PromiseSettler { promise, .. } => tracer.mark_object(*promise),
-                NativeKind::PromiseAllStep {
-                    results,
-                    remaining,
-                    target,
-                    ..
-                }
-                | NativeKind::PromiseAllSettledStep {
-                    results,
-                    remaining,
-                    target,
-                    ..
-                } => {
-                    tracer.mark_array(*results);
-                    tracer.mark_object(*remaining);
-                    tracer.mark_object(*target);
-                }
-                NativeKind::PromiseAnyRejectStep {
-                    errors,
-                    remaining,
-                    target,
-                    ..
-                } => {
-                    tracer.mark_array(*errors);
-                    tracer.mark_object(*remaining);
-                    tracer.mark_object(*target);
-                }
-                NativeKind::PromiseFinally {
-                    callback, target, ..
-                } => {
-                    tracer.mark_value(*callback);
-                    tracer.mark_object(*target);
-                }
-                NativeKind::Bound {
-                    target,
-                    bound_this,
-                    bound_args,
-                } => {
-                    tracer.mark_value(*target);
-                    tracer.mark_value(*bound_this);
-                    for &arg in bound_args {
-                        tracer.mark_value(arg);
-                    }
-                }
+        // Well-known symbols are fixed roots; `Symbol.for` registry entries stay
+        // alive until the runtime itself is dropped. Ordinary symbols are only
+        // marked through values, live object shapes and other roots below.
+        for id in 0..=SymbolId::ASYNC_ITERATOR.0 {
+            tracer.mark_symbol(SymbolId(id));
+        }
+        for id in self.heap.symbols.iter_live_ids() {
+            if self.heap.symbols.get(id).registry_key.is_some() {
+                tracer.mark_symbol(SymbolId(id));
             }
         }
 
@@ -1835,8 +1994,14 @@ impl Runtime {
                 if rec.exotic != ObjectRecord::NO_EXOTIC {
                     tracer.mark_exotic(ExoticId(rec.exotic));
                 }
-                if let Some(proto) = self.heap.shapes.get(rec.shape).prototype {
+                let shape = self.heap.shapes.get(rec.shape);
+                if let Some(proto) = shape.prototype {
                     tracer.mark_object(proto);
+                }
+                for entry in &shape.entries {
+                    if let PropKey::Symbol(sym) = entry.key {
+                        tracer.mark_symbol(sym);
+                    }
                 }
                 let slots = self.heap.prop_slots.get(rec.slots.0);
                 for &val in &slots.values {
@@ -2026,6 +2191,78 @@ impl Runtime {
                     tracer.mark_upvalue(uv);
                 }
             }
+            GcNode::NativeFn(id) => {
+                let Some(entry) = self.heap.native_fn(id) else {
+                    return;
+                };
+                if entry.color != MarkColor::White {
+                    return;
+                }
+                if let Some(entry) = self.heap.native_fn_mut(id) {
+                    entry.color = MarkColor::Black;
+                }
+                let Some(entry) = self.heap.native_fn(id) else {
+                    return;
+                };
+                if let Some(backing) = entry.backing_object {
+                    tracer.mark_object(backing);
+                }
+                match &entry.kind {
+                    NativeKind::Plain(_) => {}
+                    NativeKind::PromiseSettler { promise, .. } => tracer.mark_object(*promise),
+                    NativeKind::PromiseAllStep {
+                        results,
+                        remaining,
+                        target,
+                        ..
+                    }
+                    | NativeKind::PromiseAllSettledStep {
+                        results,
+                        remaining,
+                        target,
+                        ..
+                    } => {
+                        tracer.mark_array(*results);
+                        tracer.mark_object(*remaining);
+                        tracer.mark_object(*target);
+                    }
+                    NativeKind::PromiseAnyRejectStep {
+                        errors,
+                        remaining,
+                        target,
+                        ..
+                    } => {
+                        tracer.mark_array(*errors);
+                        tracer.mark_object(*remaining);
+                        tracer.mark_object(*target);
+                    }
+                    NativeKind::PromiseFinally {
+                        callback, target, ..
+                    } => {
+                        tracer.mark_value(*callback);
+                        tracer.mark_object(*target);
+                    }
+                    NativeKind::Bound {
+                        target,
+                        bound_this,
+                        bound_args,
+                    } => {
+                        tracer.mark_value(*target);
+                        tracer.mark_value(*bound_this);
+                        for &arg in bound_args {
+                            tracer.mark_value(arg);
+                        }
+                    }
+                }
+            }
+            GcNode::Symbol(id) => {
+                if !self.heap.symbols.is_live(id.0)
+                    || self.heap.symbols.color(id.0) != MarkColor::White
+                {
+                    return;
+                }
+                self.heap.symbols.set_color(id.0, MarkColor::Black);
+            }
             GcNode::Buffer(id) => {
                 if !self.heap.buffers.is_live(id.0)
                     || self.heap.buffers.color(id.0) != MarkColor::White
@@ -2056,6 +2293,13 @@ impl Runtime {
             GcNode::Function(id) => {
                 self.heap.functions.is_live(id.0)
                     && self.heap.functions.color(id.0) == MarkColor::White
+            }
+            GcNode::NativeFn(id) => self
+                .heap
+                .native_fn(id)
+                .is_some_and(|entry| entry.color == MarkColor::White),
+            GcNode::Symbol(id) => {
+                self.heap.symbols.is_live(id.0) && self.heap.symbols.color(id.0) == MarkColor::White
             }
             GcNode::Upvalue(id) => {
                 self.heap.upvalues.is_live(id.0)
@@ -2120,7 +2364,7 @@ impl Runtime {
         }
     }
 
-    fn sweep_all(&mut self) {
+    fn prune_weak_containers(&mut self) {
         // Prune dead weak keys before sweeping objects so colors are still accurate.
         let live_exotics: Vec<u32> = self.heap.exotics.iter_live_ids().collect();
         for ex_id in live_exotics {
@@ -2167,24 +2411,6 @@ impl Runtime {
                 *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakSet(filtered);
             }
         }
-
-        self.heap.objects.sweep_white();
-        self.heap.prop_slots.sweep_white();
-        self.heap.accessors.sweep_white();
-        self.heap.exotics.sweep_white();
-        self.heap.async_frames.sweep_white();
-        self.heap.buffers.sweep_white();
-        self.heap.arrays.sweep_white();
-        self.heap.functions.sweep_white();
-        self.heap.upvalues.sweep_white();
-        self.heap.strings.sweep_white();
-        self.heap.bigints.sweep_white();
-        self.heap.host_objects.sweep_white();
-        self.heap.incremental_active = false;
-        self.heap.barrier_buffer.clear();
-        self.heap.gc_collections += 1;
-        self.heap.allocs_since_gc = 0;
-        self.heap.gc_threshold = (self.heap.total_live_allocations() * 2).max(2048);
     }
 
     pub fn to_primitive(
@@ -2513,13 +2739,16 @@ impl Runtime {
         is_construct: bool,
     ) -> Result<Option<JsValue>, VmError> {
         if let Some(nf_id) = callee.as_native_fn() {
-            if is_construct && !self.heap.native_fns[nf_id.0 as usize].is_constructor {
+            let Some(entry) = self.heap.native_fn(nf_id) else {
+                return Err(VmError::TypeError("value is not a function".into()));
+            };
+            if is_construct && !entry.is_constructor {
                 return Err(VmError::TypeError("value is not a constructor".into()));
             }
             if is_construct {
                 if let NativeKind::Bound {
                     target, bound_args, ..
-                } = self.heap.native_fns[nf_id.0 as usize].kind.clone()
+                } = entry.kind.clone()
                 {
                     let mut combined = Vec::with_capacity(bound_args.len() + args.len());
                     combined.extend_from_slice(&bound_args);
@@ -2560,6 +2789,9 @@ impl Runtime {
             let f = self.heap.functions.get(fn_id.0);
             (f.proto_id, f.upvalues.clone(), f.realm)
         };
+        if !self.is_realm_alive(new_realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let (new_max_regs, param_count, is_async, is_generator, is_arrow, is_strict) = {
             let p = &self.heap.protos[new_proto_id as usize];
             (
@@ -4354,6 +4586,7 @@ impl Runtime {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             Some(self.heap.ensure_fn_backing_object(fn_id, obj_proto))
         } else if let Some(nf_id) = val.as_native_fn() {
+            self.heap.native_fn(nf_id)?;
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             Some(self.heap.ensure_native_backing_object(nf_id, obj_proto))
         } else {
@@ -4367,9 +4600,15 @@ impl Runtime {
                 return Some(JsValue::from_function(crate::arena::FunctionId(fid)));
             }
         }
-        for (i, nf) in self.heap.native_fns.iter().enumerate() {
-            if nf.backing_object == Some(backing) {
-                return Some(JsValue::from_native_fn(NativeFnId(i as u32)));
+        for id in self.heap.native_fns.iter_live_ids() {
+            if self
+                .heap
+                .native_fns
+                .get_live(id as usize)
+                .map(|nf| nf.backing_object)
+                == Some(Some(backing))
+            {
+                return Some(JsValue::from_native_fn(NativeFnId(id)));
             }
         }
         None
@@ -4542,16 +4781,16 @@ impl Runtime {
             let fn_proto = self.realms[realm.0 as usize].function_proto;
             self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
-            if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
+            let Some(entry) = self.heap.native_fn(nf_id) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if let Some(backing) = entry.backing_object {
                 if self.heap.has_property(backing, pk) {
                     return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
                 }
             }
             if key == AtomId::NAME {
-                let name = self
-                    .atoms
-                    .get(self.heap.native_fns[nf_id.0 as usize].name)
-                    .to_string();
+                let name = self.atoms.get(entry.name).to_string();
                 return Ok(self.alloc_string_value(&name));
             }
             if key == AtomId::LENGTH {
@@ -4747,7 +4986,9 @@ impl Runtime {
             let backing = if let Some(fid) = obj_val.as_function() {
                 self.heap.functions.get(fid.0).backing_object
             } else if let Some(nf_id) = obj_val.as_native_fn() {
-                self.heap.native_fns[nf_id.0 as usize].backing_object
+                self.heap
+                    .native_fn(nf_id)
+                    .and_then(|entry| entry.backing_object)
             } else {
                 None
             };
@@ -4984,7 +5225,11 @@ impl Runtime {
             return self.heap.functions.get(fn_id.0).prototype_prop;
         }
         if let Some(nf_id) = ctor.as_native_fn() {
-            if let Some(backing) = self.heap.native_fns[nf_id.0 as usize].backing_object {
+            if let Some(backing) = self
+                .heap
+                .native_fn(nf_id)
+                .and_then(|entry| entry.backing_object)
+            {
                 return self
                     .heap
                     .get_property(backing, AtomId::PROTOTYPE)
@@ -5359,8 +5604,7 @@ impl Runtime {
         } else if let Some(sym) = v.as_symbol() {
             let desc = self
                 .heap
-                .symbols
-                .get(sym.0 as usize)
+                .symbol_entry(sym)
                 .and_then(|s| s.description)
                 .map(|a| self.atoms.get(a))
                 .unwrap_or("");
@@ -5396,6 +5640,14 @@ impl TraceSink for TempRootSink<'_> {
     #[inline]
     fn mark_function(&mut self, id: FunctionId) {
         self.0.push(JsValue::from_function(id));
+    }
+    #[inline]
+    fn mark_native_fn(&mut self, id: NativeFnId) {
+        self.0.push(JsValue::from_native_fn(id));
+    }
+    #[inline]
+    fn mark_symbol(&mut self, id: SymbolId) {
+        self.0.push(JsValue::from_symbol(id));
     }
     #[inline]
     fn mark_upvalue(&mut self, _id: UpvalueId) {}

@@ -1,9 +1,9 @@
 use js_common::AtomId;
 
-use crate::arena::{NativeFnId, RealmId};
+use crate::arena::RealmId;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
-use crate::heap::{NativeFunctionEntry, NativeKind};
+use crate::heap::NativeKind;
 use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -140,6 +140,7 @@ fn proto_bind(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    rt.gc_safepoint()?;
     if !this.is_function() {
         return Err(VmError::TypeError(
             "Function.prototype.bind called on non-function".into(),
@@ -162,26 +163,26 @@ fn proto_bind(
             rt.heap.functions.get(fid.0).is_constructor,
         )
     } else if let Some(nf) = this.as_native_fn() {
-        let entry = &rt.heap.native_fns[nf.0 as usize];
-        (
-            format!("bound {}", rt.atoms.get(entry.name)),
-            entry.is_constructor,
-        )
+        match rt.heap.native_fn(nf) {
+            Some(entry) => (
+                format!("bound {}", rt.atoms.get(entry.name)),
+                entry.is_constructor,
+            ),
+            None => ("bound".into(), false),
+        }
     } else {
         ("bound".into(), false)
     };
     let name_atom = rt.intern(&target_name);
-    let id = NativeFnId(u32::try_from(rt.heap.native_fns.len()).expect("native fn overflow"));
-    rt.heap.native_fns.push(NativeFunctionEntry {
-        name: name_atom,
-        kind: NativeKind::Bound {
+    let id = rt.heap.register_native_kind_with_ctor(
+        name_atom,
+        NativeKind::Bound {
             target: this,
             bound_this,
             bound_args,
         },
-        backing_object: None,
-        is_constructor: is_ctor,
-    });
+        is_ctor,
+    );
     Ok(JsValue::from_native_fn(id))
 }
 
@@ -200,7 +201,12 @@ fn proto_to_string(
         return Ok(rt.alloc_string_value(&format!("function {name}() {{ [bytecode] }}")));
     }
     if let Some(nf) = this.as_native_fn() {
-        let name = rt.atoms.get(rt.heap.native_fns[nf.0 as usize].name);
+        let Some(entry) = rt.heap.native_fn(nf) else {
+            return Err(VmError::TypeError(
+                "Function.prototype.toString requires a function".into(),
+            ));
+        };
+        let name = rt.atoms.get(entry.name).to_string();
         return Ok(rt.alloc_string_value(&format!("function {name}() {{ [native code] }}")));
     }
     Err(VmError::TypeError(

@@ -74,6 +74,7 @@ fn ctor_symbol(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    rt.gc_safepoint()?;
     let desc = match args.first().copied() {
         None => None,
         Some(v) if v.is_undefined() => None,
@@ -97,9 +98,9 @@ fn static_for(
         .map(|&v| rt.format_value(v))
         .unwrap_or_else(|| "undefined".into());
     let key = rt.atoms.intern(&key_s);
-    for (idx, entry) in rt.heap.symbols.iter().enumerate() {
-        if entry.registry_key == Some(key) {
-            return Ok(JsValue::from_symbol(SymbolId(idx as u32)));
+    for idx in rt.heap.symbols.iter_live_ids() {
+        if rt.heap.symbols.get(idx).registry_key == Some(key) {
+            return Ok(JsValue::from_symbol(SymbolId(idx)));
         }
     }
     let id = rt.heap.alloc_symbol(Some(key), Some(key));
@@ -115,11 +116,7 @@ fn static_key_for(
     let Some(sym) = args.first().copied().and_then(|v| v.as_symbol()) else {
         return Err(VmError::TypeError("Symbol.keyFor requires a symbol".into()));
     };
-    let key = rt
-        .heap
-        .symbols
-        .get(sym.0 as usize)
-        .and_then(|e| e.registry_key);
+    let key = rt.heap.symbol_entry(sym).and_then(|e| e.registry_key);
     match key {
         Some(atom) => {
             let s = rt.atoms.get(atom).to_string();
@@ -155,11 +152,7 @@ fn proto_description(
             "Symbol.prototype.description requires a symbol".into(),
         ));
     };
-    let desc = rt
-        .heap
-        .symbols
-        .get(sym.0 as usize)
-        .and_then(|e| e.description);
+    let desc = rt.heap.symbol_entry(sym).and_then(|e| e.description);
     match desc {
         Some(atom) => {
             let s = rt.atoms.get(atom).to_string();

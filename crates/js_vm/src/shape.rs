@@ -238,10 +238,17 @@ impl ShapeTree {
             });
             return (next_id, existing.offset);
         }
-        for &(edge_key, edge_flags, target) in &self.shapes[from.0 as usize].transitions {
-            if edge_key == key && edge_flags == flags {
-                let slot = self.shapes[target.0 as usize].lookup(key).unwrap();
-                return (target, slot);
+        // Symbol IDs are GC-managed and may be reused. Cache transitions only
+        // for interned atom keys so a stale SymbolId in the transition tree can
+        // never alias a newly allocated symbol. Symbol-keyed shapes remain
+        // reachable through live ObjectRecord.shape references and their keys
+        // are traced from there.
+        if let PropKey::Atom(_) = key {
+            for &(edge_key, edge_flags, target) in &self.shapes[from.0 as usize].transitions {
+                if edge_key == key && edge_flags == flags {
+                    let slot = self.shapes[target.0 as usize].lookup(key).unwrap();
+                    return (target, slot);
+                }
             }
         }
         let prototype = self.shapes[from.0 as usize].prototype;
@@ -261,9 +268,11 @@ impl ShapeTree {
             entries,
             transitions: Vec::new(),
         });
-        self.shapes[from.0 as usize]
-            .transitions
-            .push((key, flags, next_id));
+        if let PropKey::Atom(_) = key {
+            self.shapes[from.0 as usize]
+                .transitions
+                .push((key, flags, next_id));
+        }
         (next_id, slot_offset)
     }
 

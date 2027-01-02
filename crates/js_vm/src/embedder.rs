@@ -193,6 +193,9 @@ pub struct RealmData {
     pub global_lexicals: HashMap<AtomId, GlobalLexicalBinding>,
     pub module_cache: HashMap<String, ObjectId>,
     pub promise_rejection_tracker: JsValue,
+    /// Set by `Runtime::destroy_realm`. Destroyed realms are skipped by GC
+    /// root scanning and their slot can be reused by `Runtime::create_realm`.
+    pub destroyed: bool,
 }
 
 #[derive(Clone, Debug)]

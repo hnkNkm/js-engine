@@ -6,8 +6,8 @@ use js_common::AtomId;
 
 use crate::arena::{
     AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
-    NativeFnId, ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, TypedArena,
-    UpvalueId,
+    MarkColor, NativeFnId, ObjectId, PropStorageId, RealmId, ShapeId, StringId, SweepMode,
+    SymbolId, TypedArena, UpvalueId,
 };
 use crate::bigint::JsBigInt;
 use crate::builtins::collections::{MapRecord, SetRecord};
@@ -186,11 +186,161 @@ pub struct JsUpvalue {
 
 pub type NativeFn = fn(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>;
 
+fn collected_native_fn(
+    _rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Err(VmError::TypeError(
+        "native function is no longer alive".into(),
+    ))
+}
+
 pub struct NativeFunctionEntry {
     pub name: AtomId,
     pub kind: NativeKind,
     pub backing_object: Option<ObjectId>,
     pub is_constructor: bool,
+    pub live: bool,
+    pub color: MarkColor,
+}
+
+/// GC-managed table of native function entries. Slots are never removed from
+/// the backing `Vec` (so `NativeFnId` indices remain addressable for safe
+/// lookups), but dead slots are reused via a free list and hold only inert
+/// placeholder values.
+pub struct NativeFnTable {
+    entries: Vec<NativeFunctionEntry>,
+    free_list: Vec<u32>,
+    live_count: usize,
+    sweep_mode: SweepMode,
+}
+
+impl NativeFnTable {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            free_list: Vec::new(),
+            live_count: 0,
+            sweep_mode: SweepMode::Normal,
+        }
+    }
+
+    fn alloc(&mut self, mut entry: NativeFunctionEntry) -> u32 {
+        self.live_count += 1;
+        let idx = if let Some(idx) = self.free_list.pop() {
+            let idx = idx as usize;
+            entry.live = true;
+            entry.color = self.sweep_mode.alloc_color(idx);
+            self.entries[idx] = entry;
+            idx
+        } else {
+            let idx = self.entries.len();
+            entry.live = true;
+            entry.color = self.sweep_mode.alloc_color(idx);
+            self.entries.push(entry);
+            idx
+        };
+        idx as u32
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&NativeFunctionEntry> {
+        self.entries.get(idx)
+    }
+
+    #[inline]
+    pub fn get_live(&self, idx: usize) -> Option<&NativeFunctionEntry> {
+        self.entries.get(idx).filter(|entry| entry.live)
+    }
+
+    #[inline]
+    pub fn get_live_mut(&mut self, idx: usize) -> Option<&mut NativeFunctionEntry> {
+        self.entries.get_mut(idx).filter(|entry| entry.live)
+    }
+
+    #[inline]
+    pub fn is_live(&self, idx: usize) -> bool {
+        self.entries.get(idx).is_some_and(|entry| entry.live)
+    }
+
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count
+    }
+
+    pub fn iter_live_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| entry.live.then_some(i as u32))
+    }
+
+    pub(crate) fn begin_sweep(&mut self) {
+        self.sweep_mode = SweepMode::Pending;
+    }
+
+    pub(crate) fn finish_sweep(&mut self) {
+        self.sweep_mode = SweepMode::Normal;
+    }
+
+    pub(crate) fn sweep_prefix(&mut self, cursor: &mut usize, max_slots: usize) -> (usize, bool) {
+        let len = self.entries.len();
+        if *cursor >= len {
+            *cursor = 0;
+            self.sweep_mode = SweepMode::Done;
+            return (0, true);
+        }
+        let start = *cursor;
+        let max_slots = max_slots.max(1);
+        let end = start.saturating_add(max_slots).min(len);
+        self.sweep_mode = SweepMode::InProgress(start);
+        for idx in start..end {
+            let entry = &mut self.entries[idx];
+            if !entry.live {
+                continue;
+            }
+            if entry.color == MarkColor::White {
+                entry.live = false;
+                entry.color = MarkColor::White;
+                entry.name = AtomId::EMPTY;
+                entry.kind = NativeKind::Plain(collected_native_fn);
+                entry.backing_object = None;
+                entry.is_constructor = false;
+                self.free_list.push(idx as u32);
+                self.live_count -= 1;
+            } else {
+                entry.color = MarkColor::White;
+            }
+        }
+        if end >= len {
+            *cursor = 0;
+            self.sweep_mode = SweepMode::Done;
+            (end - start, true)
+        } else {
+            *cursor = end;
+            self.sweep_mode = SweepMode::InProgress(end);
+            (end - start, false)
+        }
+    }
+}
+
+static DEAD_NATIVE_FN_ENTRY: NativeFunctionEntry = NativeFunctionEntry {
+    name: AtomId::EMPTY,
+    kind: NativeKind::Plain(collected_native_fn),
+    backing_object: None,
+    is_constructor: false,
+    live: false,
+    color: MarkColor::White,
+};
+
+impl std::ops::Index<usize> for NativeFnTable {
+    type Output = NativeFunctionEntry;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.entries.get(idx).unwrap_or(&DEAD_NATIVE_FN_ENTRY)
+    }
 }
 
 pub struct Heap {
@@ -206,8 +356,8 @@ pub struct Heap {
     pub strings: TypedArena<JsHeapString>,
     pub bigints: TypedArena<JsBigInt>,
     pub host_objects: TypedArena<Rc<RefCell<dyn HostObject>>>,
-    pub native_fns: Vec<NativeFunctionEntry>,
-    pub symbols: Vec<SymbolEntry>,
+    pub native_fns: NativeFnTable,
+    pub symbols: TypedArena<SymbolEntry>,
     pub shapes: ShapeTree,
     pub protos: Vec<FunctionProto>,
     pub feedback: Vec<Vec<FeedbackSlot>>,
@@ -231,32 +381,30 @@ impl Default for Heap {
 
 impl Heap {
     pub fn new() -> Self {
-        let symbols = vec![
-            SymbolEntry {
-                description: Some(AtomId::ITERATOR),
+        let mut symbols = TypedArena::new();
+        for (expected, description) in [
+            SymbolId::ITERATOR,
+            SymbolId::TO_STRING_TAG,
+            SymbolId::TO_PRIMITIVE,
+            SymbolId::HAS_INSTANCE,
+            SymbolId::IS_CONCAT_SPREADABLE,
+            SymbolId::ASYNC_ITERATOR,
+        ]
+        .into_iter()
+        .zip([
+            AtomId::ITERATOR,
+            AtomId::TO_STRING_TAG,
+            AtomId::TO_PRIMITIVE,
+            AtomId::HAS_INSTANCE,
+            AtomId::IS_CONCAT_SPREADABLE,
+            AtomId::ASYNC_ITERATOR,
+        ]) {
+            let id = symbols.alloc(SymbolEntry {
+                description: Some(description),
                 registry_key: None,
-            },
-            SymbolEntry {
-                description: Some(AtomId::TO_STRING_TAG),
-                registry_key: None,
-            },
-            SymbolEntry {
-                description: Some(AtomId::TO_PRIMITIVE),
-                registry_key: None,
-            },
-            SymbolEntry {
-                description: Some(AtomId::HAS_INSTANCE),
-                registry_key: None,
-            },
-            SymbolEntry {
-                description: Some(AtomId::IS_CONCAT_SPREADABLE),
-                registry_key: None,
-            },
-            SymbolEntry {
-                description: Some(AtomId::ASYNC_ITERATOR),
-                registry_key: None,
-            },
-        ];
+            });
+            debug_assert_eq!(id, expected.0);
+        }
         Self {
             objects: TypedArena::new(),
             prop_slots: TypedArena::new(),
@@ -270,7 +418,7 @@ impl Heap {
             strings: TypedArena::new(),
             bigints: TypedArena::new(),
             host_objects: TypedArena::new(),
-            native_fns: Vec::new(),
+            native_fns: NativeFnTable::new(),
             symbols,
             shapes: ShapeTree::new(),
             protos: Vec::new(),
@@ -390,45 +538,87 @@ impl Heap {
         description: Option<AtomId>,
         registry_key: Option<AtomId>,
     ) -> SymbolId {
-        let id = SymbolId(u32::try_from(self.symbols.len()).expect("Symbol overflow"));
-        self.symbols.push(SymbolEntry {
+        self.allocs_since_gc += 1;
+        SymbolId(self.symbols.alloc(SymbolEntry {
             description,
             registry_key,
-        });
-        id
+        }))
+    }
+
+    #[inline]
+    pub fn symbol_entry(&self, id: SymbolId) -> Option<&SymbolEntry> {
+        if self.symbols.is_live(id.0) {
+            Some(self.symbols.get(id.0))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn symbols_live_count(&self) -> usize {
+        self.symbols.live_count()
+    }
+
+    fn alloc_native_entry(&mut self, entry: NativeFunctionEntry) -> NativeFnId {
+        self.allocs_since_gc += 1;
+        NativeFnId(self.native_fns.alloc(entry))
     }
 
     pub fn register_native_fn(&mut self, name: AtomId, func: NativeFn) -> NativeFnId {
-        let id = NativeFnId(u32::try_from(self.native_fns.len()).expect("native fn overflow"));
-        self.native_fns.push(NativeFunctionEntry {
+        self.alloc_native_entry(NativeFunctionEntry {
             name,
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: false,
-        });
-        id
+            live: false,
+            color: MarkColor::White,
+        })
     }
 
     pub fn register_native_ctor(&mut self, name: AtomId, func: NativeFn) -> NativeFnId {
-        let id = NativeFnId(u32::try_from(self.native_fns.len()).expect("native fn overflow"));
-        self.native_fns.push(NativeFunctionEntry {
+        self.alloc_native_entry(NativeFunctionEntry {
             name,
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: true,
-        });
-        id
+            live: false,
+            color: MarkColor::White,
+        })
     }
 
     pub fn register_native_kind(&mut self, name: AtomId, kind: NativeKind) -> NativeFnId {
-        let id = NativeFnId(u32::try_from(self.native_fns.len()).expect("native fn overflow"));
-        self.native_fns.push(NativeFunctionEntry {
+        self.register_native_kind_with_ctor(name, kind, false)
+    }
+
+    pub fn register_native_kind_with_ctor(
+        &mut self,
+        name: AtomId,
+        kind: NativeKind,
+        is_constructor: bool,
+    ) -> NativeFnId {
+        self.alloc_native_entry(NativeFunctionEntry {
             name,
             kind,
             backing_object: None,
-            is_constructor: false,
-        });
-        id
+            is_constructor,
+            live: false,
+            color: MarkColor::White,
+        })
+    }
+
+    #[inline]
+    pub fn native_fn(&self, id: NativeFnId) -> Option<&NativeFunctionEntry> {
+        self.native_fns.get_live(id.0 as usize)
+    }
+
+    #[inline]
+    pub fn native_fn_mut(&mut self, id: NativeFnId) -> Option<&mut NativeFunctionEntry> {
+        self.native_fns.get_live_mut(id.0 as usize)
+    }
+
+    #[inline]
+    pub fn native_fns_live_count(&self) -> usize {
+        self.native_fns.live_count()
     }
 
     pub fn alloc_async_frame(&mut self, frame: SuspendedAsyncFrame) -> AsyncFrameId {
@@ -448,6 +638,8 @@ impl Heap {
             && (val.is_object()
                 || val.is_array()
                 || val.is_js_function()
+                || val.is_native_fn()
+                || val.is_symbol()
                 || val.is_heap_str()
                 || val.is_host_object()
                 || val.is_accessor()
@@ -492,11 +684,18 @@ impl Heap {
         nf_id: NativeFnId,
         object_proto: ObjectId,
     ) -> ObjectId {
-        if let Some(existing) = self.native_fns[nf_id.0 as usize].backing_object {
+        let existing = self
+            .native_fn(nf_id)
+            .unwrap_or_else(|| panic!("dangling native fn id {}", nf_id.0))
+            .backing_object;
+        if let Some(existing) = existing {
             return existing;
         }
         let obj = self.alloc_object(Some(object_proto));
-        self.native_fns[nf_id.0 as usize].backing_object = Some(obj);
+        self.native_fn_mut(nf_id)
+            .expect("native function entry disappeared")
+            .backing_object = Some(obj);
+        self.write_barrier(JsValue::from_object(obj));
         obj
     }
 
@@ -518,6 +717,9 @@ impl Heap {
 
     pub fn set_own_property_key(&mut self, obj_id: ObjectId, key: PropKey, value: JsValue) -> bool {
         self.write_barrier(value);
+        if let PropKey::Symbol(sym) = key {
+            self.write_barrier(JsValue::from_symbol(sym));
+        }
         let rec = *self.objects.get(obj_id.0);
         if let Some(entry) = self.shapes.lookup_entry(rec.shape, key) {
             if entry.flags.is_accessor() {
@@ -555,6 +757,9 @@ impl Heap {
         flags: PropertyFlags,
     ) {
         self.write_barrier(value);
+        if let PropKey::Symbol(sym) = key {
+            self.write_barrier(JsValue::from_symbol(sym));
+        }
         let rec = *self.objects.get(obj_id.0);
         let (next_shape, offset) = self.shapes.transition_with_flags(rec.shape, key, flags);
         let slots = self.prop_slots.get_mut(rec.slots.0);
@@ -818,6 +1023,40 @@ impl Heap {
         self.exotics.is_live(id.0)
     }
 
+    pub(crate) fn begin_sweep_all(&mut self) {
+        self.objects.begin_sweep();
+        self.prop_slots.begin_sweep();
+        self.accessors.begin_sweep();
+        self.exotics.begin_sweep();
+        self.async_frames.begin_sweep();
+        self.buffers.begin_sweep();
+        self.arrays.begin_sweep();
+        self.functions.begin_sweep();
+        self.upvalues.begin_sweep();
+        self.strings.begin_sweep();
+        self.bigints.begin_sweep();
+        self.host_objects.begin_sweep();
+        self.native_fns.begin_sweep();
+        self.symbols.begin_sweep();
+    }
+
+    pub(crate) fn finish_sweep_all(&mut self) {
+        self.objects.finish_sweep();
+        self.prop_slots.finish_sweep();
+        self.accessors.finish_sweep();
+        self.exotics.finish_sweep();
+        self.async_frames.finish_sweep();
+        self.buffers.finish_sweep();
+        self.arrays.finish_sweep();
+        self.functions.finish_sweep();
+        self.upvalues.finish_sweep();
+        self.strings.finish_sweep();
+        self.bigints.finish_sweep();
+        self.host_objects.finish_sweep();
+        self.native_fns.finish_sweep();
+        self.symbols.finish_sweep();
+    }
+
     #[inline]
     pub fn live_object_count(&self) -> usize {
         self.objects.live_count()
@@ -836,5 +1075,7 @@ impl Heap {
             + self.exotics.live_count()
             + self.async_frames.live_count()
             + self.buffers.live_count()
+            + self.native_fns.live_count()
+            + self.symbols.live_count()
     }
 }

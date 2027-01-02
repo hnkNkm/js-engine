@@ -3,7 +3,10 @@
 軽量・軽快な自作ブラウザ向けの **完全スクラッチ・外部クレート依存ゼロ（Rust `std` のみ）** JavaScript エンジンです。
 
 - エンジン本体（`js_common`, `js_syntax`, `js_bytecode`, `js_vm`, `js_cli`, `js_test262`）は `#![forbid(unsafe_code)]` を徹底し、`unsafe` は C ABI 層（`js_ffi`）のみに隔離しています。
-- 64-bit NaN-boxing `JsValue`（`u32` Arena ID + 6B ASCII SSO）、12バイト `ObjectRecord` + `Shape` 遷移木 + **4-way Polymorphic Inline Cache (PIC)**、Thompson NFA / PikeVM `RegExp`（ReDoS 耐性）、Write Barrier 付き **Incremental Tri-Color Mark & Sweep GC** を備えています。
+- 64-bit NaN-boxing `JsValue`（`u32` Arena ID + 6B ASCII SSO）、12バイト `ObjectRecord` + `Shape` 遷移木 + **4-way Polymorphic Inline Cache (PIC)**、Thompson NFA / PikeVM `RegExp`（ReDoS 耐性）、Write Barrier 付き **Incremental Tri-Color Mark & Sweep GC** を備えています。マークだけでなくスイープも `gc_step(work_budget)` で分割実行されます。
+- `Promise` の settler / コンビネータ状態 / `finally` ラッパーや `Function.prototype.bind` の bound 関数などの **native 関数エントリ**、および通常の `Symbol()` は GC 管理対象です（well-known symbol と `Symbol.for` レジストリは永続ルート）。到達可能なオブジェクトのプロパティキーとして使われる symbol も shape 経由でマークされます。
+- `Runtime::destroy_realm(realm)` で非デフォルト Realm（タブ / iframe 相当）を破棄できます。グローバルのレキシカル環境・モジュールキャッシュ・Promise 拒否トラッカーをクリアし、その Realm のプロトタイプ / グローバル / native 関数 / symbol を GC ルートから外して回収可能にします。破棄済みスロットは `create_realm()` が再利用し、デフォルト Realm (`RealmId(0)`) は破棄できません。
+- 形状 (`ShapeTree`)、コンパイル済み bytecode proto と IC フィードバック、`AtomTable` は依然として単調増加する非 GC メタデータです（詳細は [docs/architecture.md](docs/architecture.md) を参照）。
 - 詳細は [docs/architecture.md](docs/architecture.md) を参照してください。
 
 ---
@@ -88,6 +91,8 @@ fn run() -> Result<(), VmError> {
     Ok(())
 }
 ```
+
+複数タブ / iframe を扱う場合は `let realm = rt.create_realm();` で作成し、不要になったら `rt.destroy_realm(realm)` で破棄します。破棄後は `rt.is_realm_alive(realm)` が `false` を返し、`get_global` は `undefined`、`eval_script` / `eval_module` / `drain_microtasks` はエラーを返します。破棄済みスロットは再利用されるため `Runtime::realms` は増え続けません。
 
 ---
 

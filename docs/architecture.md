@@ -43,7 +43,9 @@ js-engine/
     ├── js_syntax/             # Lexer (ASI/RegExp対応), Flat Arena AST, Parser (ES6+/ESM)
     ├── js_bytecode/           # 32bit固定長命令ISA, スコープ/TDZ/Upvalue/ESMコンパイラ, 逆アセンブラ
     ├── js_vm/                 # JsValue(NaN-boxing), 型別Arena Heap, Shape/4-way PIC,
-    │                          # Incremental Tri-color GC (Ephemeron対応), PikeVM RegExp,
+    │                          # Incremental Tri-color Mark & Sweep GC (Mark/Sweep分割・
+    │                          # Ephemeron・native fn/Symbol GC・Realm破棄・write barrier),
+    │                          # PikeVM RegExp,
     │                          # Register VM (Generators/async-await/arguments/dynamic import),
     │                          # Built-ins (Object/Function/Array/String/Number/BigInt/Math/Date/
     │                          #            URI/Error/Symbol/JSON/Promise/RegExp/Map/Set/
@@ -100,7 +102,7 @@ Tagged プレフィックス: 0xFFF8_0000_0000_0000  (上位13bitがすべて1)
 ## 5. データ指向ヒープ & オブジェクトモデル
 
 ### 5.1 型別ジェネレーショナル Arena (`TypedArena<T>`)
-`objects`, `prop_slots`, `accessors`, `exotics`, `async_frames`, `buffers`, `arrays`, `functions`, `upvalues`, `strings`, `host_objects` の各種別ごとに連続配列 `Vec<ArenaSlot<T>>` を持ち、空きスロットは free-list で再利用します。
+`objects`, `prop_slots`, `accessors`, `exotics`, `async_frames`, `buffers`, `arrays`, `functions`, `upvalues`, `strings`, `bigints`, `host_objects`, `symbols` の各種別ごとに連続配列 `Vec<ArenaSlot<T>>` を持ち、空きスロットは free-list で再利用します。`native_fns` は `NativeFnTable`（`Vec<NativeFunctionEntry>` + live/color/free-list）で管理します。各アリーナはインクリメンタルスイープ用のカーソルと、スイープ中に新規確保されたスロットを現在サイクルで回収しないためのスイープモードを持ちます。
 
 ### 5.2 12バイト Hot `ObjectRecord` + `Shape` 遷移木
 アクセス頻度の低い `prototype` や `extensible` フラグ、`PropertyFlags`（`writable` / `enumerable` / `configurable` / `accessor`）は共有 `Shape` 側へ集約し、オブジェクト本体を **12バイト** に圧縮します（コンパイル時 `assert!` で保証）。
@@ -115,6 +117,7 @@ pub struct ObjectRecord {
 
 - `ExoticData` により `Error`, `Date`, `Promise`, `Generator`, `RegExp`, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Proxy`, `ArrayBuffer`, `TypedArray`, `DataView` の拡張データをホットパスから分離。
 - `Shape` のキーは `PropKey::{Atom(AtomId), Symbol(SymbolId)}` をサポート。クラス `#private` フィールド/メソッドはレキサ段階で先頭 `'\0'` 付き内部アトム (`"\0#name"`) として管理し、`Object.keys` / `getOwnPropertyNames` / `Reflect.ownKeys` / `for...in` / `Object.assign` / `CopyProps` / `JSON.stringify` から自動隠蔽。
+- `SymbolId` は GC 管理（通常の `Symbol()` は到達不能なら回収、well-known symbol と `Symbol.for` レジストリは永続ルート）。生存オブジェクトの `Shape` の symbol キーはマーク時にトレースされる。`SymbolId` 再利用時に古い遷移エッジが新シンボルへ誤一致しないよう、`ShapeTree` は symbol キーの遷移をキャッシュしない。
 
 ### 5.3 4-way Polymorphic Inline Cache (PIC)
 各関数の `FeedbackVector` は、`GetProp` / `SetProp` の各命令サイトごとに `ic_slot: u16` を持ち、最大4種類の `Shape` とオフセットをインラインキャッシュします。
@@ -154,11 +157,20 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 ## 7. Incremental Tri-Color Mark & Sweep GC
 
 ### 7.1 インクリメンタル動作と Write Barrier
-- `Runtime::gc_step(work_budget)` により `Idle` → `Marking(Tracer)` → `Sweeping` → `Idle` を分割実行可能。
-- `incremental_active` 中のヒープ書き込み（`Object` / `PIC` / `Array` / `Map` / `Set` / `Upvalue` / `PromiseAllStep`）で `Heap::write_barrier` が `barrier_buffer` へ記録し、次ステップおよびルート再走査時に回収漏れを防止。
+- `Runtime::gc_step(work_budget)` により `Idle` → `Marking(Tracer)` → `Sweeping(SweepState)` → `Idle` を分割実行可能。マーキングは gray stack のノード数、スイープはアリーナごとのスロットカーソルで `work_budget` を消費し、スイープもインクリメンタルに進捗する。
+- `incremental_active` 中のヒープ書き込み（`Object` / `PIC` / `Array` / `Map` / `Set` / `Upvalue` / `Promise` の状態・reaction / microtask queue / native fn backing / symbol プロパティキー等）で `Heap::write_barrier` が `barrier_buffer` へ記録し、次ステップおよびルート再走査時に回収漏れを防止。
+- スイープ中に JS 実行や埋め込み側から新規確保されたスロットは、未処理のアリーナではスイープモードにより Black 扱い（現在サイクルで回収しない）となり、処理済みアリーナでは White のまま次サイクルへ送られる。これにより `gc_step` 間の割り当てや変更があっても到達可能オブジェクトを誤って回収しない。
 - 閾値自動起動 (`gc_threshold`)、`max_heap_objects` による `OutOfMemory` ガード、`--stress-gc` モードを完備。
+- 残存制約: `ShapeTree`（形状・遷移）、`Heap::protos` / `Heap::feedback`（コンパイル済み bytecode proto と IC）、`Runtime::atoms` (`AtomTable`) は非 GC メタデータであり単調増加する。これらの ID はバイトコード・関数・shape・値に generation 無しで埋め込まれているため、回収には ID 生成・コンパクションを含む広範な再設計が必要である。Realm 破棄でオブジェクト・native 関数・symbol は回収されるが、これらメタデータは解放されない。
 
-### 7.2 ブラウザ DOM 循環参照の回収 (`HostTrace`)
+### 7.2 Native 関数・Symbol・Realm の GC ルート
+- `NativeFn(NativeFnId)` と `Symbol(SymbolId)` を `GcNode` / `TraceSink` / `Tracer` に追加し、`Tracer::mark_value` が native 関数値・symbol 値をマークする。
+- `NativeKind` の子（`PromiseSettler` の promise、`PromiseAllStep` / `PromiseAllSettledStep` / `PromiseAnyRejectStep` の配列・remaining・target、`PromiseFinally` の callback/target、`Bound` の target/this/args）と `backing_object` は native 関数エントリのマーク時にトレースされる。`call_native` は実行中の native 関数値を root する。
+- Native 関数エントリは未マークならスイープされ、dead スロットは不活性プレースホルダへクリアしたうえで free-list 再利用される。呼び出し・プロパティ参照・`format_value` は dead/freed ID を安全に扱う（`TypeError` / `undefined` / `[Function]`）。
+- 通常の symbol は値・microtask・オブジェクトのプロパティスロット・生存オブジェクトの `Shape` の symbol キーからマークされ、到達不能なら回収される。well-known symbol と `Symbol.for` レジストリは `scan_roots` で常にマークされる。
+- `RealmData.destroyed` が立った Realm は `scan_roots` から除外され、`global_lexicals` / `module_cache` / `promise_rejection_tracker` はクリアされる。`Runtime::destroy_realm(realm)` はデフォルト Realm (`RealmId(0)`)・不明・破棄済み Realm に対して `false` を返し、破棄済み Realm は `create_realm()` がスロット再利用する。既に `MicrotaskQueue` に積まれたジョブは Realm 情報を持たないため自動除去されない（必要なら呼び出し側でドレインしてから破棄する）。
+
+### 7.3 ブラウザ DOM 循環参照の回収 (`HostTrace`)
 `HostObject` トレイトの `fn trace(&self, tracer: &mut dyn TraceSink)` により、`DOM Element -> JS Closure -> Outer Scope -> DOM Element` の言語境界をまたぐ循環参照も確実に回収する。
 
 ---
@@ -166,7 +178,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 ## 8. Embedder API・C ABI とマイルストーン進捗
 
 ### 8.1 Embedder 境界 (`js_vm::embedder` / `js_ffi`)
-- **`Runtime` / `Realm`**: スレッド単位のランタイムと独立したグローバル/プロトタイプ/モジュールキャッシュ空間。
+- **`Runtime` / `Realm`**: スレッド単位のランタイムと独立したグローバル/プロトタイプ/モジュールキャッシュ空間。`create_realm()` / `destroy_realm(realm)` / `is_realm_alive(realm)` を提供し、破棄済み Realm のスロットは再利用される（`RealmId` インデックスは詰めない）。破棄後は `get_global` が `undefined`、`eval_script` / `eval_module` / `drain_microtasks` がエラーを返す。
 - **`HostHooks`**: `console_log`, `now_millis`, `load_module(referrer, specifier)` を注入可能。
 - **`HostObject` / `HostTrace`**: 外部オブジェクト連携とGCトレース。
 - **`MicrotaskQueue`**: `Promise` および `async`/`await` を HTML Event Loop から駆動 (`drain_microtasks`)。
@@ -190,3 +202,8 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - Script/function 先頭の `"use strict"` / `'use strict'` ディレクティブプロローグ、モジュール・クラス本体の常時 strict、ネスト関数への継承を AST/`FunctionProto`/VM フレームまで伝播。
    - Script/module パース文脈を分離し、`import`/`export` 宣言の文脈検証、トップレベル `return`、非 async の `await`、非 generator の `yield` を早期エラー化。strict モードの `eval`/`arguments` 代入・束縛、未修飾識別子の `delete`、重複仮引数、strict 予約語、legacy octal リテラル/エスケープを検証。
    - 実行時は strict 関数の `this`（undefined/null を保持）、未宣言代入の `ReferenceError`、読み取り専用/getter-only プロパティ代入と非設定可能プロパティ削除の `TypeError`、呼び出し元 strict を継承する直接 `eval` を実装。同梱 Test262 準拠スイートを67ケースへ拡充。
+8. **GC retention & Realm lifecycle（完了）**:
+   - native 関数エントリ（Promise settler / combinator step / finally wrapper / `bind` bound 関数）と通常の `Symbol` を GC 管理化し、`NativeKind` の子と `Symbol.for` / well-known symbol / 生存 shape の symbol キーをトレース。未到達エントリはスイープしてスロットを再利用。
+   - `Runtime::destroy_realm` による Realm 破棄（レキシカル・モジュールキャッシュ・拒否トラッカー・GC ルートの解放）と `create_realm` の破棄スロット再利用。デフォルト Realm の破棄は拒否。
+   - `gc_step(work_budget)` のスイープをアリーナカーソル方式で分割実行し、スイープ中の新規確保をスイープモードで保護。Promise 状態/reaction と microtask queue の write barrier を追加。
+   - `stage14_gc_retention.rs` で Promise/bind/Symbol のソーク回収、Realm 破棄・再利用、インクリメンタルスイープ、Promise reaction の stress GC を検証。`ShapeTree` / `protos` / `feedback` / `AtomTable` の単調増加は既知の残存制約として文書化。

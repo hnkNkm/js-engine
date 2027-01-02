@@ -66,6 +66,28 @@ pub enum MarkColor {
     Black,
 }
 
+/// Per-arena sweep progress used to keep allocations made while an
+/// incremental sweep is in flight from being collected in the current cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum SweepMode {
+    #[default]
+    Normal,
+    Pending,
+    InProgress(usize),
+    Done,
+}
+
+impl SweepMode {
+    #[inline]
+    pub(crate) fn alloc_color(self, slot_idx: usize) -> MarkColor {
+        match self {
+            Self::Pending => MarkColor::Black,
+            Self::InProgress(cursor) if slot_idx >= cursor => MarkColor::Black,
+            Self::Normal | Self::InProgress(_) | Self::Done => MarkColor::White,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ArenaSlot<T> {
     color: MarkColor,
@@ -78,6 +100,7 @@ pub struct TypedArena<T> {
     slots: Vec<ArenaSlot<T>>,
     free_list: Vec<u32>,
     live_count: usize,
+    sweep_mode: SweepMode,
 }
 
 impl<T> Default for TypedArena<T> {
@@ -92,6 +115,7 @@ impl<T> TypedArena<T> {
             slots: Vec::new(),
             free_list: Vec::new(),
             live_count: 0,
+            sweep_mode: SweepMode::Normal,
         }
     }
 
@@ -100,14 +124,15 @@ impl<T> TypedArena<T> {
         if let Some(idx) = self.free_list.pop() {
             let slot = &mut self.slots[idx as usize];
             debug_assert!(slot.value.is_none());
-            slot.color = MarkColor::White;
+            slot.color = self.sweep_mode.alloc_color(idx as usize);
             slot.generation = slot.generation.wrapping_add(1);
             slot.value = Some(value);
             idx
         } else {
             let idx = u32::try_from(self.slots.len()).expect("TypedArena overflow");
+            let color = self.sweep_mode.alloc_color(idx as usize);
             self.slots.push(ArenaSlot {
-                color: MarkColor::White,
+                color,
                 generation: 1,
                 value: Some(value),
             });
@@ -174,7 +199,59 @@ impl<T> TypedArena<T> {
                 }
             }
         }
+        self.sweep_mode = SweepMode::Normal;
         swept
+    }
+
+    /// Marks every currently allocated slot with the appropriate sweep mode:
+    /// unmarked (White) slots are dead and collectible, Black slots survive.
+    pub(crate) fn begin_sweep(&mut self) {
+        self.sweep_mode = SweepMode::Pending;
+    }
+
+    pub(crate) fn finish_sweep(&mut self) {
+        self.sweep_mode = SweepMode::Normal;
+    }
+
+    /// Sweeps up to `max_slots` slots starting at `cursor`.
+    /// Returns `(slots_scanned, arena_finished)`.
+    pub(crate) fn sweep_white_prefix(
+        &mut self,
+        cursor: &mut usize,
+        max_slots: usize,
+    ) -> (usize, bool) {
+        let len = self.slots.len();
+        if *cursor >= len {
+            *cursor = 0;
+            self.sweep_mode = SweepMode::Done;
+            return (0, true);
+        }
+        let start = *cursor;
+        let max_slots = max_slots.max(1);
+        let end = start.saturating_add(max_slots).min(len);
+        self.sweep_mode = SweepMode::InProgress(start);
+        for idx in start..end {
+            let slot = &mut self.slots[idx];
+            if slot.value.is_some() {
+                if slot.color == MarkColor::White {
+                    slot.value = None;
+                    slot.color = MarkColor::White;
+                    self.free_list.push(idx as u32);
+                    self.live_count -= 1;
+                } else {
+                    slot.color = MarkColor::White;
+                }
+            }
+        }
+        if end >= len {
+            *cursor = 0;
+            self.sweep_mode = SweepMode::Done;
+            (end - start, true)
+        } else {
+            *cursor = end;
+            self.sweep_mode = SweepMode::InProgress(end);
+            (end - start, false)
+        }
     }
 
     pub fn iter_live_ids(&self) -> impl Iterator<Item = u32> + '_ {

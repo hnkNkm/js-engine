@@ -1,6 +1,6 @@
 use crate::arena::{
     AccessorId, ArrayId, AsyncFrameId, BigIntId, BufferId, ExoticId, FunctionId, HostObjectId,
-    ObjectId, StringId, UpvalueId,
+    NativeFnId, ObjectId, StringId, SymbolId, UpvalueId,
 };
 use crate::value::JsValue;
 
@@ -9,6 +9,8 @@ pub enum GcNode {
     Object(ObjectId),
     Array(ArrayId),
     Function(FunctionId),
+    NativeFn(NativeFnId),
+    Symbol(SymbolId),
     Upvalue(UpvalueId),
     String(StringId),
     HostObject(HostObjectId),
@@ -24,6 +26,8 @@ pub trait TraceSink {
     fn mark_object(&mut self, id: ObjectId);
     fn mark_array(&mut self, id: ArrayId);
     fn mark_function(&mut self, id: FunctionId);
+    fn mark_native_fn(&mut self, id: NativeFnId);
+    fn mark_symbol(&mut self, id: SymbolId);
     fn mark_upvalue(&mut self, id: UpvalueId);
     fn mark_string(&mut self, id: StringId);
     fn mark_host_object(&mut self, id: HostObjectId);
@@ -54,6 +58,10 @@ impl TraceSink for Tracer {
             self.mark_array(id);
         } else if let Some(id) = value.as_function() {
             self.mark_function(id);
+        } else if let Some(id) = value.as_native_fn() {
+            self.mark_native_fn(id);
+        } else if let Some(id) = value.as_symbol() {
+            self.mark_symbol(id);
         } else if let Some(id) = value.as_heap_str() {
             self.mark_string(id);
         } else if let Some(id) = value.as_host_object() {
@@ -78,6 +86,16 @@ impl TraceSink for Tracer {
     #[inline]
     fn mark_function(&mut self, id: FunctionId) {
         self.gray_stack.push(GcNode::Function(id));
+    }
+
+    #[inline]
+    fn mark_native_fn(&mut self, id: NativeFnId) {
+        self.gray_stack.push(GcNode::NativeFn(id));
+    }
+
+    #[inline]
+    fn mark_symbol(&mut self, id: SymbolId) {
+        self.gray_stack.push(GcNode::Symbol(id));
     }
 
     #[inline]
