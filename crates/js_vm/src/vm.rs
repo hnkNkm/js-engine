@@ -2323,6 +2323,22 @@ impl Runtime {
             .unwrap_or_else(|| self.atoms.get(atom).encode_utf16().collect())
     }
 
+    fn convert_to_property_key(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+    ) -> Result<JsValue, VmError> {
+        if val.is_symbol() || val.is_string() {
+            return Ok(val);
+        }
+        let prim = self.to_primitive(realm, val, "string")?;
+        if prim.is_symbol() || prim.is_string() {
+            return Ok(prim);
+        }
+        let s = self.format_value(prim);
+        Ok(self.alloc_string_value(&s))
+    }
+
     pub fn value_to_prop_key(&mut self, val: JsValue) -> PropKey {
         if let Some(sym) = val.as_symbol() {
             PropKey::Symbol(sym)
@@ -6610,6 +6626,11 @@ impl Runtime {
                     };
                     self.regs[reg_base + a] = out;
                 }
+                OpCode::ToPropertyKey => {
+                    let v = self.regs[reg_base + inst.b() as usize];
+                    let out = try_vm!(realm, self.convert_to_property_key(realm, v));
+                    self.regs[reg_base + a] = out;
+                }
                 OpCode::Not => {
                     let v = self.regs[reg_base + inst.b() as usize];
                     self.regs[reg_base + a] = JsValue::from_bool(!self.is_truthy(v));
@@ -7254,6 +7275,7 @@ impl Runtime {
                 OpCode::CopyProps => {
                     let dst_val = self.regs[reg_base + a];
                     let src_val = self.regs[reg_base + inst.b() as usize];
+                    let excluded_sel = inst.c();
                     if let Some(dst_id) = dst_val.as_object() {
                         let root_mark = self.roots.len();
                         self.push_root(dst_val);
@@ -7261,6 +7283,19 @@ impl Runtime {
                         let res = (|| -> Result<(), VmError> {
                             if src_val.is_nullish() {
                                 return Ok(());
+                            }
+                            let mut excluded = Vec::new();
+                            if excluded_sel != 0 {
+                                let excluded_val =
+                                    self.regs[reg_base + (excluded_sel - 1) as usize];
+                                self.push_root(excluded_val);
+                                if let Some(arr_id) = excluded_val.as_array() {
+                                    let len = self.heap.arrays.get(arr_id.0).elements.len();
+                                    for i in 0..len {
+                                        let key_val = self.heap.arrays.get(arr_id.0).elements[i];
+                                        excluded.push(self.value_to_prop_key(key_val));
+                                    }
+                                }
                             }
                             let keys = crate::builtins::proxy_reflect::own_property_keys(
                                 self, realm, src_val,
@@ -7270,6 +7305,9 @@ impl Runtime {
                             }
                             for k in keys {
                                 let key = self.value_to_prop_key(k);
+                                if excluded.contains(&key) {
+                                    continue;
+                                }
                                 let Some(desc) = crate::builtins::proxy_reflect::target_own_desc(
                                     self, realm, src_val, key,
                                 )?

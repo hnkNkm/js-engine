@@ -183,6 +183,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::Neg
             | OpCode::ToNumber
             | OpCode::ToString
+            | OpCode::ToPropertyKey
             | OpCode::Not
             | OpCode::BitNot
             | OpCode::TypeOf

@@ -2939,9 +2939,26 @@ impl FnCompiler {
                 ));
                 let val_reg = self.alloc_temp(span)?;
                 let key_reg = self.alloc_temp(span)?;
+                let excluded_reg = if rest.is_some() {
+                    let reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::NewArray, reg, 0, 0));
+                    Some(reg)
+                } else {
+                    None
+                };
                 for prop in props {
                     match &prop.key {
                         PropKeyKind::Atom(atom) => {
+                            if let Some(excluded_reg) = excluded_reg {
+                                let c = self.add_const(Constant::Atom(*atom), span)?;
+                                self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                                self.emit(Instruction::abc(
+                                    OpCode::SpreadPush,
+                                    excluded_reg,
+                                    key_reg,
+                                    1,
+                                ));
+                            }
                             let c = self.add_const(Constant::Atom(*atom), span)?;
                             let ic = self.alloc_ic_slot(span)?;
                             self.emit(Instruction::abc(OpCode::GetProp, val_reg, src_reg, 0));
@@ -2949,6 +2966,20 @@ impl FnCompiler {
                         }
                         PropKeyKind::Computed(k_expr) => {
                             self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                            if let Some(excluded_reg) = excluded_reg {
+                                self.emit(Instruction::abc(
+                                    OpCode::ToPropertyKey,
+                                    key_reg,
+                                    key_reg,
+                                    0,
+                                ));
+                                self.emit(Instruction::abc(
+                                    OpCode::SpreadPush,
+                                    excluded_reg,
+                                    key_reg,
+                                    1,
+                                ));
+                            }
                             self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, key_reg));
                         }
                     }
@@ -2976,16 +3007,13 @@ impl FnCompiler {
                 if let Some(rest_name) = rest {
                     let rest_obj = self.alloc_temp(span)?;
                     self.emit(Instruction::abx(OpCode::NewObject, rest_obj, 0));
-                    self.emit(Instruction::abc(OpCode::CopyProps, rest_obj, src_reg, 0));
-                    for prop in props {
-                        if let PropKeyKind::Atom(atom) = prop.key {
-                            let c = self.add_const(Constant::Atom(atom), span)?;
-                            let tmp = self.alloc_temp(span)?;
-                            self.emit(Instruction::abc(OpCode::Move, tmp, rest_obj, 0));
-                            self.emit(Instruction::abx(OpCode::DeleteProp, tmp, c));
-                            self.next_reg = tmp;
-                        }
-                    }
+                    let excluded_sel = excluded_reg.expect("rest excluded key array missing") + 1;
+                    self.emit(Instruction::abc(
+                        OpCode::CopyProps,
+                        rest_obj,
+                        src_reg,
+                        excluded_sel,
+                    ));
                     self.bind_pattern(
                         &BindingPattern::Ident(*rest_name),
                         rest_obj,
@@ -6300,19 +6328,25 @@ impl FnCompiler {
                 ));
                 let val_reg = self.alloc_temp(span)?;
                 let key_reg = self.alloc_temp(span)?;
-                let mut excluded_atoms = Vec::new();
+                let excluded_reg = if props.iter().any(|p| p.kind == PropKind::Spread) {
+                    let reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::NewArray, reg, 0, 0));
+                    Some(reg)
+                } else {
+                    None
+                };
                 for prop in &props {
                     if prop.kind == PropKind::Spread {
                         let rest_obj = self.alloc_temp(span)?;
                         self.emit(Instruction::abx(OpCode::NewObject, rest_obj, 0));
-                        self.emit(Instruction::abc(OpCode::CopyProps, rest_obj, src_reg, 0));
-                        for &atom in &excluded_atoms {
-                            let c = self.add_const(Constant::Atom(atom), prop.span)?;
-                            let tmp = self.alloc_temp(prop.span)?;
-                            self.emit(Instruction::abc(OpCode::Move, tmp, rest_obj, 0));
-                            self.emit(Instruction::abx(OpCode::DeleteProp, tmp, c));
-                            self.next_reg = tmp;
-                        }
+                        let excluded_sel =
+                            excluded_reg.expect("rest excluded key array missing") + 1;
+                        self.emit(Instruction::abc(
+                            OpCode::CopyProps,
+                            rest_obj,
+                            src_reg,
+                            excluded_sel,
+                        ));
                         self.compile_destructure_assign_target(
                             prop.value, rest_obj, arena, builder,
                         )?;
@@ -6320,7 +6354,16 @@ impl FnCompiler {
                     }
                     match &prop.key {
                         PropKeyKind::Atom(atom) => {
-                            excluded_atoms.push(*atom);
+                            if let Some(excluded_reg) = excluded_reg {
+                                let c = self.add_const(Constant::Atom(*atom), prop.span)?;
+                                self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                                self.emit(Instruction::abc(
+                                    OpCode::SpreadPush,
+                                    excluded_reg,
+                                    key_reg,
+                                    1,
+                                ));
+                            }
                             let c = self.add_const(Constant::Atom(*atom), prop.span)?;
                             let ic = self.alloc_ic_slot(prop.span)?;
                             self.emit(Instruction::abc(OpCode::GetProp, val_reg, src_reg, 0));
@@ -6328,6 +6371,20 @@ impl FnCompiler {
                         }
                         PropKeyKind::Computed(k_expr) => {
                             self.compile_expr(*k_expr, key_reg, arena, builder)?;
+                            if let Some(excluded_reg) = excluded_reg {
+                                self.emit(Instruction::abc(
+                                    OpCode::ToPropertyKey,
+                                    key_reg,
+                                    key_reg,
+                                    0,
+                                ));
+                                self.emit(Instruction::abc(
+                                    OpCode::SpreadPush,
+                                    excluded_reg,
+                                    key_reg,
+                                    1,
+                                ));
+                            }
                             self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, key_reg));
                         }
                     }

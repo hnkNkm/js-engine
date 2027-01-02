@@ -127,6 +127,7 @@ pub enum OpCode {
     WithGetBindingValue = 115,
     WithSetBindingValue = 116,
     SetHomeObject = 117,
+    ToPropertyKey = 118,
 }
 
 impl OpCode {
@@ -251,6 +252,7 @@ impl OpCode {
             115 => Self::WithGetBindingValue,
             116 => Self::WithSetBindingValue,
             117 => Self::SetHomeObject,
+            118 => Self::ToPropertyKey,
             _ => return None,
         })
     }
@@ -376,6 +378,7 @@ impl OpCode {
             Self::WithGetBindingValue => "WITH_GET_BINDING_VALUE",
             Self::WithSetBindingValue => "WITH_SET_BINDING_VALUE",
             Self::SetHomeObject => "SET_HOME_OBJECT",
+            Self::ToPropertyKey => "TO_PROPERTY_KEY",
         }
     }
 }
@@ -539,10 +542,11 @@ mod tests {
         assert_eq!(OpCode::from_u8(115), Some(OpCode::WithGetBindingValue));
         assert_eq!(OpCode::from_u8(116), Some(OpCode::WithSetBindingValue));
         assert_eq!(OpCode::from_u8(117), Some(OpCode::SetHomeObject));
-        assert_eq!(OpCode::from_u8(118), None);
+        assert_eq!(OpCode::from_u8(118), Some(OpCode::ToPropertyKey));
+        assert_eq!(OpCode::from_u8(119), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=117u8 {
+        for v in 0..=118u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());
