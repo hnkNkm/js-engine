@@ -2657,7 +2657,13 @@ impl Runtime {
             }
         }
         let mut names: Vec<AtomId> = resolved.keys().copied().collect();
-        names.sort_by(|a, b| self.atoms.get(*a).cmp(self.atoms.get(*b)));
+        names.sort_by(|a, b| {
+            self.atoms
+                .get(*a)
+                .encode_utf16()
+                .collect::<Vec<u16>>()
+                .cmp(&self.atoms.get(*b).encode_utf16().collect::<Vec<u16>>())
+        });
         for name in names {
             if self.heap.has_own_property(module_ns, name.into()) {
                 continue;
@@ -2668,7 +2674,7 @@ impl Runtime {
                 module_ns,
                 name.into(),
                 initial,
-                PropertyFlags(PropertyFlags::ENUMERABLE),
+                PropertyFlags(PropertyFlags::WRITABLE | PropertyFlags::ENUMERABLE),
             );
             if let Some(realm_data) = self.realms.get_mut(realm.0 as usize) {
                 realm_data
@@ -4585,6 +4591,12 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn is_module_namespace(&self, realm: RealmId, obj_id: ObjectId) -> bool {
+        self.realms.get(realm.0 as usize).is_some_and(|realm_data| {
+            !realm_data.destroyed && realm_data.module_records.contains_key(&obj_id)
+        })
+    }
+
     fn ordinary_set_property(
         &mut self,
         realm: RealmId,
@@ -4594,6 +4606,14 @@ impl Runtime {
         value: JsValue,
         strict: bool,
     ) -> Result<bool, VmError> {
+        if self.is_module_namespace(realm, obj_id) {
+            if strict {
+                return Err(VmError::TypeError(
+                    "Cannot assign to read only property of module namespace".into(),
+                ));
+            }
+            return Ok(false);
+        }
         if let Some(s) = self.string_wrapper_value(obj_id) {
             if self.string_own_key_exists(s, key) {
                 if strict {
@@ -8024,6 +8044,10 @@ impl Runtime {
                         "Proxy set trap returned a falsy value".into(),
                     ));
                 }
+            }
+            if self.is_module_namespace(realm, obj_id) {
+                self.ordinary_set_property(realm, obj_id, obj_val, pk, val, strict)?;
+                return Ok(());
             }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
                 self.heap.ic_hits += 1;

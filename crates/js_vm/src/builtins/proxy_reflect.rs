@@ -1061,6 +1061,9 @@ fn receiver_set_value(
             };
             return proxy_define_property(rt, realm, obj_id, key, &desc);
         }
+        if rt.is_module_namespace(realm, obj_id) {
+            return Ok(false);
+        }
         if let Some(s) = rt.string_wrapper_value(obj_id) {
             if rt.string_own_key_exists(s, key) {
                 return Ok(false);
@@ -1121,6 +1124,9 @@ fn forward_set(
     if let Some(obj_id) = target.as_object() {
         if get_proxy(rt, obj_id).is_some() {
             return proxy_set(rt, realm, obj_id, key, val, receiver);
+        }
+        if rt.is_module_namespace(realm, obj_id) {
+            return Ok(false);
         }
     }
     if let Some(host_id) = target.as_host_object() {
@@ -1750,27 +1756,43 @@ pub(crate) fn own_property_keys(
             rt.pop_roots(root_mark);
             return res;
         }
-        let string_val = rt.string_wrapper_value(obj_id);
-        if let Some(s) = string_val {
-            push_string_exotic_keys(rt, s, &mut keys);
-        }
-        let atoms = rt.heap.own_all_atoms(obj_id);
-        for a in atoms {
-            let name = rt.atoms.get(a).to_string();
-            if name.starts_with('\0') {
-                continue;
+        if rt.is_module_namespace(realm, obj_id) {
+            let mut names: Vec<String> = rt
+                .heap
+                .own_all_atoms(obj_id)
+                .into_iter()
+                .map(|atom| rt.atoms.get(atom).to_string())
+                .filter(|name| !name.starts_with('\0'))
+                .collect();
+            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            for name in names {
+                let k = rt.alloc_string_value(&name);
+                rt.push_root(k);
+                keys.push(k);
             }
+        } else {
+            let string_val = rt.string_wrapper_value(obj_id);
             if let Some(s) = string_val {
-                if name == "length"
-                    || crate::heap::parse_canonical_index(&name)
-                        .is_some_and(|idx| idx < rt.string_len_utf16(s))
-                {
+                push_string_exotic_keys(rt, s, &mut keys);
+            }
+            let atoms = rt.heap.own_all_atoms(obj_id);
+            for a in atoms {
+                let name = rt.atoms.get(a).to_string();
+                if name.starts_with('\0') {
                     continue;
                 }
+                if let Some(s) = string_val {
+                    if name == "length"
+                        || crate::heap::parse_canonical_index(&name)
+                            .is_some_and(|idx| idx < rt.string_len_utf16(s))
+                    {
+                        continue;
+                    }
+                }
+                let k = rt.alloc_string_value(&name);
+                rt.push_root(k);
+                keys.push(k);
             }
-            let k = rt.alloc_string_value(&name);
-            rt.push_root(k);
-            keys.push(k);
         }
         for s in rt.heap.own_symbol_keys(obj_id) {
             keys.push(JsValue::from_symbol(s));
@@ -2089,10 +2111,32 @@ fn apply_own_descriptor(
 
 fn apply_define_on_object(
     rt: &mut Runtime,
+    realm: RealmId,
     obj: ObjectId,
     key: PropKey,
     desc: &PropDescriptor,
 ) -> bool {
+    if rt.is_module_namespace(realm, obj) {
+        let Some(current) = object_own_desc(rt, obj, key) else {
+            return false;
+        };
+        if desc.has_configurable && desc.configurable {
+            return false;
+        }
+        if desc.has_enumerable && !desc.enumerable {
+            return false;
+        }
+        if desc.is_accessor() {
+            return false;
+        }
+        if desc.has_writable && !desc.writable {
+            return false;
+        }
+        if desc.has_value && !same_value(rt, desc.value, current.value) {
+            return false;
+        }
+        return true;
+    }
     if let Some(s) = rt.string_wrapper_value(obj) {
         if rt.string_own_key_exists(s, key) {
             let Some(current) = string_own_desc(rt, s, key) else {
@@ -2156,7 +2200,7 @@ fn apply_define_on_array(
             }
             if desc.is_accessor() {
                 let props = rt.heap.ensure_array_backing_object(arr_id);
-                return apply_define_on_object(rt, props, key, desc);
+                return apply_define_on_object(rt, realm, props, key, desc);
             }
             if idx < len {
                 if let Some(value) = desc.has_value.then_some(desc.value) {
@@ -2192,7 +2236,7 @@ fn apply_define_on_array(
     }
     let props = rt.heap.ensure_array_backing_object(arr_id);
     let _ = realm;
-    apply_define_on_object(rt, props, key, desc)
+    apply_define_on_object(rt, realm, props, key, desc)
 }
 
 pub(crate) fn proxy_define_property(
@@ -2306,13 +2350,13 @@ pub(crate) fn define_property_on_target(
         if get_proxy(rt, obj_id).is_some() {
             return proxy_define_property(rt, realm, obj_id, key, desc);
         }
-        return Ok(apply_define_on_object(rt, obj_id, key, desc));
+        return Ok(apply_define_on_object(rt, realm, obj_id, key, desc));
     }
     if let Some(arr_id) = target.as_array() {
         return Ok(apply_define_on_array(rt, realm, arr_id, key, desc));
     }
     if let Some(props) = rt.ensure_define_target(realm, target) {
-        return Ok(apply_define_on_object(rt, props, key, desc));
+        return Ok(apply_define_on_object(rt, realm, props, key, desc));
     }
     Ok(false)
 }

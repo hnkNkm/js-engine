@@ -826,6 +826,9 @@ fn object_freeze(
 ) -> Result<JsValue, VmError> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(obj) = val.as_object() {
+        if rt.is_module_namespace(realm, obj) {
+            return Err(VmError::TypeError("Cannot freeze module namespace".into()));
+        }
         rt.heap.freeze_object(obj);
     } else if let Some(arr) = val.as_array() {
         rt.heap.arrays.get_mut(arr.0).frozen = true;
