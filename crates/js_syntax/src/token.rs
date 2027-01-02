@@ -131,6 +131,8 @@ pub struct Token {
     pub legacy_octal: bool,
     /// Exact unescaped `"use strict"` / `'use strict'` string literal token.
     pub is_use_strict_literal: bool,
+    /// Identifier token whose spelling contained a Unicode escape.
+    pub escaped_ident: bool,
 }
 
 impl Token {
@@ -142,6 +144,7 @@ impl Token {
             had_newline_before,
             legacy_octal: false,
             is_use_strict_literal: false,
+            escaped_ident: false,
         }
     }
 
@@ -159,6 +162,7 @@ impl Token {
             had_newline_before,
             legacy_octal,
             is_use_strict_literal,
+            escaped_ident: false,
         }
     }
 }

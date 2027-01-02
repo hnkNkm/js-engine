@@ -360,7 +360,7 @@ pub enum StmtKind {
     },
     ForIn {
         var_kind: Option<VarKind>,
-        target_name: AtomId,
+        target: BindingPattern,
         object: ExprId,
         body: StmtId,
     },

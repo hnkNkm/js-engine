@@ -239,11 +239,15 @@ fn collect_hoisted_var_names(stmt_id: StmtId, arena: &AstArena, out: &mut Vec<(A
         }
         StmtKind::ForIn {
             var_kind: Some(VarKind::Var),
-            target_name,
+            target,
             body,
             ..
         } => {
-            out.push((*target_name, stmt.span));
+            let mut names = Vec::new();
+            collect_pattern_idents(target, &mut names);
+            for name in names {
+                out.push((name, stmt.span));
+            }
             collect_hoisted_var_names(*body, arena, out);
         }
         StmtKind::ForOf {
@@ -1774,12 +1778,16 @@ impl FnCompiler {
             }
             StmtKind::ForIn {
                 var_kind: Some(VarKind::Var),
-                target_name,
+                target,
                 body,
                 ..
             } => {
-                let slot = self.declare_local(*target_name, false, stmt.span)?;
-                self.emit_load_undefined_local(slot, stmt.span)?;
+                let mut names = Vec::new();
+                collect_pattern_idents(target, &mut names);
+                for name in names {
+                    let slot = self.declare_local(name, false, stmt.span)?;
+                    self.emit_load_undefined_local(slot, stmt.span)?;
+                }
                 self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::ForOf {
@@ -3015,7 +3023,7 @@ impl FnCompiler {
             }
             StmtKind::ForIn {
                 var_kind,
-                target_name,
+                target,
                 object,
                 body,
             } => {
@@ -3055,26 +3063,27 @@ impl FnCompiler {
                     keys_reg,
                     idx_reg,
                 ));
+                self.begin_scope();
                 if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
-                    let slot = self.declare_lexical_in_current_scope(
-                        *target_name,
-                        *var_kind == Some(VarKind::Const),
-                        stmt.span,
-                    )?;
-                    self.emit_store_local(slot, key_val_reg);
-                } else {
-                    self.bind_pattern(
-                        &BindingPattern::Ident(*target_name),
-                        key_val_reg,
-                        *var_kind,
-                        is_script,
-                        stmt.span,
-                        arena,
-                        builder,
-                    )?;
+                    let mut names = Vec::new();
+                    collect_pattern_idents(target, &mut names);
+                    let is_const = *var_kind == Some(VarKind::Const);
+                    for name in names {
+                        self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
+                    }
                 }
+                self.bind_pattern(
+                    target,
+                    key_val_reg,
+                    *var_kind,
+                    false,
+                    stmt.span,
+                    arena,
+                    builder,
+                )?;
 
                 self.compile_stmt(*body, arena, builder, false)?;
+                self.end_scope();
 
                 let continue_pc = self.code.len();
                 let one_reg = self.alloc_temp(stmt.span)?;

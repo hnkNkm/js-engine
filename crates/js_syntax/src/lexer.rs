@@ -17,6 +17,7 @@ pub struct Lexer<'src, 'atom> {
     can_start_regex: bool,
     next_legacy_octal: bool,
     next_use_strict_literal: bool,
+    next_escaped_ident: bool,
 }
 
 impl<'src, 'atom> Lexer<'src, 'atom> {
@@ -30,6 +31,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             can_start_regex: true,
             next_legacy_octal: false,
             next_use_strict_literal: false,
+            next_escaped_ident: false,
         }
     }
 
@@ -134,6 +136,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         let start = self.pos as u32;
         self.next_legacy_octal = false;
         self.next_use_strict_literal = false;
+        self.next_escaped_ident = false;
 
         let Some(b) = self.peek() else {
             return Ok(Token::new(
@@ -194,12 +197,16 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 TokenKind::Colon
             }
             b'.' => {
-                self.pos += 1;
-                if self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.') {
-                    self.pos += 2;
-                    TokenKind::DotDotDot
+                if matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+                    self.lex_number(start)?
                 } else {
-                    TokenKind::Dot
+                    self.pos += 1;
+                    if self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.') {
+                        self.pos += 2;
+                        TokenKind::DotDotDot
+                    } else {
+                        TokenKind::Dot
+                    }
                 }
             }
             b'~' => {
@@ -422,24 +429,30 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             b'#' => {
                 self.pos += 1;
                 let name_start = self.pos;
-                if !is_ident_start_char(self.src[self.pos..].chars().next()) {
+                if !is_ident_start_char(self.src[self.pos..].chars().next())
+                    && self.peek() != Some(b'\\')
+                {
                     return Err(LexError {
                         message: "expected identifier after '#'".into(),
                         span: Span::new(start, self.pos as u32),
                     });
                 }
-                while let Some(ch) = self.src[self.pos..].chars().next() {
-                    if is_ident_continue(ch) {
-                        self.pos += ch.len_utf8();
-                    } else {
-                        break;
+                let name = match self.scan_identifier_name() {
+                    Ok(name) => name,
+                    Err(err) => {
+                        if self.pos == name_start {
+                            return Err(LexError {
+                                message: "expected identifier after '#'".into(),
+                                span: Span::new(start, self.pos as u32),
+                            });
+                        }
+                        return Err(err);
                     }
-                }
-                let name = &self.src[name_start..self.pos];
+                };
                 let mut mangled = String::with_capacity(name.len() + 2);
                 mangled.push('\0');
                 mangled.push('#');
-                mangled.push_str(name);
+                mangled.push_str(&name);
                 TokenKind::PrivateIdent(self.atoms.intern(&mangled))
             }
             b'\'' | b'"' => self.lex_string(b, start)?,
@@ -448,8 +461,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 self.lex_template(true, start)?
             }
             b'0'..=b'9' => self.lex_number(start)?,
+            b'\\' if self.peek_at(1) == Some(b'u') => self.lex_ident_or_keyword()?,
             _ if is_ident_start_char(self.src[self.pos..].chars().next()) => {
-                self.lex_ident_or_keyword()
+                self.lex_ident_or_keyword()?
             }
             _ => {
                 let ch = self.src[self.pos..].chars().next().unwrap();
@@ -527,13 +541,15 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::TemplateMiddle { .. }
         );
 
-        Ok(Token::with_flags(
+        let mut token = Token::with_flags(
             kind,
             Span::new(start, self.pos as u32),
             had_newline,
             self.next_legacy_octal,
             self.next_use_strict_literal,
-        ))
+        );
+        token.escaped_ident = self.next_escaped_ident;
+        Ok(token)
     }
 
     fn lex_regex(&mut self, start: u32) -> Result<TokenKind, LexError> {
@@ -720,30 +736,41 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
 
     fn lex_number(&mut self, start: u32) -> Result<TokenKind, LexError> {
         let mut legacy_octal = false;
-        if self.peek() == Some(b'0') {
-            if matches!(self.peek_at(1), Some(b'x' | b'X')) {
-                return self.lex_radix(16, "0x", start);
-            }
-            if matches!(self.peek_at(1), Some(b'b' | b'B')) {
-                return self.lex_radix(2, "0b", start);
-            }
-            if matches!(self.peek_at(1), Some(b'o' | b'O')) {
-                return self.lex_radix(8, "0o", start);
-            }
-            if matches!(self.peek_at(1), Some(b'0'..=b'9')) {
-                legacy_octal = true;
-            }
-        }
-
         let mut is_float = false;
-        while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
-            self.pos += 1;
-        }
-        if self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+        if self.peek() == Some(b'.') {
+            // Leading-dot decimal literal: `.5`, `.5e2`.
             is_float = true;
             self.pos += 1;
             while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
                 self.pos += 1;
+            }
+        } else {
+            if self.peek() == Some(b'0') {
+                if matches!(self.peek_at(1), Some(b'x' | b'X')) {
+                    return self.lex_radix(16, "0x", start);
+                }
+                if matches!(self.peek_at(1), Some(b'b' | b'B')) {
+                    return self.lex_radix(2, "0b", start);
+                }
+                if matches!(self.peek_at(1), Some(b'o' | b'O')) {
+                    return self.lex_radix(8, "0o", start);
+                }
+                if matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+                    legacy_octal = true;
+                }
+            }
+
+            while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'.') {
+                // `1.` and `1.5` are both decimal literals; a second dot is
+                // left for property access (`1..toString()`).
+                is_float = true;
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
+                    self.pos += 1;
+                }
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
@@ -784,8 +811,19 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 return Ok(TokenKind::Int(i));
             }
         }
-        let n = raw.parse::<f64>().map_err(|_| LexError {
-            message: format!("invalid number literal {raw:?}"),
+        let mut normalized = raw;
+        if normalized.starts_with('.') {
+            normalized.insert(0, '0');
+        }
+        if let Some(dot) = normalized.find('.') {
+            if dot + 1 == normalized.len()
+                || matches!(normalized.as_bytes().get(dot + 1), Some(b'e' | b'E'))
+            {
+                normalized.insert(dot + 1, '0');
+            }
+        }
+        let n = normalized.parse::<f64>().map_err(|_| LexError {
+            message: format!("invalid number literal {normalized:?}"),
             span: Span::new(start, self.pos as u32),
         })?;
         Ok(TokenKind::Number(n))
@@ -831,17 +869,119 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         }
     }
 
-    fn lex_ident_or_keyword(&mut self) -> TokenKind {
+    fn scan_identifier_name(&mut self) -> Result<String, LexError> {
         let start = self.pos;
-        while let Some(ch) = self.src[self.pos..].chars().next() {
-            if is_ident_continue(ch) {
+        let mut out = String::new();
+        let mut first = true;
+        loop {
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
+            if ch == '\\' {
+                let esc_start = self.pos as u32;
+                self.pos += 1;
+                if self.peek() != Some(b'u') {
+                    return Err(LexError {
+                        message: "invalid unicode escape in identifier".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                }
+                self.pos += 1;
+                let code = self.lex_unicode_escape_code(esc_start)?;
+                let Some(decoded) = char::from_u32(code) else {
+                    return Err(LexError {
+                        message: "invalid unicode escape in identifier".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                };
+                let valid = if first {
+                    is_ident_start_char(Some(decoded))
+                } else {
+                    is_ident_continue(decoded)
+                };
+                if !valid {
+                    return Err(LexError {
+                        message: "invalid identifier character in unicode escape".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                }
+                out.push(decoded);
+                first = false;
+            } else if (first && is_ident_start_char(Some(ch))) || (!first && is_ident_continue(ch))
+            {
+                out.push(ch);
                 self.pos += ch.len_utf8();
+                first = false;
             } else {
                 break;
             }
         }
+        if first && self.pos == start {
+            return Err(LexError {
+                message: "expected identifier".into(),
+                span: Span::new(start as u32, self.pos as u32),
+            });
+        }
+        Ok(out)
+    }
+
+    fn lex_ident_or_keyword(&mut self) -> Result<TokenKind, LexError> {
+        let start = self.pos;
+        let mut text: Option<String> = None;
+        let mut first = true;
+        loop {
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
+            if ch == '\\' {
+                let esc_start = self.pos as u32;
+                self.pos += 1;
+                if self.peek() != Some(b'u') {
+                    return Err(LexError {
+                        message: "invalid unicode escape in identifier".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                }
+                self.pos += 1;
+                let code = self.lex_unicode_escape_code(esc_start)?;
+                let Some(decoded) = char::from_u32(code) else {
+                    return Err(LexError {
+                        message: "invalid unicode escape in identifier".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                };
+                let valid = if first {
+                    is_ident_start_char(Some(decoded))
+                } else {
+                    is_ident_continue(decoded)
+                };
+                if !valid {
+                    return Err(LexError {
+                        message: "invalid identifier character in unicode escape".into(),
+                        span: Span::new(esc_start, self.pos as u32),
+                    });
+                }
+                let buf =
+                    text.get_or_insert_with(|| self.src[start..esc_start as usize].to_string());
+                buf.push(decoded);
+                first = false;
+            } else if (first && is_ident_start_char(Some(ch))) || (!first && is_ident_continue(ch))
+            {
+                if let Some(buf) = text.as_mut() {
+                    buf.push(ch);
+                }
+                self.pos += ch.len_utf8();
+                first = false;
+            } else {
+                break;
+            }
+        }
+        if let Some(text) = text {
+            self.next_escaped_ident = true;
+            return Ok(TokenKind::Ident(self.atoms.intern(&text)));
+        }
         let slice = &self.src[start..self.pos];
-        match slice {
+        Ok(match slice {
             "let" => TokenKind::Let,
             "const" => TokenKind::Const,
             "var" => TokenKind::Var,
@@ -880,6 +1020,66 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             "import" => TokenKind::Import,
             "export" => TokenKind::Export,
             _ => TokenKind::Ident(self.atoms.intern(slice)),
+        })
+    }
+
+    fn lex_unicode_escape_code(&mut self, start: u32) -> Result<u32, LexError> {
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            let digits_start = self.pos;
+            let mut value = 0u32;
+            let mut overflow = false;
+            while let Some(b) = self.peek() {
+                if b == b'}' {
+                    break;
+                }
+                if !b.is_ascii_hexdigit() {
+                    return Err(LexError {
+                        message: "invalid unicode escape".into(),
+                        span: Span::new(start, self.pos as u32),
+                    });
+                }
+                let digit = (b as char).to_digit(16).unwrap();
+                self.pos += 1;
+                match value.checked_mul(16).and_then(|v| v.checked_add(digit)) {
+                    Some(v) => value = v,
+                    None => overflow = true,
+                }
+            }
+            if self.peek() != Some(b'}') || self.pos == digits_start {
+                return Err(LexError {
+                    message: "unterminated unicode escape".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            }
+            self.pos += 1;
+            if overflow || value > 0x10_FFFF {
+                return Err(LexError {
+                    message: "unicode code point out of range".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            }
+            Ok(value)
+        } else {
+            let mut value = 0u32;
+            for _ in 0..4 {
+                let Some(b) = self.peek() else {
+                    return Err(LexError {
+                        message: "incomplete unicode escape".into(),
+                        span: Span::new(start, self.pos as u32),
+                    });
+                };
+                if !b.is_ascii_hexdigit() {
+                    return Err(LexError {
+                        message: "invalid unicode escape".into(),
+                        span: Span::new(start, self.pos as u32),
+                    });
+                }
+                let digit = (b as char).to_digit(16).unwrap();
+                self.pos += 1;
+                value = (value << 4) | digit;
+            }
+            Ok(value)
         }
     }
 
@@ -1022,7 +1222,24 @@ fn is_ident_start_char(ch: Option<char>) -> bool {
 
 #[inline]
 fn is_ident_continue(c: char) -> bool {
-    c == '_' || c == '$' || c.is_alphanumeric()
+    c == '_'
+        || c == '$'
+        || c == '\u{200C}'
+        || c == '\u{200D}'
+        || c.is_alphanumeric()
+        || is_combining_mark(c)
+}
+
+#[inline]
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 #[cfg(test)]
@@ -1294,5 +1511,99 @@ mod tests {
         assert_eq!(kinds[8], TokenKind::Super);
         assert_eq!(kinds[9], TokenKind::Undefined);
         assert_eq!(kinds[10], TokenKind::Eof);
+    }
+
+    #[test]
+    fn lexes_leading_dot_decimals_and_trailing_dot_numbers() {
+        let (tokens, _) = tokenize(".5 .5624 .01 .5e2 .5E-2 1. 1.e2");
+        assert_eq!(tokens[0].kind, TokenKind::Number(0.5));
+        assert_eq!(tokens[1].kind, TokenKind::Number(0.5624));
+        assert_eq!(tokens[2].kind, TokenKind::Number(0.01));
+        assert_eq!(tokens[3].kind, TokenKind::Number(50.0));
+        assert_eq!(tokens[4].kind, TokenKind::Number(0.005));
+        assert_eq!(tokens[5].kind, TokenKind::Number(1.0));
+        assert_eq!(tokens[6].kind, TokenKind::Number(100.0));
+        assert_eq!(tokens[7].kind, TokenKind::Eof);
+
+        let (tokens, atoms) = tokenize("1..toString()");
+        assert_eq!(tokens[0].kind, TokenKind::Number(1.0));
+        assert_eq!(tokens[1].kind, TokenKind::Dot);
+        assert_eq!(
+            tokens[2].kind,
+            TokenKind::Ident(atoms.lookup("toString").unwrap())
+        );
+        assert_eq!(tokens[3].kind, TokenKind::LParen);
+        assert_eq!(tokens[4].kind, TokenKind::RParen);
+        assert_eq!(tokens[5].kind, TokenKind::Eof);
+
+        // A dot followed by an identifier is still member access, not a number.
+        let (tokens, atoms) = tokenize(".foo a.5");
+        assert_eq!(tokens[0].kind, TokenKind::Dot);
+        assert_eq!(
+            tokens[1].kind,
+            TokenKind::Ident(atoms.lookup("foo").unwrap())
+        );
+        assert_eq!(tokens[2].kind, TokenKind::Ident(atoms.lookup("a").unwrap()));
+        assert_eq!(tokens[3].kind, TokenKind::Number(0.5));
+
+        // Optional chaining keeps `?.` when not followed by a digit.
+        let (tokens, _) = tokenize("a?.b a?.5");
+        assert_eq!(tokens[1].kind, TokenKind::QuestionDot);
+        assert_eq!(tokens[4].kind, TokenKind::Question);
+        assert_eq!(tokens[5].kind, TokenKind::Number(0.5));
+    }
+
+    #[test]
+    fn lexes_unicode_escapes_in_identifiers_and_private_names() {
+        let (tokens, atoms) =
+            tokenize(r"\u0275prov \u{1D49C} a\u0062 \u0069f \u{000041} plain #\u0078 #\u{1D49C}");
+        let expected = [
+            ("ɵprov", true),
+            ("\u{1D49C}", true),
+            ("ab", true),
+            ("if", true),
+            ("A", true),
+            ("plain", false),
+        ];
+        for (idx, (name, escaped)) in expected.iter().enumerate() {
+            match tokens[idx].kind {
+                TokenKind::Ident(atom) => {
+                    assert_eq!(atoms.get(atom), *name);
+                    assert_eq!(tokens[idx].escaped_ident, *escaped);
+                }
+                other => panic!("expected identifier, got {other:?}"),
+            }
+        }
+        match tokens[6].kind {
+            TokenKind::PrivateIdent(atom) => assert_eq!(atoms.get(atom), "\0#x"),
+            other => panic!("expected private identifier, got {other:?}"),
+        }
+        match tokens[7].kind {
+            TokenKind::PrivateIdent(atom) => assert_eq!(atoms.get(atom), "\0#\u{1D49C}"),
+            other => panic!("expected private identifier, got {other:?}"),
+        }
+        assert_eq!(tokens[8].kind, TokenKind::Eof);
+
+        // Combining marks are valid IdentifierPart characters.
+        let (tokens, atoms) = tokenize("a\u{0301}");
+        match tokens[0].kind {
+            TokenKind::Ident(atom) => assert_eq!(atoms.get(atom), "a\u{0301}"),
+            other => panic!("expected identifier, got {other:?}"),
+        }
+
+        assert_lex_err(
+            r"\u0030abc",
+            "invalid identifier character in unicode escape",
+        );
+        assert_lex_err(r"\uD800", "invalid unicode escape in identifier");
+        assert_lex_err(
+            r"a\u0020b",
+            "invalid identifier character in unicode escape",
+        );
+        assert_lex_err(r"\u{110000}", "unicode code point out of range");
+        assert_lex_err(r"\u{}", "unterminated unicode escape");
+        assert_lex_err(r"\u{41", "unterminated unicode escape");
+        assert_lex_err(r"\u12", "incomplete unicode escape");
+        assert_lex_err(r"\u12xz", "invalid unicode escape");
     }
 }

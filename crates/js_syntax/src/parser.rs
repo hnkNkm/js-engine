@@ -72,6 +72,7 @@ pub struct Parser<'a> {
     top_level: bool,
     legacy_octal: Vec<Span>,
     depth: usize,
+    allow_in: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -101,6 +102,7 @@ impl<'a> Parser<'a> {
             top_level: false,
             legacy_octal: Vec::new(),
             depth: 0,
+            allow_in: true,
         }
     }
 
@@ -151,9 +153,22 @@ impl<'a> Parser<'a> {
     #[inline]
     fn is_ident_text(&self, tok: Token, text: &str) -> bool {
         match tok.kind {
-            TokenKind::Ident(atom) => self.atoms.get(atom) == text,
+            TokenKind::Ident(atom) => !tok.escaped_ident && self.atoms.get(atom) == text,
             _ => false,
         }
+    }
+
+    fn is_disallowed_escaped_ident(&self, tok: Token) -> bool {
+        if !tok.escaped_ident {
+            return false;
+        }
+        let TokenKind::Ident(atom) = tok.kind else {
+            return false;
+        };
+        let text = self.atoms.get(atom);
+        is_reserved_word_text(text)
+            || (text == "yield" && self.in_generator)
+            || (text == "await" && (self.in_async || self.is_module))
     }
 
     fn eat(&mut self, kind: TokenKind) -> bool {
@@ -177,14 +192,15 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_ident(&mut self, message: &str) -> Result<(AtomId, Span), ParseError> {
-        match self.cur().kind {
-            TokenKind::Ident(atom) => {
+        let tok = self.cur();
+        match tok.kind {
+            TokenKind::Ident(atom) if !self.is_disallowed_escaped_ident(tok) => {
                 let tok = self.advance();
                 Ok((atom, tok.span))
             }
             _ => Err(ParseError {
                 message: message.into(),
-                span: self.cur().span,
+                span: tok.span,
             }),
         }
     }
@@ -356,6 +372,12 @@ impl<'a> Parser<'a> {
 
         if let TokenKind::Ident(label) = self.cur().kind {
             if self.peek_at(1).kind == TokenKind::Colon {
+                if self.is_disallowed_escaped_ident(self.cur()) {
+                    return Err(ParseError {
+                        message: "Keyword must not contain escaped characters".into(),
+                        span: self.cur().span,
+                    });
+                }
                 let start = self.advance().span;
                 self.advance(); // ':'
                 let body = self.parse_sub_statement()?;
@@ -420,6 +442,12 @@ impl<'a> Parser<'a> {
                 let tok = self.advance();
                 let label = if !self.cur().had_newline_before {
                     if let TokenKind::Ident(lbl) = self.cur().kind {
+                        if self.is_disallowed_escaped_ident(self.cur()) {
+                            return Err(ParseError {
+                                message: "Keyword must not contain escaped characters".into(),
+                                span: self.cur().span,
+                            });
+                        }
                         self.advance();
                         Some(lbl)
                     } else {
@@ -435,6 +463,12 @@ impl<'a> Parser<'a> {
                 let tok = self.advance();
                 let label = if !self.cur().had_newline_before {
                     if let TokenKind::Ident(lbl) = self.cur().kind {
+                        if self.is_disallowed_escaped_ident(self.cur()) {
+                            return Err(ParseError {
+                                message: "Keyword must not contain escaped characters".into(),
+                                span: self.cur().span,
+                            });
+                        }
                         self.advance();
                         Some(lbl)
                     } else {
@@ -477,6 +511,12 @@ impl<'a> Parser<'a> {
     fn parse_binding_pattern_inner(&mut self) -> Result<BindingPattern, ParseError> {
         match self.cur().kind {
             TokenKind::Ident(atom) => {
+                if self.is_disallowed_escaped_ident(self.cur()) {
+                    return Err(ParseError {
+                        message: "Keyword must not contain escaped characters".into(),
+                        span: self.cur().span,
+                    });
+                }
                 self.advance();
                 Ok(BindingPattern::Ident(atom))
             }
@@ -529,6 +569,7 @@ impl<'a> Parser<'a> {
                         self.eat(TokenKind::Comma);
                         break;
                     }
+                    let key_token = self.cur();
                     let key = if self.eat(TokenKind::LBracket) {
                         let expr = self.parse_assignment()?;
                         self.expect(TokenKind::RBracket, "expected ']' in computed key")?;
@@ -539,6 +580,18 @@ impl<'a> Parser<'a> {
                     let target = if self.eat(TokenKind::Colon) {
                         self.parse_binding_pattern()?
                     } else if let PropKeyKind::Atom(atom) = key {
+                        if self.is_disallowed_escaped_ident(key_token) {
+                            return Err(ParseError {
+                                message: "Keyword must not contain escaped characters".into(),
+                                span: key_token.span,
+                            });
+                        }
+                        if !matches!(key_token.kind, TokenKind::Ident(_)) {
+                            return Err(ParseError {
+                                message: "expected ':' in object binding pattern".into(),
+                                span: key_token.span,
+                            });
+                        }
                         BindingPattern::Ident(atom)
                     } else {
                         return Err(ParseError {
@@ -619,6 +672,12 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::Function, "expected 'function'")?;
         let is_generator = self.eat(TokenKind::Star);
         let name = if let TokenKind::Ident(atom) = self.cur().kind {
+            if self.is_disallowed_escaped_ident(self.cur()) {
+                return Err(ParseError {
+                    message: "Keyword must not contain escaped characters".into(),
+                    span: self.cur().span,
+                });
+            }
             self.advance();
             Some(atom)
         } else if require_name {
@@ -725,20 +784,62 @@ impl<'a> Parser<'a> {
     }
 
     fn expect_module_name(&mut self, message: &str) -> Result<(AtomId, Span), ParseError> {
-        match self.cur().kind {
-            TokenKind::Ident(atom) => {
-                let tok = self.advance();
-                Ok((atom, tok.span))
-            }
-            TokenKind::Default => {
-                let tok = self.advance();
-                Ok((AtomId::DEFAULT, tok.span))
-            }
-            _ => Err(ParseError {
+        let span = self.cur().span;
+        match self.parse_identifier_name_atom() {
+            Some(atom) => Ok((atom, span)),
+            None => Err(ParseError {
                 message: message.into(),
-                span: self.cur().span,
+                span,
             }),
         }
+    }
+
+    fn parse_identifier_name_atom(&mut self) -> Option<AtomId> {
+        let atom = match self.cur().kind {
+            TokenKind::Ident(atom) | TokenKind::String(atom) => {
+                self.advance();
+                atom
+            }
+            TokenKind::Let => self.eat_kw_atom("let"),
+            TokenKind::Const => self.eat_kw_atom("const"),
+            TokenKind::Var => self.eat_kw_atom("var"),
+            TokenKind::Function => self.eat_kw_atom("function"),
+            TokenKind::Return => self.eat_kw_atom("return"),
+            TokenKind::If => self.eat_kw_atom("if"),
+            TokenKind::Else => self.eat_kw_atom("else"),
+            TokenKind::While => self.eat_kw_atom("while"),
+            TokenKind::Do => self.eat_kw_atom("do"),
+            TokenKind::For => self.eat_kw_atom("for"),
+            TokenKind::In => self.eat_kw_atom("in"),
+            TokenKind::InstanceOf => self.eat_kw_atom("instanceof"),
+            TokenKind::Break => self.eat_kw_atom("break"),
+            TokenKind::Continue => self.eat_kw_atom("continue"),
+            TokenKind::Switch => self.eat_kw_atom("switch"),
+            TokenKind::Case => self.eat_kw_atom("case"),
+            TokenKind::Default => self.eat_kw_atom("default"),
+            TokenKind::Throw => self.eat_kw_atom("throw"),
+            TokenKind::Try => self.eat_kw_atom("try"),
+            TokenKind::Catch => self.eat_kw_atom("catch"),
+            TokenKind::Finally => self.eat_kw_atom("finally"),
+            TokenKind::New => self.eat_kw_atom("new"),
+            TokenKind::Delete => self.eat_kw_atom("delete"),
+            TokenKind::Void => self.eat_kw_atom("void"),
+            TokenKind::True => self.eat_kw_atom("true"),
+            TokenKind::False => self.eat_kw_atom("false"),
+            TokenKind::Null => self.eat_kw_atom("null"),
+            TokenKind::Undefined => self.eat_kw_atom("undefined"),
+            TokenKind::TypeOf => self.eat_kw_atom("typeof"),
+            TokenKind::This => self.eat_kw_atom("this"),
+            TokenKind::Class => self.eat_kw_atom("class"),
+            TokenKind::Extends => self.eat_kw_atom("extends"),
+            TokenKind::Super => self.eat_kw_atom("super"),
+            TokenKind::Await => self.eat_kw_atom("await"),
+            TokenKind::Yield => self.eat_kw_atom("yield"),
+            TokenKind::Import => self.eat_kw_atom("import"),
+            TokenKind::Export => self.eat_kw_atom("export"),
+            _ => return None,
+        };
+        Some(atom)
     }
 
     fn validate_module_exports(&self, body: &[StmtId]) -> Result<(), ParseError> {
@@ -829,15 +930,19 @@ impl<'a> Parser<'a> {
                 specifiers.push(ImportSpecifier::Namespace(local));
             } else if self.eat(TokenKind::LBrace) {
                 while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
+                    let imported_token = self.cur();
                     let (imported, imported_span) =
                         self.expect_module_name("expected imported binding name")?;
                     let local = if self.is_ident_text(self.cur(), "as") {
                         self.advance();
                         self.expect_ident("expected local binding name")?.0
                     } else {
-                        if imported == AtomId::DEFAULT {
+                        if imported == AtomId::DEFAULT
+                            || !matches!(imported_token.kind, TokenKind::Ident(_))
+                            || self.is_disallowed_escaped_ident(imported_token)
+                        {
                             return Err(ParseError {
-                                message: "expected local binding name for 'default'".into(),
+                                message: "expected local binding name".into(),
                                 span: imported_span,
                             });
                         }
@@ -850,6 +955,12 @@ impl<'a> Parser<'a> {
                 }
                 self.expect(TokenKind::RBrace, "expected '}' in import")?;
             } else if let TokenKind::Ident(def) = self.cur().kind {
+                if self.is_disallowed_escaped_ident(self.cur()) {
+                    return Err(ParseError {
+                        message: "Keyword must not contain escaped characters".into(),
+                        span: self.cur().span,
+                    });
+                }
                 self.advance();
                 specifiers.push(ImportSpecifier::Default(def));
             }
@@ -940,8 +1051,13 @@ impl<'a> Parser<'a> {
         }
         if self.eat(TokenKind::LBrace) {
             let mut specifiers = Vec::new();
+            let mut string_locals = Vec::new();
             while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
+                let local_token = self.cur();
                 let (local, _) = self.expect_module_name("expected export binding name")?;
+                if matches!(local_token.kind, TokenKind::String(_)) {
+                    string_locals.push(local_token.span);
+                }
                 let exported = if self.is_ident_text(self.cur(), "as") {
                     self.advance();
                     self.expect_module_name("expected exported alias name")?.0
@@ -976,6 +1092,12 @@ impl<'a> Parser<'a> {
                     span,
                 ));
             } else {
+                if let Some(span) = string_locals.first().copied() {
+                    return Err(ParseError {
+                        message: "string module export name requires 'from'".into(),
+                        span,
+                    });
+                }
                 None
             };
             self.eat_semicolon_asi();
@@ -1019,6 +1141,12 @@ impl<'a> Parser<'a> {
     fn parse_class_body(&mut self, require_name: bool) -> Result<ClassData, ParseError> {
         let start = self.expect(TokenKind::Class, "expected 'class'")?.span;
         let name = if let TokenKind::Ident(atom) = self.cur().kind {
+            if self.is_disallowed_escaped_ident(self.cur()) {
+                return Err(ParseError {
+                    message: "Keyword must not contain escaped characters".into(),
+                    span: self.cur().span,
+                });
+            }
             self.advance();
             Some(atom)
         } else if require_name {
@@ -1297,21 +1425,19 @@ impl<'a> Parser<'a> {
                                 span: self.prev().span,
                             });
                         }
-                        if let BindingPattern::Ident(name) = pattern {
-                            let object = self.parse_expression()?;
-                            self.expect(TokenKind::RParen, "expected ')' after for-in")?;
-                            let body = self.parse_sub_statement()?;
-                            let end = self.arena.stmt(body).span;
-                            return Ok(self.arena.alloc_stmt(
-                                StmtKind::ForIn {
-                                    var_kind: Some(vk),
-                                    target_name: name,
-                                    object,
-                                    body,
-                                },
-                                start.merge(end),
-                            ));
-                        }
+                        let object = self.parse_expression()?;
+                        self.expect(TokenKind::RParen, "expected ')' after for-in")?;
+                        let body = self.parse_sub_statement()?;
+                        let end = self.arena.stmt(body).span;
+                        return Ok(self.arena.alloc_stmt(
+                            StmtKind::ForIn {
+                                var_kind: Some(vk),
+                                target: pattern,
+                                object,
+                                body,
+                            },
+                            start.merge(end),
+                        ));
                     } else if self.is_ident_text(self.cur(), "of") {
                         self.advance();
                         let iterable = self.parse_expression()?;
@@ -1333,46 +1459,54 @@ impl<'a> Parser<'a> {
             }
             self.pos = saved_pos;
         } else {
-            if matches!(self.cur().kind, TokenKind::Ident(_))
-                && self.peek_at(1).kind == TokenKind::In
-            {
-                if is_await {
-                    return Err(ParseError {
-                        message: "for await loop cannot use 'in'".into(),
-                        span: self.peek_at(1).span,
-                    });
-                }
-                let (name, _) = self.expect_ident("expected loop variable")?;
-                self.advance();
-                let object = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "expected ')' after for-in")?;
-                let body = self.parse_sub_statement()?;
-                let end = self.arena.stmt(body).span;
-                return Ok(self.arena.alloc_stmt(
-                    StmtKind::ForIn {
-                        var_kind: None,
-                        target_name: name,
-                        object,
-                        body,
-                    },
-                    start.merge(end),
-                ));
-            }
-            // Non-declaration for-of head: identifier, member expression, or
-            // array/object assignment pattern. Parsing as an assignment
-            // expression lets the existing destructuring-assignment lowering
-            // handle defaults, nested patterns, rest, and member targets.
+            // Non-declaration for-in/for-of head: identifier, member
+            // expression, or array/object assignment pattern. Parsing as an
+            // assignment expression (with `in` disabled) lets the existing
+            // destructuring-assignment lowering handle defaults, nested
+            // patterns, rest, and member targets.
             let saved_expr_pos = self.pos;
-            if let Ok(expr) = self.parse_assignment() {
+            let saved_allow_in = self.allow_in;
+            self.allow_in = false;
+            let parsed = self.parse_assignment();
+            self.allow_in = saved_allow_in;
+            if let Ok(expr) = parsed {
+                let valid_target = matches!(
+                    self.arena.expr(expr).kind,
+                    ExprKind::Ident(_)
+                        | ExprKind::MemberProp { .. }
+                        | ExprKind::MemberElem { .. }
+                        | ExprKind::ArrayLiteral(_)
+                        | ExprKind::ObjectLiteral(_)
+                );
+                if self.check(TokenKind::In) {
+                    if is_await {
+                        return Err(ParseError {
+                            message: "for await loop cannot use 'in'".into(),
+                            span: self.cur().span,
+                        });
+                    }
+                    if !valid_target {
+                        return Err(ParseError {
+                            message: "invalid left-hand side in for-in loop".into(),
+                            span: self.arena.expr(expr).span,
+                        });
+                    }
+                    self.advance();
+                    let object = self.parse_expression()?;
+                    self.expect(TokenKind::RParen, "expected ')' after for-in")?;
+                    let body = self.parse_sub_statement()?;
+                    let end = self.arena.stmt(body).span;
+                    return Ok(self.arena.alloc_stmt(
+                        StmtKind::ForIn {
+                            var_kind: None,
+                            target: BindingPattern::Expr(expr),
+                            object,
+                            body,
+                        },
+                        start.merge(end),
+                    ));
+                }
                 if self.is_ident_text(self.cur(), "of") {
-                    let valid_target = matches!(
-                        self.arena.expr(expr).kind,
-                        ExprKind::Ident(_)
-                            | ExprKind::MemberProp { .. }
-                            | ExprKind::MemberElem { .. }
-                            | ExprKind::ArrayLiteral(_)
-                            | ExprKind::ObjectLiteral(_)
-                    );
                     if !valid_target {
                         return Err(ParseError {
                             message: "invalid left-hand side in for-of loop".into(),
@@ -1578,6 +1712,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expression(&mut self) -> Result<ExprId, ParseError> {
+        let saved_allow_in = self.allow_in;
+        self.allow_in = true;
+        let result = self.parse_expression_inner();
+        self.allow_in = saved_allow_in;
+        result
+    }
+
+    fn parse_expression_inner(&mut self) -> Result<ExprId, ParseError> {
         let first = self.parse_assignment()?;
         if !self.check(TokenKind::Comma) {
             return Ok(first);
@@ -1621,6 +1763,12 @@ impl<'a> Parser<'a> {
         let parsed = (|| -> Result<Option<FunctionData>, ParseError> {
             let params: Vec<ParamSpec> = match self.cur().kind {
                 TokenKind::Ident(atom) => {
+                    if self.is_disallowed_escaped_ident(self.cur()) {
+                        return Err(ParseError {
+                            message: "Keyword must not contain escaped characters".into(),
+                            span: self.cur().span,
+                        });
+                    }
                     self.advance();
                     if !self.check(TokenKind::Arrow) || self.cur().had_newline_before {
                         return Ok(None);
@@ -1825,6 +1973,9 @@ impl<'a> Parser<'a> {
         let mut left = self.parse_unary()?;
         while let Some((prec, right_assoc, op)) = infix_op(self.cur().kind) {
             if prec < min_prec {
+                break;
+            }
+            if !self.allow_in && self.cur().kind == TokenKind::In {
                 break;
             }
             self.advance();
@@ -2145,66 +2296,21 @@ impl<'a> Parser<'a> {
 
     fn parse_property_name(&mut self) -> Result<AtomId, ParseError> {
         let tok = self.cur();
-        let name = match tok.kind {
-            TokenKind::Ident(atom) => {
-                self.advance();
-                atom
-            }
-            TokenKind::String(atom) => {
-                self.advance();
-                atom
-            }
+        match tok.kind {
             TokenKind::Int(i) => {
                 self.advance();
-                self.atoms.intern(&i.to_string())
+                return Ok(self.atoms.intern(&i.to_string()));
             }
             TokenKind::Number(n) => {
                 self.advance();
-                self.atoms.intern(&format!("{n}"))
+                return Ok(self.atoms.intern(&format!("{n}")));
             }
-            TokenKind::Let => self.eat_kw_atom("let"),
-            TokenKind::Const => self.eat_kw_atom("const"),
-            TokenKind::Var => self.eat_kw_atom("var"),
-            TokenKind::Function => self.eat_kw_atom("function"),
-            TokenKind::Return => self.eat_kw_atom("return"),
-            TokenKind::If => self.eat_kw_atom("if"),
-            TokenKind::Else => self.eat_kw_atom("else"),
-            TokenKind::While => self.eat_kw_atom("while"),
-            TokenKind::Do => self.eat_kw_atom("do"),
-            TokenKind::For => self.eat_kw_atom("for"),
-            TokenKind::In => self.eat_kw_atom("in"),
-            TokenKind::InstanceOf => self.eat_kw_atom("instanceof"),
-            TokenKind::Break => self.eat_kw_atom("break"),
-            TokenKind::Continue => self.eat_kw_atom("continue"),
-            TokenKind::Switch => self.eat_kw_atom("switch"),
-            TokenKind::Case => self.eat_kw_atom("case"),
-            TokenKind::Default => self.eat_kw_atom("default"),
-            TokenKind::Throw => self.eat_kw_atom("throw"),
-            TokenKind::Try => self.eat_kw_atom("try"),
-            TokenKind::Catch => self.eat_kw_atom("catch"),
-            TokenKind::Finally => self.eat_kw_atom("finally"),
-            TokenKind::New => self.eat_kw_atom("new"),
-            TokenKind::Delete => self.eat_kw_atom("delete"),
-            TokenKind::Void => self.eat_kw_atom("void"),
-            TokenKind::True => self.eat_kw_atom("true"),
-            TokenKind::False => self.eat_kw_atom("false"),
-            TokenKind::Null => self.eat_kw_atom("null"),
-            TokenKind::Undefined => self.eat_kw_atom("undefined"),
-            TokenKind::TypeOf => self.eat_kw_atom("typeof"),
-            TokenKind::This => self.eat_kw_atom("this"),
-            TokenKind::Class => self.eat_kw_atom("class"),
-            TokenKind::Extends => self.eat_kw_atom("extends"),
-            TokenKind::Super => self.eat_kw_atom("super"),
-            TokenKind::Await => self.eat_kw_atom("await"),
-            TokenKind::Yield => self.eat_kw_atom("yield"),
-            _ => {
-                return Err(ParseError {
-                    message: "expected property name".into(),
-                    span: tok.span,
-                });
-            }
-        };
-        Ok(name)
+            _ => {}
+        }
+        self.parse_identifier_name_atom().ok_or(ParseError {
+            message: "expected property name".into(),
+            span: tok.span,
+        })
     }
 
     fn eat_kw_atom(&mut self, kw: &str) -> AtomId {
@@ -2220,6 +2326,12 @@ impl<'a> Parser<'a> {
             let is_generator = self.eat(TokenKind::Star);
             let name = match self.cur().kind {
                 TokenKind::Ident(a) => {
+                    if self.is_disallowed_escaped_ident(self.cur()) {
+                        return Err(ParseError {
+                            message: "Keyword must not contain escaped characters".into(),
+                            span: self.cur().span,
+                        });
+                    }
                     self.advance();
                     Some(a)
                 }
@@ -2313,6 +2425,12 @@ impl<'a> Parser<'a> {
                 Ok(self.arena.alloc_expr(ExprKind::Super, tok.span))
             }
             TokenKind::Ident(atom) => {
+                if self.is_disallowed_escaped_ident(tok) {
+                    return Err(ParseError {
+                        message: "Keyword must not contain escaped characters".into(),
+                        span: tok.span,
+                    });
+                }
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::Ident(atom), tok.span))
             }
@@ -2331,7 +2449,7 @@ impl<'a> Parser<'a> {
                 self.advance(); // '.'
                 let tok = self.cur();
                 if let TokenKind::Ident(atom) = tok.kind {
-                    if atom == self.atoms.intern("target") {
+                    if !tok.escaped_ident && atom == self.atoms.intern("target") {
                         let end = self.advance().span;
                         return Ok(self.arena.alloc_expr(ExprKind::NewTarget, start.merge(end)));
                     }
@@ -2352,7 +2470,7 @@ impl<'a> Parser<'a> {
                 self.advance(); // '.'
                 let tok = self.cur();
                 if let TokenKind::Ident(atom) = tok.kind {
-                    if atom == self.atoms.intern("meta") {
+                    if !tok.escaped_ident && atom == self.atoms.intern("meta") {
                         let end = self.advance().span;
                         return Ok(self
                             .arena
@@ -2388,6 +2506,12 @@ impl<'a> Parser<'a> {
                 let is_generator = self.eat(TokenKind::Star);
                 let name = match self.cur().kind {
                     TokenKind::Ident(a) => {
+                        if self.is_disallowed_escaped_ident(self.cur()) {
+                            return Err(ParseError {
+                                message: "Keyword must not contain escaped characters".into(),
+                                span: self.cur().span,
+                            });
+                        }
                         self.advance();
                         Some(a)
                     }
@@ -2520,7 +2644,8 @@ impl<'a> Parser<'a> {
             if !is_generator {
                 if let TokenKind::Ident(atom) = self.cur().kind {
                     let text = self.atoms.get(atom);
-                    if (text == "get" || text == "set")
+                    if !self.cur().escaped_ident
+                        && (text == "get" || text == "set")
                         && !matches!(
                             self.peek_at(1).kind,
                             TokenKind::Colon
@@ -2539,6 +2664,7 @@ impl<'a> Parser<'a> {
                 }
             }
 
+            let key_token = self.cur();
             let key = if self.eat(TokenKind::LBracket) {
                 let expr = self.parse_assignment()?;
                 self.expect(TokenKind::RBracket, "expected ']' in computed property")?;
@@ -2561,6 +2687,18 @@ impl<'a> Parser<'a> {
             } else if self.eat(TokenKind::Colon) {
                 self.parse_assignment()?
             } else if let PropKeyKind::Atom(atom) = key {
+                if self.is_disallowed_escaped_ident(key_token) {
+                    return Err(ParseError {
+                        message: "Keyword must not contain escaped characters".into(),
+                        span: key_token.span,
+                    });
+                }
+                if !matches!(key_token.kind, TokenKind::Ident(_)) {
+                    return Err(ParseError {
+                        message: "expected ':' in object literal".into(),
+                        span: key_token.span,
+                    });
+                }
                 let ident_expr = self.arena.alloc_expr(ExprKind::Ident(atom), prop_start);
                 if self.eat(TokenKind::Assign) {
                     let def_val = self.parse_assignment()?;
@@ -2654,6 +2792,48 @@ const STRICT_RESERVED_WORDS: [&str; 9] = [
     "static",
     "yield",
 ];
+
+fn is_reserved_word_text(text: &str) -> bool {
+    matches!(
+        text,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
+}
 
 fn params_are_simple(params: &[ParamSpec]) -> bool {
     params
@@ -2973,14 +3153,14 @@ impl<'a> Validator<'a> {
             }
             StmtKind::ForIn {
                 var_kind,
-                target_name,
+                target,
                 object,
                 body,
             } => {
                 if var_kind.is_some() {
-                    self.check_binding_name(*target_name, span)?;
+                    self.validate_binding(target, span)?;
                 } else {
-                    self.check_assigned_ident(*target_name, span)?;
+                    self.validate_assignment_pattern(target, span)?;
                 }
                 self.validate_expr(*object)?;
                 self.validate_stmt(*body)
@@ -3847,5 +4027,231 @@ mod tests {
             "expected 'from' in import"
         );
         assert_eq!(parse_err("class {}").message, "expected class name");
+    }
+
+    #[test]
+    fn parses_leading_dot_and_trailing_dot_decimal_literals() {
+        let (program, arena, _) = parse(".5; .5624; .01; .5e2; .5E-2;");
+        assert_eq!(program.body.len(), 5);
+        let expected = [0.5, 0.5624, 0.01, 50.0, 0.005];
+        for (index, value) in expected.iter().enumerate() {
+            let expr = expr_stmt_expr(&arena, program.body[index]);
+            assert!(matches!(&arena.expr(expr).kind, ExprKind::Number(n) if *n == *value));
+        }
+
+        let (program, arena, atoms) = parse("1..toString();");
+        let expr = expr_stmt_expr(&arena, program.body[0]);
+        let ExprKind::Call { callee, .. } = &arena.expr(expr).kind else {
+            panic!("expected call");
+        };
+        let ExprKind::MemberProp {
+            object, property, ..
+        } = &arena.expr(*callee).kind
+        else {
+            panic!("expected member access on number");
+        };
+        assert!(matches!(&arena.expr(*object).kind, ExprKind::Number(n) if *n == 1.0));
+        assert_eq!(atoms.get(*property), "toString");
+
+        let (program, arena, _) = parse("const x = .5;");
+        let init = var_init(&arena, &program, 0);
+        assert!(matches!(&arena.expr(init).kind, ExprKind::Number(n) if *n == 0.5));
+
+        let _ = parse_err("a.5;");
+        let _ = parse_err("a?.5;");
+        let _ = parse_err("1.toString();");
+    }
+
+    #[test]
+    fn parses_unicode_escaped_identifiers_properties_and_labels() {
+        let (program, arena, atoms) = parse(
+            r#"
+            const o = { \u0275prov: 1 };
+            o.\u0275prov;
+            const \u{1D49C} = 2;
+            \u0061: while (false) { break \u0061; }
+            "#,
+        );
+        assert_eq!(program.body.len(), 4);
+        let StmtKind::VarDecl { decls, .. } = &arena.stmt(program.body[0]).kind else {
+            panic!("expected const declaration");
+        };
+        assert!(matches!(&decls[0].pattern, BindingPattern::Ident(a) if atoms.get(*a) == "o"));
+        let init = decls[0].init.expect("missing initializer");
+        let ExprKind::ObjectLiteral(props) = &arena.expr(init).kind else {
+            panic!("expected object literal");
+        };
+        assert!(matches!(&props[0].key, PropKeyKind::Atom(a) if atoms.get(*a) == "ɵprov"));
+
+        let expr = expr_stmt_expr(&arena, program.body[1]);
+        let ExprKind::MemberProp { property, .. } = &arena.expr(expr).kind else {
+            panic!("expected member access");
+        };
+        assert_eq!(atoms.get(*property), "ɵprov");
+
+        let StmtKind::VarDecl { decls, .. } = &arena.stmt(program.body[2]).kind else {
+            panic!("expected const declaration");
+        };
+        assert!(
+            matches!(&decls[0].pattern, BindingPattern::Ident(a) if atoms.get(*a) == "\u{1D49C}")
+        );
+
+        let StmtKind::Labeled { label, body } = &arena.stmt(program.body[3]).kind else {
+            panic!("expected labeled statement");
+        };
+        assert_eq!(atoms.get(*label), "a");
+        let StmtKind::While {
+            body: while_body, ..
+        } = &arena.stmt(*body).kind
+        else {
+            panic!("expected while loop");
+        };
+        let StmtKind::Block(stmts) = &arena.stmt(*while_body).kind else {
+            panic!("expected block");
+        };
+        let StmtKind::Break(Some(brk)) = &arena.stmt(stmts[0]).kind else {
+            panic!("expected labeled break");
+        };
+        assert_eq!(atoms.get(*brk), "a");
+
+        let (_, _, atoms) = parse(r"class C { #\u0078 = 1; m() { return this.#\u0078; } }");
+        assert!(atoms.lookup("\0#x").is_some());
+
+        // Escaped keywords are valid property names but not identifier references.
+        let _ = parse(r"const o = {}; o.\u0069f = 1; const p = { \u0069f: 2 };");
+        for src in [
+            r"var \u0069f = 1;",
+            r"\u0069f (true) {}",
+            r"const { \u0069f } = o;",
+            r"const o = { \u0069f };",
+            r"function* g() { var \u0079ield = 1; }",
+            r"async function f() { var \u0061wait = 1; }",
+        ] {
+            let err = parse_err(src);
+            assert_eq!(
+                err.message, "Keyword must not contain escaped characters",
+                "unexpected error for {src:?}"
+            );
+        }
+        // Escaped contextual keywords remain identifiers where the unescaped word is.
+        let _ = parse(
+            r"var \u006cet = 1; var \u0079ield = 2; var \u0061wait = 3; var \u0075ndefined = 4;",
+        );
+    }
+
+    #[test]
+    fn parses_module_export_aliases_and_string_names() {
+        let (program, arena, atoms) = parse_module_src(
+            r#"
+            const x = 1;
+            export { x as default, x as "foo-bar" };
+            export { default as foo } from "./a.js";
+            export { "foo-bar" as baz } from "./m.js";
+            export * as "ns-x" from "./m.js";
+            import { default as d, "foo-bar" as q } from "./m.js";
+            "#,
+        );
+        assert_eq!(program.body.len(), 6);
+        let StmtKind::ExportNamed { specifiers, .. } = &arena.stmt(program.body[1]).kind else {
+            panic!("expected named export");
+        };
+        assert_eq!(specifiers.len(), 2);
+        assert_eq!(specifiers[0].exported, AtomId::DEFAULT);
+        assert_eq!(atoms.get(specifiers[1].exported), "foo-bar");
+
+        let (_, _, escaped_atoms) =
+            parse_module_src(r#"const x = 1; export { x as \u0064efault };"#);
+        assert_eq!(escaped_atoms.lookup("default"), Some(AtomId::DEFAULT));
+
+        let StmtKind::ExportNamed {
+            specifiers,
+            source: Some(_),
+            ..
+        } = &arena.stmt(program.body[2]).kind
+        else {
+            panic!("expected re-export");
+        };
+        assert_eq!(specifiers[0].local, AtomId::DEFAULT);
+        assert_eq!(atoms.get(specifiers[0].exported), "foo");
+
+        let StmtKind::ExportNamed { specifiers, .. } = &arena.stmt(program.body[3]).kind else {
+            panic!("expected string re-export");
+        };
+        assert_eq!(atoms.get(specifiers[0].local), "foo-bar");
+        assert_eq!(atoms.get(specifiers[0].exported), "baz");
+
+        let StmtKind::ExportAll {
+            exported: Some(name),
+            ..
+        } = &arena.stmt(program.body[4]).kind
+        else {
+            panic!("expected string namespace export");
+        };
+        assert_eq!(atoms.get(*name), "ns-x");
+
+        let StmtKind::Import { specifiers, .. } = &arena.stmt(program.body[5]).kind else {
+            panic!("expected import");
+        };
+        assert!(matches!(
+            &specifiers[0],
+            ImportSpecifier::Named { imported, local }
+                if *imported == AtomId::DEFAULT && atoms.get(*local) == "d"
+        ));
+        assert!(matches!(
+            &specifiers[1],
+            ImportSpecifier::Named { imported, local }
+                if atoms.get(*imported) == "foo-bar" && atoms.get(*local) == "q"
+        ));
+
+        assert_eq!(
+            parse_module_err(r#"export { "foo-bar" };"#).message,
+            "string module export name requires 'from'"
+        );
+        let _ = parse_module_err(r#"import { "foo-bar" } from "m";"#);
+        let _ = parse_module_err(r#"import { default } from "m";"#);
+    }
+
+    #[test]
+    fn parses_for_in_destructuring_declarations_and_assignments() {
+        let (program, arena, _) = parse(
+            r#"
+            for (const [k] in obj) {}
+            for (let {x} in obj) {}
+            for (var [a, ...r] in obj) {}
+            for ([a, b] in obj) {}
+            for ({x} in obj) {}
+            for (o.x in obj) {}
+            for (key in obj) {}
+            "#,
+        );
+        assert_eq!(program.body.len(), 7);
+        let cases = [
+            (0, true, "array"),
+            (1, true, "object"),
+            (2, true, "array"),
+            (3, false, "expr"),
+            (4, false, "expr"),
+            (5, false, "expr"),
+            (6, false, "expr"),
+        ];
+        for (idx, is_decl, shape) in cases {
+            let StmtKind::ForIn {
+                var_kind, target, ..
+            } = &arena.stmt(program.body[idx]).kind
+            else {
+                panic!("expected for-in at {idx}");
+            };
+            assert_eq!(var_kind.is_some(), is_decl);
+            match shape {
+                "array" => assert!(matches!(target, BindingPattern::Array { .. })),
+                "object" => assert!(matches!(target, BindingPattern::Object { .. })),
+                "expr" => assert!(matches!(target, BindingPattern::Expr(_))),
+                _ => unreachable!(),
+            }
+        }
+        let _ = parse_err("for (a = 1 in obj) {}");
+        let _ = parse_err("for (1 in obj) {}");
+        let (program, _, _) = parse("for (a in obj) {} for (a of obj) {}");
+        assert_eq!(program.body.len(), 2);
     }
 }
