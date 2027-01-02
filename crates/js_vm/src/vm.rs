@@ -67,6 +67,7 @@ struct CallFrame {
     this_cell: Option<UpvalueId>,
     super_init_cell: Option<UpvalueId>,
     super_bind_throws: bool,
+    this_placeholder_cell: Option<UpvalueId>,
 }
 
 #[derive(Debug, Default)]
@@ -1398,6 +1399,7 @@ impl Runtime {
             this_cell: None,
             super_init_cell: None,
             super_bind_throws: false,
+            this_placeholder_cell: None,
         });
 
         let root_mark = self.push_root(JsValue::from_object(gen_id));
@@ -1765,6 +1767,7 @@ impl Runtime {
             this_cell: None,
             super_init_cell: None,
             super_bind_throws: false,
+            this_placeholder_cell: None,
         });
         let gen_root = self.push_root(JsValue::from_object(gen_id));
         let outcome = (|| -> Result<(), VmError> {
@@ -1882,6 +1885,7 @@ impl Runtime {
             new_target: JsValue::UNDEFINED,
             this_cell: None,
             super_init_cell: None,
+            this_placeholder_cell: None,
             upvalues,
             raw_args,
             promise: None,
@@ -2012,6 +2016,7 @@ impl Runtime {
             new_target,
             this_cell,
             super_init_cell,
+            this_placeholder_cell,
             upvalues,
             raw_args,
             generator_id,
@@ -2118,6 +2123,7 @@ impl Runtime {
                 this_cell,
                 super_init_cell,
                 super_bind_throws: false,
+                this_placeholder_cell,
             });
             if is_reject {
                 if let Some(mode_reg) = resume_mode_reg {
@@ -2274,6 +2280,7 @@ impl Runtime {
                 this_cell: snap.this_cell,
                 super_init_cell: snap.super_init_cell,
                 super_bind_throws: false,
+                this_placeholder_cell: snap.this_placeholder_cell,
             });
             if is_reject {
                 if let Err(err) =
@@ -3033,6 +3040,7 @@ impl Runtime {
             this_cell: None,
             super_init_cell: None,
             super_bind_throws: false,
+            this_placeholder_cell: None,
         });
 
         let result = self.run_loop(self.frames.len() - 1);
@@ -3111,6 +3119,7 @@ impl Runtime {
             this_cell: None,
             super_init_cell: None,
             super_bind_throws: false,
+            this_placeholder_cell: None,
         });
         let result = self.run_loop(self.frames.len() - 1);
         self.pop_roots(promise_root);
@@ -3288,6 +3297,7 @@ impl Runtime {
             this_cell: None,
             super_init_cell: None,
             super_bind_throws: false,
+            this_placeholder_cell: None,
         });
         let res = self.run_loop(target_depth);
         if res.is_err() {
@@ -3378,14 +3388,17 @@ impl Runtime {
         let proto_obj = self.ensure_function_prototype(realm, fn_id);
         let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
         self.push_root(actual_this);
-        let (this_cell, super_init_cell) = if is_derived_constructor {
-            (
-                Some(self.alloc_this_cell(actual_this)),
-                Some(self.alloc_super_init_cell()),
-            )
-        } else {
-            (None, None)
-        };
+        let (frame_this, this_cell, super_init_cell, this_placeholder_cell) =
+            if is_derived_constructor {
+                (
+                    JsValue::TDZ,
+                    Some(self.alloc_this_cell(JsValue::TDZ)),
+                    Some(self.alloc_super_init_cell()),
+                    Some(self.alloc_this_cell(actual_this)),
+                )
+            } else {
+                (actual_this, None, None, None)
+            };
         if self.frames.len() >= self.max_call_stack_depth {
             self.pop_roots(root_mark);
             return Err(VmError::RangeError(
@@ -3405,7 +3418,7 @@ impl Runtime {
             reg_base,
             max_regs,
             ret_reg: 0,
-            this_val: actual_this,
+            this_val: frame_this,
             new_target: callee,
             upvalues,
             raw_args: args.to_vec(),
@@ -3419,6 +3432,7 @@ impl Runtime {
             this_cell,
             super_init_cell,
             super_bind_throws: false,
+            this_placeholder_cell,
         });
         self.pop_roots(root_mark);
         let res = self.run_loop(target_depth);
@@ -3458,7 +3472,14 @@ impl Runtime {
         let Some(fn_id) = callee.as_function() else {
             return Err(VmError::TypeError("value is not callable".into()));
         };
-        let (proto_id, upvalues, fn_realm, lexical_new_target, lexical_super_init) = {
+        let (
+            proto_id,
+            upvalues,
+            fn_realm,
+            lexical_new_target,
+            lexical_super_init,
+            lexical_this_placeholder,
+        ) = {
             let js_fn = self.heap.functions.get(fn_id.0);
             (
                 js_fn.proto_id,
@@ -3466,6 +3487,7 @@ impl Runtime {
                 js_fn.realm,
                 js_fn.lexical_new_target,
                 js_fn.lexical_super_init,
+                js_fn.lexical_this_placeholder,
             )
         };
         if !self.is_realm_alive(fn_realm) {
@@ -3482,17 +3504,25 @@ impl Runtime {
                 proto.is_strict,
             )
         };
-        let (actual_this, this_cell, new_target, super_init_cell) = if is_arrow {
-            let (this_value, cell) = self.resolve_arrow_this(fn_id);
-            (this_value, cell, lexical_new_target, lexical_super_init)
-        } else {
-            (
-                self.coerce_call_this(fn_realm, this_val, is_strict),
-                None,
-                JsValue::UNDEFINED,
-                None,
-            )
-        };
+        let (actual_this, this_cell, new_target, super_init_cell, this_placeholder_cell) =
+            if is_arrow {
+                let (this_value, cell) = self.resolve_arrow_this(fn_id);
+                (
+                    this_value,
+                    cell,
+                    lexical_new_target,
+                    lexical_super_init,
+                    lexical_this_placeholder,
+                )
+            } else {
+                (
+                    self.coerce_call_this(fn_realm, this_val, is_strict),
+                    None,
+                    JsValue::UNDEFINED,
+                    None,
+                    None,
+                )
+            };
 
         if is_generator {
             let _ = (max_regs, param_count, is_async);
@@ -3546,6 +3576,7 @@ impl Runtime {
             this_cell,
             super_init_cell,
             super_bind_throws: false,
+            this_placeholder_cell,
         });
         let res = self.run_loop(target_depth);
         if let Some(p) = async_promise {
@@ -4173,6 +4204,9 @@ impl Runtime {
             if let Some(cell) = frame.super_init_cell {
                 tracer.mark_upvalue(cell);
             }
+            if let Some(cell) = frame.this_placeholder_cell {
+                tracer.mark_upvalue(cell);
+            }
             for &uv in &frame.upvalues {
                 tracer.mark_upvalue(uv);
             }
@@ -4417,6 +4451,9 @@ impl Runtime {
                 if let Some(cell) = func.lexical_super_init {
                     tracer.mark_upvalue(cell);
                 }
+                if let Some(cell) = func.lexical_this_placeholder {
+                    tracer.mark_upvalue(cell);
+                }
                 match func.lexical_this {
                     Some(LexicalThis::Value(v)) => tracer.mark_value(v),
                     Some(LexicalThis::Cell(cell)) => tracer.mark_upvalue(cell),
@@ -4595,6 +4632,9 @@ impl Runtime {
                     tracer.mark_upvalue(cell);
                 }
                 if let Some(cell) = snap.super_init_cell {
+                    tracer.mark_upvalue(cell);
+                }
+                if let Some(cell) = snap.this_placeholder_cell {
                     tracer.mark_upvalue(cell);
                 }
                 if let Some(promise) = snap.promise {
@@ -5544,7 +5584,14 @@ impl Runtime {
         if is_construct && !self.heap.functions.get(fn_id.0).is_constructor {
             return Err(VmError::TypeError("value is not a constructor".into()));
         }
-        let (new_proto_id, new_upvalues, new_realm, lexical_new_target, lexical_super_init) = {
+        let (
+            new_proto_id,
+            new_upvalues,
+            new_realm,
+            lexical_new_target,
+            lexical_super_init,
+            lexical_this_placeholder,
+        ) = {
             let f = self.heap.functions.get(fn_id.0);
             (
                 f.proto_id,
@@ -5552,6 +5599,7 @@ impl Runtime {
                 f.realm,
                 f.lexical_new_target,
                 f.lexical_super_init,
+                f.lexical_this_placeholder,
             )
         };
         if !self.is_realm_alive(new_realm) {
@@ -5569,40 +5617,57 @@ impl Runtime {
             )
         };
         let is_derived_constructor = self.heap.protos[new_proto_id as usize].is_derived_constructor;
-        let (actual_this, this_cell, new_target, super_init_cell) = if is_construct {
-            let proto_obj = self.ensure_function_prototype(realm, fn_id);
-            let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
-            let (this_cell, super_init_cell) = if is_derived_constructor {
+        let (frame_this, this_cell, new_target, super_init_cell, this_placeholder_cell) =
+            if is_construct {
+                let proto_obj = self.ensure_function_prototype(realm, fn_id);
+                let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
+                if is_derived_constructor {
+                    (
+                        JsValue::TDZ,
+                        Some(self.alloc_this_cell(JsValue::TDZ)),
+                        callee,
+                        Some(self.alloc_super_init_cell()),
+                        Some(self.alloc_this_cell(actual_this)),
+                    )
+                } else {
+                    (actual_this, None, callee, None, None)
+                }
+            } else if is_arrow {
+                let (this_value, cell) = self.resolve_arrow_this(fn_id);
                 (
-                    Some(self.alloc_this_cell(actual_this)),
-                    Some(self.alloc_super_init_cell()),
+                    this_value,
+                    cell,
+                    lexical_new_target,
+                    lexical_super_init,
+                    lexical_this_placeholder,
                 )
             } else {
-                (None, None)
+                let actual_this = self.coerce_call_this(new_realm, this_val, is_strict);
+                if is_derived_constructor {
+                    let placeholder = if Self::is_object_like(actual_this) {
+                        actual_this
+                    } else {
+                        let proto_obj = self.ensure_function_prototype(new_realm, fn_id);
+                        JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
+                    };
+                    (
+                        JsValue::TDZ,
+                        Some(self.alloc_this_cell(JsValue::TDZ)),
+                        JsValue::UNDEFINED,
+                        Some(self.alloc_super_init_cell()),
+                        Some(self.alloc_this_cell(placeholder)),
+                    )
+                } else {
+                    (actual_this, None, JsValue::UNDEFINED, None, None)
+                }
             };
-            (actual_this, this_cell, callee, super_init_cell)
-        } else if is_arrow {
-            let (this_value, cell) = self.resolve_arrow_this(fn_id);
-            (this_value, cell, lexical_new_target, lexical_super_init)
-        } else {
-            let actual_this = self.coerce_call_this(new_realm, this_val, is_strict);
-            let (this_cell, super_init_cell) = if is_derived_constructor {
-                (
-                    Some(self.alloc_this_cell(actual_this)),
-                    Some(self.alloc_super_init_cell()),
-                )
-            } else {
-                (None, None)
-            };
-            (actual_this, this_cell, JsValue::UNDEFINED, super_init_cell)
-        };
         if is_generator {
             let _ = (new_max_regs, param_count, is_async);
             let gen_obj = self.start_generator_call(
                 new_proto_id,
                 callee,
                 new_realm,
-                actual_this,
+                frame_this,
                 new_upvalues,
                 &args,
             )?;
@@ -5632,7 +5697,7 @@ impl Runtime {
             reg_base: new_base,
             max_regs: new_max_regs,
             ret_reg: ret_abs_reg,
-            this_val: actual_this,
+            this_val: frame_this,
             new_target,
             upvalues: new_upvalues,
             raw_args: args,
@@ -5646,6 +5711,7 @@ impl Runtime {
             this_cell,
             super_init_cell,
             super_bind_throws: false,
+            this_placeholder_cell,
         });
         Ok(None)
     }
@@ -5680,6 +5746,7 @@ impl Runtime {
             new_target: popped.new_target,
             this_cell: popped.this_cell,
             super_init_cell: popped.super_init_cell,
+            this_placeholder_cell: popped.this_placeholder_cell,
             upvalues: popped.upvalues,
             raw_args: popped.raw_args,
             promise: async_p,
@@ -5770,7 +5837,17 @@ impl Runtime {
                     self.regs[reg_base + a] = self.regs[reg_base + b];
                 }
                 OpCode::LoadThis => {
-                    self.regs[reg_base + a] = self.frame_this_value(frame_idx);
+                    let val = self.frame_this_value(frame_idx);
+                    if val.is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
+                                    .into()
+                            ))
+                        );
+                    }
+                    self.regs[reg_base + a] = val;
                 }
                 OpCode::LoadCallee => {
                     self.regs[reg_base + a] = self.frames[frame_idx].func_val;
@@ -6125,6 +6202,7 @@ impl Runtime {
                         let def_this = self.frame_this_value(frame_idx);
                         let def_cell = self.frames[frame_idx].this_cell;
                         let def_super_init = self.frames[frame_idx].super_init_cell;
+                        let def_placeholder = self.frames[frame_idx].this_placeholder_cell;
                         let def_new_target = self.frames[frame_idx].new_target;
                         let (home_object, super_owner) =
                             match self.frames[frame_idx].func_val.as_function() {
@@ -6147,6 +6225,7 @@ impl Runtime {
                             def_this,
                             def_cell,
                             def_super_init,
+                            def_placeholder,
                             def_new_target,
                             home_object,
                             super_owner,
@@ -6159,6 +6238,7 @@ impl Runtime {
                         def_this,
                         def_cell,
                         def_super_init,
+                        def_placeholder,
                         def_new_target,
                         home_object,
                         super_owner,
@@ -6175,6 +6255,7 @@ impl Runtime {
                             func.lexical_new_target = def_new_target;
                             func.lexical_super_owner = super_owner;
                             func.lexical_super_init = def_super_init;
+                            func.lexical_this_placeholder = def_placeholder;
                         }
                         self.heap.write_barrier(def_new_target);
                         if let LexicalThis::Value(v) = lexical_this {
@@ -7320,6 +7401,15 @@ impl Runtime {
                         self.heap.shapes.get(s).prototype
                     });
                     let receiver = self.frame_this_value(frame_idx);
+                    if receiver.is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
+                                    .into()
+                            ))
+                        );
+                    }
                     let val = if let Some(sp) = super_proto {
                         try_vm!(
                             realm,
@@ -7340,7 +7430,13 @@ impl Runtime {
                         .map(|aid| self.heap.arrays.get(aid.0).elements.clone())
                         .unwrap_or_default();
                     let cur_fn = self.frames[frame_idx].func_val;
-                    let this_val = self.frame_this_value(frame_idx);
+                    let this_val = if let Some(placeholder_cell) =
+                        self.frames[frame_idx].this_placeholder_cell
+                    {
+                        self.upvalue_value(placeholder_cell)
+                    } else {
+                        self.frame_this_value(frame_idx)
+                    };
                     let caller_new_target = self.frames[frame_idx].new_target;
                     let owner_fid = cur_fn.as_function().and_then(|fid| {
                         let proto_id = self.heap.functions.get(fid.0).proto_id;
@@ -7603,12 +7699,43 @@ impl Runtime {
                             resolve_promise(self, p, ret_val)?;
                         }
                         ret_val = JsValue::from_object(p);
-                    } else if (popped.is_construct || popped.is_super_construct)
-                        && !ret_val.is_object()
-                        && !ret_val.is_array()
-                        && !ret_val.is_function()
-                    {
-                        ret_val = popped_this;
+                    } else if popped.is_construct || popped.is_super_construct {
+                        let is_derived = popped.super_init_cell.is_some();
+                        if Self::is_object_like(ret_val) {
+                            // Returning an object is always allowed.
+                        } else if is_derived {
+                            if !ret_val.is_undefined() {
+                                self.handle_exception(
+                                    base_depth,
+                                    popped.realm,
+                                    VmError::TypeError(
+                                        "Derived constructors may only return object or undefined"
+                                            .into(),
+                                    ),
+                                )?;
+                                if self.frames.len() <= base_depth {
+                                    return Ok(JsValue::UNDEFINED);
+                                }
+                                continue;
+                            }
+                            if popped_this.is_tdz() {
+                                self.handle_exception(
+                                    base_depth,
+                                    popped.realm,
+                                    VmError::ReferenceError(
+                                        "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
+                                            .into(),
+                                    ),
+                                )?;
+                                if self.frames.len() <= base_depth {
+                                    return Ok(JsValue::UNDEFINED);
+                                }
+                                continue;
+                            }
+                            ret_val = popped_this;
+                        } else {
+                            ret_val = popped_this;
+                        }
                     }
                     if popped.is_top || self.frames.len() <= base_depth {
                         return Ok(ret_val);
@@ -7730,6 +7857,7 @@ impl Runtime {
                                 new_target: popped.new_target,
                                 this_cell: popped.this_cell,
                                 super_init_cell: popped.super_init_cell,
+                                this_placeholder_cell: popped.this_placeholder_cell,
                                 upvalues: popped.upvalues,
                                 raw_args: popped.raw_args,
                                 promise: None,

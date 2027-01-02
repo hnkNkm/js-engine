@@ -465,6 +465,133 @@ fn arrow_lexical_captures_survive_stress_gc_cycles() {
 }
 
 #[test]
+fn derived_constructor_this_tdz_before_super() {
+    for stress_gc in [false, true] {
+        let mut rt = make_rt(stress_gc);
+        let realm = rt.default_realm();
+        let out = eval_string(
+            &mut rt,
+            realm,
+            r#"
+            const out = [];
+
+            // Issue repro: arrow created before super(), called before and after.
+            class B {}
+            class D extends B {
+                constructor() {
+                    const f = () => this;
+                    let before = "";
+                    try { f(); before = "no"; } catch (e) { before = e.name; }
+                    out.push(before);
+                    super();
+                    out.push(f() instanceof D);
+                }
+            }
+            const d = new D();
+            out.push(d instanceof D);
+
+            // Direct this / this.x / super.prop before super.
+            class A { foo() { return 1; } get g() { return 2; } }
+            class C extends A {
+                constructor() {
+                    const nested = () => () => this;
+                    for (const fn of [
+                        () => this,
+                        () => this.x,
+                        () => super.foo,
+                        () => super.g,
+                        () => nested()(),
+                    ]) {
+                        try { fn(); out.push("no"); }
+                        catch (e) { out.push(e.name); }
+                    }
+                    super();
+                    this.x = 7;
+                    out.push(this instanceof C);
+                    out.push(this.x);
+                    out.push(super.foo === A.prototype.foo);
+                    out.push(super.g);
+                    out.push(nested()() === this);
+                }
+            }
+            const c = new C();
+            out.push(c instanceof C);
+
+            // Arrow super() before constructor super() initializes this.
+            class E extends A {
+                constructor() {
+                    const callSuper = () => super();
+                    callSuper();
+                    this.after = () => super.foo();
+                    out.push(this instanceof E);
+                    out.push(this.after());
+                }
+            }
+            const e = new E();
+            out.push(e instanceof E);
+
+            // Returning an object before super is allowed; primitive/undefined
+            // returns are TypeError/ReferenceError per spec.
+            class ObjRet extends A {
+                constructor() { return { ok: 1 }; }
+            }
+            const objRet = new ObjRet();
+            out.push(objRet.ok);
+            out.push(objRet instanceof ObjRet);
+
+            class PrimRet extends A {
+                constructor() { return 42; }
+            }
+            try { new PrimRet(); out.push("no"); }
+            catch (e) { out.push(e.name); }
+
+            class UndefRet extends A {
+                constructor() { }
+            }
+            try { new UndefRet(); out.push("no"); }
+            catch (e) { out.push(e.name); }
+
+            class AfterSuperPrimRet extends A {
+                constructor() { super(); return 42; }
+            }
+            try { new AfterSuperPrimRet(); out.push("no"); }
+            catch (e) { out.push(e.name); }
+
+            // Multi-level derived chain still constructs with TDZ per level.
+            class Base { constructor() { this.base = 1; } }
+            class Mid extends Base {
+                constructor() {
+                    const pre = () => this;
+                    try { pre(); out.push("no"); } catch (e) { out.push(e.name); }
+                    super();
+                    this.pre = pre;
+                }
+            }
+            class Leaf extends Mid {
+                constructor() {
+                    const pre = () => this;
+                    try { pre(); out.push("no"); } catch (e) { out.push(e.name); }
+                    super();
+                    this.preLeaf = pre;
+                }
+            }
+            const leaf = new Leaf();
+            out.push(leaf.pre() === leaf);
+            out.push(leaf.preLeaf() === leaf);
+            out.push(leaf.base);
+
+            out.join("|");
+            "#,
+        );
+        assert_eq!(
+            out,
+            "ReferenceError|true|true|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|true|7|true|2|true|true|true|1|true|1|false|TypeError|ReferenceError|TypeError|ReferenceError|ReferenceError|true|true|1",
+            "stress_gc={stress_gc}"
+        );
+    }
+}
+
+#[test]
 fn class_field_new_target_is_valid_syntax() {
     let mut rt = make_rt(false);
     let realm = rt.default_realm();

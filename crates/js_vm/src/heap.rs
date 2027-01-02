@@ -272,6 +272,7 @@ pub struct SuspendedAsyncFrame {
     pub new_target: JsValue,
     pub this_cell: Option<UpvalueId>,
     pub super_init_cell: Option<UpvalueId>,
+    pub this_placeholder_cell: Option<UpvalueId>,
     pub upvalues: Vec<UpvalueId>,
     pub raw_args: Vec<JsValue>,
     /// Settlement promise for async functions/modules; `None` for async
@@ -502,6 +503,9 @@ pub struct JsFunction {
     /// Shared cell tracking whether the derived constructor's `this` binding
     /// has already been initialized by `super()`.
     pub lexical_super_init: Option<UpvalueId>,
+    /// Shared cell holding the pre-allocated derived-constructor `this`
+    /// placeholder used when invoking super constructors while `this` is TDZ.
+    pub lexical_this_placeholder: Option<UpvalueId>,
     pub is_constructor: bool,
     pub prototype_writable: bool,
     pub name_override: Option<AtomId>,
@@ -867,6 +871,7 @@ impl Heap {
             lexical_new_target: JsValue::UNDEFINED,
             lexical_super_owner: None,
             lexical_super_init: None,
+            lexical_this_placeholder: None,
             is_constructor,
             prototype_writable,
             name_override: None,
