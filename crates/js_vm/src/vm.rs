@@ -4036,7 +4036,7 @@ impl Runtime {
         // Well-known symbols are fixed roots; `Symbol.for` registry entries stay
         // alive until the runtime itself is dropped. Ordinary symbols are only
         // marked through values, live object shapes and other roots below.
-        for id in 0..=SymbolId::SPECIES.0 {
+        for id in 0..=SymbolId::MATCH_ALL.0 {
             tracer.mark_symbol(SymbolId(id));
         }
         for id in self.heap.symbols.iter_live_ids() {
