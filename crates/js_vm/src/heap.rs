@@ -508,6 +508,9 @@ pub struct JsFunction {
     pub lexical_this_placeholder: Option<UpvalueId>,
     pub is_constructor: bool,
     pub prototype_writable: bool,
+    /// True for classes declared with `extends null`, whose super constructor
+    /// is not callable.
+    pub super_is_null: bool,
     pub name_override: Option<AtomId>,
     pub name_deleted: bool,
     pub length_deleted: bool,
@@ -848,6 +851,26 @@ impl Heap {
         obj
     }
 
+    /// Creates an array backing object with an explicit prototype. Used for
+    /// Array subclasses so the array exotic's [[Prototype]] is the subclass
+    /// prototype from creation time.
+    pub fn ensure_array_backing_object_with_proto(
+        &mut self,
+        arr_id: ArrayId,
+        prototype: Option<ObjectId>,
+    ) -> ObjectId {
+        if let Some(existing) = self.arrays.get(arr_id.0).props {
+            return existing;
+        }
+        let obj = self.alloc_object(prototype);
+        self.arrays.get_mut(arr_id.0).props = Some(obj);
+        self.write_barrier(JsValue::from_object(obj));
+        if let Some(proto) = prototype {
+            self.write_barrier(JsValue::from_object(proto));
+        }
+        obj
+    }
+
     pub fn alloc_function(
         &mut self,
         proto_id: u32,
@@ -874,6 +897,7 @@ impl Heap {
             lexical_this_placeholder: None,
             is_constructor,
             prototype_writable,
+            super_is_null: false,
             name_override: None,
             name_deleted: false,
             length_deleted: false,

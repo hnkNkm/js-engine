@@ -144,6 +144,7 @@ pub struct Runtime {
     rng_state: u64,
     in_rejection_tracker: bool,
     native_call_is_construct: bool,
+    native_new_target: JsValue,
     pending_generator_return: Option<JsValue>,
     pub(crate) string_object_atom: AtomId,
     primitive_object_atom: AtomId,
@@ -182,6 +183,7 @@ impl Runtime {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             in_rejection_tracker: false,
             native_call_is_construct: false,
+            native_new_target: JsValue::UNDEFINED,
             pending_generator_return: None,
             string_object_atom,
             primitive_object_atom,
@@ -3316,6 +3318,16 @@ impl Runtime {
         callee: JsValue,
         args: &[JsValue],
     ) -> Result<JsValue, VmError> {
+        self.construct_value_with_new_target(realm, callee, args, callee)
+    }
+
+    pub(crate) fn construct_value_with_new_target(
+        &mut self,
+        realm: RealmId,
+        callee: JsValue,
+        args: &[JsValue],
+        new_target: JsValue,
+    ) -> Result<JsValue, VmError> {
         if !self.is_realm_alive(realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
@@ -3323,7 +3335,7 @@ impl Runtime {
             return Err(VmError::TypeError("value is not a constructor".into()));
         }
         if let Some(host_id) = callee.as_host_object() {
-            return self.host_construct_object(realm, host_id, args, callee);
+            return self.host_construct_object(realm, host_id, args, new_target);
         }
         if let Some(nf_id) = callee.as_native_fn() {
             let Some(entry) = self.heap.native_fn(nf_id) else {
@@ -3335,7 +3347,17 @@ impl Runtime {
             {
                 let mut combined = bound_args;
                 combined.extend_from_slice(args);
-                return self.construct_value(realm, target, &combined);
+                let effective_new_target = if new_target == callee {
+                    target
+                } else {
+                    new_target
+                };
+                return self.construct_value_with_new_target(
+                    realm,
+                    target,
+                    &combined,
+                    effective_new_target,
+                );
             }
             if !entry.is_constructor {
                 return Err(VmError::TypeError("value is not a constructor".into()));
@@ -3350,7 +3372,9 @@ impl Runtime {
         }
         if let Some(obj_id) = callee.as_object() {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
-                return crate::builtins::proxy_reflect::proxy_construct(self, realm, obj_id, args);
+                return crate::builtins::proxy_reflect::proxy_construct_with_new_target(
+                    self, realm, obj_id, args, new_target,
+                );
             }
         }
         let Some(fn_id) = callee.as_function() else {
@@ -3382,10 +3406,18 @@ impl Runtime {
             return Err(VmError::TypeError("value is not a constructor".into()));
         }
         let root_mark = self.push_root(callee);
+        self.push_root(new_target);
         for &arg in args {
             self.push_root(arg);
         }
-        let proto_obj = self.ensure_function_prototype(realm, fn_id);
+        let default_proto = self.realms[realm.0 as usize].object_proto;
+        let proto_obj = match self.prototype_from_constructor(realm, new_target, default_proto) {
+            Ok(proto) => proto,
+            Err(err) => {
+                self.pop_roots(root_mark);
+                return Err(err);
+            }
+        };
         let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
         self.push_root(actual_this);
         let (frame_this, this_cell, super_init_cell, this_placeholder_cell) =
@@ -3419,7 +3451,7 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val: frame_this,
-            new_target: callee,
+            new_target,
             upvalues,
             raw_args: args.to_vec(),
             async_promise: None,
@@ -3616,6 +3648,7 @@ impl Runtime {
         this_val: JsValue,
         args: &[JsValue],
         is_construct: bool,
+        new_target: JsValue,
     ) -> Result<JsValue, VmError> {
         let Some(entry) = self.heap.native_fn(nf_id) else {
             return Err(VmError::TypeError(
@@ -3664,6 +3697,7 @@ impl Runtime {
             None
         };
         let root = self.push_root(JsValue::from_native_fn(nf_id));
+        self.push_root(new_target);
         if let Some(extra) = collection_extra {
             if let Err(err) = self.ensure_heap_bytes(extra) {
                 self.pop_roots(root);
@@ -3671,7 +3705,13 @@ impl Runtime {
             }
         }
         let previous_construct = self.native_call_is_construct;
+        let previous_new_target = self.native_new_target;
         self.native_call_is_construct = is_construct;
+        self.native_new_target = if is_construct {
+            new_target
+        } else {
+            JsValue::UNDEFINED
+        };
         let result = if is_string_ctor {
             self.construct_string_wrapper(realm, args)
         } else {
@@ -3704,6 +3744,7 @@ impl Runtime {
             other => other,
         };
         self.native_call_is_construct = previous_construct;
+        self.native_new_target = previous_new_target;
         self.pop_roots(root);
         result
     }
@@ -3750,6 +3791,10 @@ impl Runtime {
 
     pub(crate) fn is_native_construct_call(&self) -> bool {
         self.native_call_is_construct
+    }
+
+    pub(crate) fn native_new_target(&self) -> JsValue {
+        self.native_new_target
     }
 
     pub fn is_callable_value(&self, val: JsValue) -> bool {
@@ -4231,6 +4276,7 @@ impl Runtime {
         for &val in &self.roots {
             tracer.mark_value(val);
         }
+        tracer.mark_value(self.native_new_target);
 
         for &(_, exports_obj, meta_obj) in &self.module_stack {
             tracer.mark_object(exports_obj);
@@ -5511,6 +5557,7 @@ impl Runtime {
         Err(VmError::Throw(thrown))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_dispatch(
         &mut self,
         realm: RealmId,
@@ -5519,13 +5566,14 @@ impl Runtime {
         this_val: JsValue,
         args: Vec<JsValue>,
         is_construct: bool,
+        new_target: JsValue,
     ) -> Result<Option<JsValue>, VmError> {
         if let Some(host_id) = callee.as_host_object() {
             let value = if is_construct {
                 if !self.host_is_constructor(host_id) {
                     return Err(VmError::TypeError("value is not a constructor".into()));
                 }
-                self.host_construct_object(realm, host_id, &args, callee)?
+                self.host_construct_object(realm, host_id, &args, new_target)?
             } else {
                 if !self.host_is_callable(host_id) {
                     return Err(VmError::TypeError("value is not callable".into()));
@@ -5549,6 +5597,11 @@ impl Runtime {
                     let mut combined = Vec::with_capacity(bound_args.len() + args.len());
                     combined.extend_from_slice(&bound_args);
                     combined.extend_from_slice(&args);
+                    let effective_new_target = if new_target == callee {
+                        target
+                    } else {
+                        new_target
+                    };
                     return self.invoke_dispatch(
                         realm,
                         ret_abs_reg,
@@ -5556,6 +5609,7 @@ impl Runtime {
                         JsValue::UNDEFINED,
                         combined,
                         true,
+                        effective_new_target,
                     );
                 }
             }
@@ -5565,7 +5619,9 @@ impl Runtime {
         if let Some(obj_id) = callee.as_object() {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
                 let v = if is_construct {
-                    crate::builtins::proxy_reflect::proxy_construct(self, realm, obj_id, &args)?
+                    crate::builtins::proxy_reflect::proxy_construct_with_new_target(
+                        self, realm, obj_id, &args, new_target,
+                    )?
                 } else {
                     crate::builtins::proxy_reflect::proxy_apply(
                         self, realm, obj_id, this_val, &args,
@@ -5619,18 +5675,20 @@ impl Runtime {
         let is_derived_constructor = self.heap.protos[new_proto_id as usize].is_derived_constructor;
         let (frame_this, this_cell, new_target, super_init_cell, this_placeholder_cell) =
             if is_construct {
-                let proto_obj = self.ensure_function_prototype(realm, fn_id);
+                let default_proto = self.realms[realm.0 as usize].object_proto;
+                let proto_obj =
+                    self.prototype_from_constructor(realm, new_target, default_proto)?;
                 let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
                 if is_derived_constructor {
                     (
                         JsValue::TDZ,
                         Some(self.alloc_this_cell(JsValue::TDZ)),
-                        callee,
+                        new_target,
                         Some(self.alloc_super_init_cell()),
                         Some(self.alloc_this_cell(actual_this)),
                     )
                 } else {
-                    (actual_this, None, callee, None, None)
+                    (actual_this, None, new_target, None, None)
                 }
             } else if is_arrow {
                 let (this_value, cell) = self.resolve_arrow_this(fn_id);
@@ -7362,20 +7420,45 @@ impl Runtime {
                 OpCode::SetClassProto => {
                     let ctor_val = self.regs[reg_base + a];
                     let super_val = self.regs[reg_base + inst.b() as usize];
-                    let super_proto = try_vm!(realm, self.get_ctor_prototype(realm, super_val));
-                    if let (Some(ctor_id), Some(super_proto)) =
-                        (ctor_val.as_function(), super_proto)
-                    {
+                    if let Some(ctor_id) = ctor_val.as_function() {
                         let obj_proto = self.realms[realm.0 as usize].object_proto;
-                        let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
-                        self.heap
-                            .set_object_prototype(derived_proto, Some(super_proto));
+                        if super_val.is_null() {
+                            let derived_proto = self.heap.ensure_fn_prototype(ctor_id, obj_proto);
+                            self.heap.set_object_prototype(derived_proto, None);
 
-                        let derived_backing =
-                            self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
-                        if let Some(super_backing) = self.ensure_define_target(realm, super_val) {
+                            let derived_backing =
+                                self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
+                            let fn_proto = self.realms[realm.0 as usize].function_proto;
                             self.heap
-                                .set_object_prototype(derived_backing, Some(super_backing));
+                                .set_object_prototype(derived_backing, Some(fn_proto));
+                            self.heap.functions.get_mut(ctor_id.0).super_is_null = true;
+                        } else {
+                            if !self.is_constructor_value(super_val) {
+                                try_vm!(
+                                    realm,
+                                    Err(VmError::TypeError(
+                                        "Class extends value is not a constructor or null".into()
+                                    ))
+                                );
+                            }
+                            let super_proto =
+                                try_vm!(realm, self.get_ctor_prototype(realm, super_val));
+                            if let Some(super_proto) = super_proto {
+                                let derived_proto =
+                                    self.heap.ensure_fn_prototype(ctor_id, obj_proto);
+                                self.heap
+                                    .set_object_prototype(derived_proto, Some(super_proto));
+
+                                let derived_backing =
+                                    self.heap.ensure_fn_backing_object(ctor_id, obj_proto);
+                                if let Some(super_backing) =
+                                    self.ensure_define_target(realm, super_val)
+                                {
+                                    self.heap
+                                        .set_object_prototype(derived_backing, Some(super_backing));
+                                }
+                                self.heap.functions.get_mut(ctor_id.0).super_is_null = false;
+                            }
                         }
                     }
                 }
@@ -7465,7 +7548,8 @@ impl Runtime {
                                 sc,
                                 this_val,
                                 args,
-                                super_is_native_ctor
+                                super_is_native_ctor,
+                                caller_new_target
                             )
                         ) {
                             Some(ret) => {
@@ -7488,7 +7572,17 @@ impl Runtime {
                                     self.set_frame_this(frame_idx, ret);
                                     let cell = self.frames[frame_idx].super_init_cell;
                                     self.set_super_initialized(cell);
-                                } else if ret.is_array() || ret.is_function() {
+                                } else if let Some(arr_id) = ret.as_array() {
+                                    if let Some(derived_proto) = try_vm!(
+                                        realm,
+                                        self.get_ctor_prototype(realm, caller_new_target)
+                                    ) {
+                                        self.set_array_prototype(arr_id, Some(derived_proto));
+                                    }
+                                    self.set_frame_this(frame_idx, ret);
+                                    let cell = self.frames[frame_idx].super_init_cell;
+                                    self.set_super_initialized(cell);
+                                } else if ret.is_function() {
                                     self.set_frame_this(frame_idx, ret);
                                     let cell = self.frames[frame_idx].super_init_cell;
                                     self.set_super_initialized(cell);
@@ -7631,7 +7725,15 @@ impl Runtime {
                     let args = self.regs[callee_reg + 1..callee_reg + 1 + argc].to_vec();
                     if let Some(ret) = try_vm!(
                         realm,
-                        self.invoke_dispatch(realm, reg_base + a, callee, this_val, args, false)
+                        self.invoke_dispatch(
+                            realm,
+                            reg_base + a,
+                            callee,
+                            this_val,
+                            args,
+                            false,
+                            JsValue::UNDEFINED,
+                        )
                     ) {
                         self.regs[reg_base + a] = ret;
                     }
@@ -7651,7 +7753,8 @@ impl Runtime {
                             callee,
                             JsValue::UNDEFINED,
                             args,
-                            true
+                            true,
+                            callee,
                         )
                     ) {
                         self.regs[reg_base + a] = ret;
@@ -7674,7 +7777,15 @@ impl Runtime {
                     let is_ctor = op == OpCode::ConstructSpread;
                     if let Some(ret) = try_vm!(
                         realm,
-                        self.invoke_dispatch(realm, reg_base + a, callee, this_val, args, is_ctor)
+                        self.invoke_dispatch(
+                            realm,
+                            reg_base + a,
+                            callee,
+                            this_val,
+                            args,
+                            is_ctor,
+                            callee,
+                        )
                     ) {
                         self.regs[reg_base + a] = ret;
                     }
@@ -8972,7 +9083,9 @@ impl Runtime {
                     }
                 }
             }
-            let arr_proto = self.realms[realm.0 as usize].array_proto;
+            let arr_proto = self
+                .array_prototype(realm, arr_id)
+                .unwrap_or(self.realms[realm.0 as usize].array_proto);
             return Ok(self.heap.has_property(arr_proto, key));
         }
         if let Some(fn_id) = val.as_function() {
@@ -9045,8 +9158,10 @@ impl Runtime {
                     return self.get_object_prop_with_receiver(realm, p, obj_val, pk);
                 }
             }
-            let arr_proto = self.realms[realm.0 as usize].array_proto;
-            return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk);
+            if let Some(arr_proto) = self.array_prototype(realm, arr_id) {
+                return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk);
+            }
+            return Ok(JsValue::UNDEFINED);
         }
         if obj_val.is_string() {
             if let Some(v) = self.string_own_value(obj_val, pk) {
@@ -9312,8 +9427,10 @@ impl Runtime {
                     return self.get_object_prop_with_receiver(realm, p, obj_val, key);
                 }
             }
-            let arr_proto = self.realms[realm.0 as usize].array_proto;
-            return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, key);
+            if let Some(arr_proto) = self.array_prototype(realm, arr_id) {
+                return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, key);
+            }
+            return Ok(JsValue::UNDEFINED);
         }
         if let Some(obj_id) = obj_val.as_object() {
             if let Some(rec) = crate::builtins::typed_array::get_typed_array(self, obj_id) {
@@ -10059,7 +10176,7 @@ impl Runtime {
         self.heap.ensure_fn_prototype(fn_id, base_proto)
     }
 
-    fn get_ctor_prototype(
+    pub(crate) fn prototype_from_constructor(
         &mut self,
         realm: RealmId,
         ctor: JsValue,

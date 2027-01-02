@@ -1526,7 +1526,7 @@ fn is_constructor_value(rt: &Runtime, val: JsValue) -> bool {
     false
 }
 
-fn proxy_construct_with_new_target(
+pub(crate) fn proxy_construct_with_new_target(
     rt: &mut Runtime,
     realm: RealmId,
     proxy_id: ObjectId,
@@ -2823,78 +2823,9 @@ fn construct_value(
     args: &[JsValue],
     new_target: JsValue,
 ) -> Result<JsValue, VmError> {
-    if let Some(obj_id) = target.as_object() {
-        if get_proxy(rt, obj_id).is_some() {
-            return proxy_construct_with_new_target(rt, realm, obj_id, args, new_target);
-        }
-    }
-    if let Some(host_id) = target.as_host_object() {
-        if !rt.host_is_constructor(host_id) {
-            return Err(VmError::TypeError(
-                "Reflect.construct target is not a constructor".into(),
-            ));
-        }
-        return rt.host_construct_object(realm, host_id, args, new_target);
-    }
-    if !is_constructor_value(rt, target) {
-        return Err(VmError::TypeError(
-            "Reflect.construct target is not a constructor".into(),
-        ));
-    }
-    let root = rt.roots.len();
-    rt.push_root(target);
-    rt.push_root(new_target);
-    for &a in args {
-        rt.push_root(a);
-    }
-    let helper = rt.intern("__reflect_ctor");
-    let helper_args = rt.intern("__reflect_args");
-    rt.set_global(realm, helper, target);
-    let arr_val = JsValue::from_array(rt.heap.alloc_array(args.to_vec()));
-    rt.set_global(realm, helper_args, arr_val);
-    let res = rt.eval_script(realm, "new __reflect_ctor(...__reflect_args)", false);
-    rt.set_global(realm, helper, JsValue::UNDEFINED);
-    rt.set_global(realm, helper_args, JsValue::UNDEFINED);
-    let result = res?;
-    let proto_res = if !same_value(rt, new_target, target) && result.is_object() {
-        get_new_target_prototype(rt, realm, new_target)
-    } else {
-        Ok(None)
-    };
-    let out = match proto_res {
-        Ok(Some(proto_val)) => {
-            if let (Some(proto_id), Some(obj_id)) = (proto_val.as_object(), result.as_object()) {
-                rt.heap.set_object_prototype(obj_id, Some(proto_id));
-            }
-            Ok(result)
-        }
-        Ok(None) => Ok(result),
-        Err(e) => Err(e),
-    };
-    rt.pop_roots(root);
-    out
+    rt.construct_value_with_new_target(realm, target, args, new_target)
 }
 
-fn get_new_target_prototype(
-    rt: &mut Runtime,
-    realm: RealmId,
-    new_target: JsValue,
-) -> Result<Option<JsValue>, VmError> {
-    if let Some(obj_id) = new_target.as_object() {
-        let proto = rt.get_object_prop_with_getter(realm, obj_id, AtomId::PROTOTYPE.into())?;
-        return Ok(if proto.is_object() { Some(proto) } else { None });
-    }
-    if new_target.is_function() {
-        let key = PropKey::Atom(AtomId::PROTOTYPE);
-        let proto = forward_get(rt, realm, new_target, key, new_target)?;
-        return Ok(if proto.is_object() { Some(proto) } else { None });
-    }
-    if let Some(host_id) = new_target.as_host_object() {
-        let proto = rt.host_get_prop(realm, host_id, AtomId::PROTOTYPE.into())?;
-        return Ok(if proto.is_object() { Some(proto) } else { None });
-    }
-    Ok(None)
-}
 
 fn reflect_construct(
     rt: &mut Runtime,
