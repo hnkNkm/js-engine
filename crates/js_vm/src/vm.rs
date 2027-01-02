@@ -9331,34 +9331,17 @@ impl Runtime {
             let key = self.value_to_prop_key(key_val);
             return self.get_object_prop_with_getter(realm, obj_id, key);
         }
-        if obj_val.is_string() {
-            if let Some(idx) = key_val.as_int32() {
-                if idx >= 0 {
-                    let units = crate::string::js_string_utf16(self, obj_val).unwrap_or_default();
-                    if let Some(&u) = units.get(idx as usize) {
-                        return Ok(crate::string::alloc_js_string_utf16(self, &[u]));
-                    }
-                }
-                return Ok(JsValue::UNDEFINED);
-            }
-            let key = self.value_to_prop_key(key_val);
-            let str_proto = self.realms[realm.0 as usize].string_proto;
-            return self.get_object_prop_with_receiver(realm, str_proto, obj_val, key);
-        }
         if let Some(host_id) = obj_val.as_host_object() {
             let key = self.value_to_prop_key(key_val);
             return self.host_get_prop(realm, host_id, key);
-        }
-        if obj_val.is_function() || obj_val.is_native_fn() {
-            let key = self.value_to_prop_key(key_val);
-            return self.get_value_prop_with_getter_key(realm, obj_val, key);
         }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
                 "cannot read element of null or undefined".into(),
             ));
         }
-        Ok(JsValue::UNDEFINED)
+        let key = self.value_to_prop_key(key_val);
+        self.get_value_prop_with_getter_key(realm, obj_val, key)
     }
 
     fn eval_set_elem(
