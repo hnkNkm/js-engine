@@ -4305,6 +4305,7 @@ impl FnCompiler {
                 body,
             } => {
                 self.begin_scope();
+                let saved = self.next_reg;
                 let keys_reg = self.alloc_temp(stmt.span)?;
                 let idx_reg = self.alloc_temp(stmt.span)?;
                 let len_reg = self.alloc_temp(stmt.span)?;
@@ -4381,6 +4382,7 @@ impl FnCompiler {
                     self.patch_jump(j, continue_pc, stmt.span)?;
                 }
                 self.end_scope();
+                self.next_reg = saved;
                 Ok(())
             }
             StmtKind::ForOf {
@@ -4391,6 +4393,7 @@ impl FnCompiler {
                 is_await,
             } => {
                 self.begin_scope();
+                let saved = self.next_reg;
                 let iter_reg = self.alloc_temp(stmt.span)?;
                 let val_reg = self.alloc_temp(stmt.span)?;
                 let done_reg = self.alloc_temp(stmt.span)?;
@@ -4519,12 +4522,14 @@ impl FnCompiler {
                 self.exception_handlers[handler_index].try_end = try_end;
                 self.exception_handlers[handler_index].handler_pc = handler_pc;
                 self.end_scope();
+                self.next_reg = saved;
                 Ok(())
             }
             StmtKind::Switch {
                 discriminant,
                 cases,
             } => {
+                let saved = self.next_reg;
                 let disc_reg = self.alloc_temp(stmt.span)?;
                 self.compile_expr(*discriminant, disc_reg, arena, builder)?;
                 self.begin_scope();
@@ -4590,6 +4595,7 @@ impl FnCompiler {
                     self.patch_jump(j, end_pc, stmt.span)?;
                 }
                 self.end_scope();
+                self.next_reg = saved;
                 Ok(())
             }
             StmtKind::Throw(expr_id) => {
@@ -5080,49 +5086,82 @@ impl FnCompiler {
                 }
             },
             ExprKind::Binary { op, left, right } => {
+                // Flatten the left-associative spine so long minified chains do
+                // not recurse once per operator and only use two temp registers.
+                let mut chain: Vec<(BinaryOp, ExprId)> = vec![(*op, *right)];
+                let mut base = *left;
+                while let ExprKind::Binary {
+                    op: inner_op,
+                    left: inner_left,
+                    right: inner_right,
+                } = &arena.expr(base).kind
+                {
+                    chain.push((*inner_op, *inner_right));
+                    base = *inner_left;
+                }
                 let saved = self.next_reg;
                 let lhs = self.alloc_temp(span)?;
                 let rhs = self.alloc_temp(span)?;
-                self.compile_expr(*left, lhs, arena, builder)?;
-                self.compile_expr(*right, rhs, arena, builder)?;
-                let opcode = match op {
-                    BinaryOp::Add => OpCode::Add,
-                    BinaryOp::Sub => OpCode::Sub,
-                    BinaryOp::Mul => OpCode::Mul,
-                    BinaryOp::Div => OpCode::Div,
-                    BinaryOp::Mod => OpCode::Mod,
-                    BinaryOp::Pow => OpCode::Pow,
-                    BinaryOp::BitAnd => OpCode::BitAnd,
-                    BinaryOp::BitOr => OpCode::BitOr,
-                    BinaryOp::BitXor => OpCode::BitXor,
-                    BinaryOp::Shl => OpCode::Shl,
-                    BinaryOp::Shr => OpCode::Shr,
-                    BinaryOp::UShr => OpCode::UShr,
-                    BinaryOp::Eq => OpCode::Eq,
-                    BinaryOp::NotEq => OpCode::NotEq,
-                    BinaryOp::StrictEq => OpCode::StrictEq,
-                    BinaryOp::StrictNotEq => OpCode::StrictNotEq,
-                    BinaryOp::Lt => OpCode::Lt,
-                    BinaryOp::Le => OpCode::Le,
-                    BinaryOp::Gt => OpCode::Gt,
-                    BinaryOp::Ge => OpCode::Ge,
-                    BinaryOp::In => OpCode::In,
-                    BinaryOp::InstanceOf => OpCode::InstanceOf,
-                };
-                self.emit(Instruction::abc(opcode, dst, lhs, rhs));
+                self.compile_expr(base, lhs, arena, builder)?;
+                let mut steps = chain.iter().rev().peekable();
+                while let Some(&(step_op, right_id)) = steps.next() {
+                    self.compile_expr(right_id, rhs, arena, builder)?;
+                    let opcode = match step_op {
+                        BinaryOp::Add => OpCode::Add,
+                        BinaryOp::Sub => OpCode::Sub,
+                        BinaryOp::Mul => OpCode::Mul,
+                        BinaryOp::Div => OpCode::Div,
+                        BinaryOp::Mod => OpCode::Mod,
+                        BinaryOp::Pow => OpCode::Pow,
+                        BinaryOp::BitAnd => OpCode::BitAnd,
+                        BinaryOp::BitOr => OpCode::BitOr,
+                        BinaryOp::BitXor => OpCode::BitXor,
+                        BinaryOp::Shl => OpCode::Shl,
+                        BinaryOp::Shr => OpCode::Shr,
+                        BinaryOp::UShr => OpCode::UShr,
+                        BinaryOp::Eq => OpCode::Eq,
+                        BinaryOp::NotEq => OpCode::NotEq,
+                        BinaryOp::StrictEq => OpCode::StrictEq,
+                        BinaryOp::StrictNotEq => OpCode::StrictNotEq,
+                        BinaryOp::Lt => OpCode::Lt,
+                        BinaryOp::Le => OpCode::Le,
+                        BinaryOp::Gt => OpCode::Gt,
+                        BinaryOp::Ge => OpCode::Ge,
+                        BinaryOp::In => OpCode::In,
+                        BinaryOp::InstanceOf => OpCode::InstanceOf,
+                    };
+                    let target = if steps.peek().is_some() { lhs } else { dst };
+                    self.emit(Instruction::abc(opcode, target, lhs, rhs));
+                }
                 self.next_reg = saved;
             }
             ExprKind::Logical { op, left, right } => {
-                self.compile_expr(*left, dst, arena, builder)?;
-                let jmp_op = match op {
-                    LogicalOp::And => OpCode::JumpIfFalse,
-                    LogicalOp::Or => OpCode::JumpIfTrue,
-                    LogicalOp::Nullish => OpCode::JumpIfNotNullish,
-                };
-                let short_jmp = self.emit_jump(jmp_op, dst);
-                self.compile_expr(*right, dst, arena, builder)?;
-                let end_pc = self.code.len();
-                self.patch_jump(short_jmp, end_pc, span)?;
+                // Flatten the left-associative spine; each step short-circuits
+                // over only its own right operand, preserving exact semantics
+                // for same-op and parenthesized mixed-op chains.
+                let mut chain: Vec<(LogicalOp, ExprId)> = vec![(*op, *right)];
+                let mut base = *left;
+                while let ExprKind::Logical {
+                    op: inner_op,
+                    left: inner_left,
+                    right: inner_right,
+                } = &arena.expr(base).kind
+                {
+                    chain.push((*inner_op, *inner_right));
+                    base = *inner_left;
+                }
+                self.compile_expr(base, dst, arena, builder)?;
+                for &(step_op, right_id) in chain.iter().rev() {
+                    let jmp_op = match step_op {
+                        LogicalOp::And => OpCode::JumpIfFalse,
+                        LogicalOp::Or => OpCode::JumpIfTrue,
+                        LogicalOp::Nullish => OpCode::JumpIfNotNullish,
+                    };
+                    let short_jmp = self.emit_jump(jmp_op, dst);
+                    self.compile_expr(right_id, dst, arena, builder)?;
+                    let end_pc = self.code.len();
+                    self.patch_jump(short_jmp, end_pc, span)?;
+                }
             }
             ExprKind::Conditional {
                 test,

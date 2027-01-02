@@ -3578,8 +3578,20 @@ impl<'a> RedeclarationValidator<'a> {
                 Ok(())
             }
             ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.visit_expr(*left, strict)?;
-                self.visit_expr(*right, strict)
+                let mut spine = Vec::new();
+                let mut current = *left;
+                spine.push(*right);
+                while let ExprKind::Binary { left, right, .. }
+                | ExprKind::Logical { left, right, .. } = &self.arena.expr(current).kind
+                {
+                    spine.push(*right);
+                    current = *left;
+                }
+                self.visit_expr(current, strict)?;
+                for right in spine.into_iter().rev() {
+                    self.visit_expr(right, strict)?;
+                }
+                Ok(())
             }
             ExprKind::Unary { expr, .. } => self.visit_expr(*expr, strict),
             ExprKind::Assign { target, value, .. } => {
@@ -4122,8 +4134,22 @@ impl<'a> Validator<'a> {
                 Ok(())
             }
             ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
-                self.validate_expr(*left)?;
-                self.validate_expr(*right)
+                // Walk the left-associative spine iteratively so long minified
+                // chains do not overflow the native stack during validation.
+                let mut spine = Vec::new();
+                let mut current = *left;
+                spine.push(*right);
+                while let ExprKind::Binary { left, right, .. }
+                | ExprKind::Logical { left, right, .. } = &self.arena.expr(current).kind
+                {
+                    spine.push(*right);
+                    current = *left;
+                }
+                self.validate_expr(current)?;
+                for right in spine.into_iter().rev() {
+                    self.validate_expr(right)?;
+                }
+                Ok(())
             }
             ExprKind::Unary { op, expr } => {
                 if *op == UnaryOp::Delete
