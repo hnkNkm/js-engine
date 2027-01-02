@@ -4,8 +4,16 @@ use crate::arena::RealmId;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
 use crate::shape::PropertyFlags;
+use crate::string::{alloc_js_string_utf16, js_string_utf16};
 use crate::value::JsValue;
 use crate::vm::Runtime;
+
+fn string_units(rt: &Runtime, val: JsValue) -> Vec<u16> {
+    match js_string_utf16(rt, val) {
+        Some(units) => units,
+        None => rt.format_value(val).encode_utf16().collect(),
+    }
+}
 
 fn ensure_string_output(rt: &mut Runtime, byte_len: usize, message: &str) -> Result<(), VmError> {
     if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
@@ -105,6 +113,9 @@ fn ctor_string(
     } else {
         first
     };
+    if prim.is_string() {
+        return Ok(prim);
+    }
     let s = rt.format_value(prim);
     Ok(rt.alloc_string_value(&s))
 }
@@ -126,8 +137,7 @@ fn static_from_char_code(
         let code = (a.to_number_lossy() as i32 as u32) & 0xFFFF;
         units.push(code as u16);
     }
-    let s = String::from_utf16_lossy(&units);
-    Ok(rt.alloc_string_value(&s))
+    Ok(alloc_js_string_utf16(rt, &units))
 }
 
 fn static_from_code_point(
@@ -136,7 +146,7 @@ fn static_from_code_point(
     _t: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let mut out = String::with_capacity(args.len());
+    let mut units = Vec::with_capacity(args.len());
     let mut work = 0usize;
     for &a in args {
         rt.work_step(&mut work)?;
@@ -144,11 +154,16 @@ fn static_from_code_point(
         if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n > 0x10_FFFF as f64 {
             return Err(VmError::RangeError(format!("Invalid code point {n}")));
         }
-        let ch = char::from_u32(n as u32)
-            .ok_or_else(|| VmError::RangeError(format!("Invalid code point {n}")))?;
-        out.push(ch);
+        let code = n as u32;
+        if code <= 0xFFFF {
+            units.push(code as u16);
+        } else {
+            let code = code - 0x1_0000;
+            units.push(0xD800 + ((code >> 10) as u16));
+            units.push(0xDC00 + ((code & 0x3FF) as u16));
+        }
     }
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(rt, &units))
 }
 
 fn static_raw(
@@ -242,6 +257,9 @@ fn proto_to_string(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    if this.is_string() {
+        return Ok(this);
+    }
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))
 }
@@ -267,7 +285,6 @@ fn proto_char_at(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
     let idx = args
         .first()
         .map(|v| v.to_number_lossy() as isize)
@@ -275,12 +292,14 @@ fn proto_char_at(
     if idx < 0 {
         return Ok(JsValue::EMPTY_STR);
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     if (idx as usize) >= units.len() {
         return Ok(JsValue::EMPTY_STR);
     }
-    let out = String::from_utf16_lossy(&units[idx as usize..idx as usize + 1]);
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(
+        rt,
+        &units[idx as usize..idx as usize + 1],
+    ))
 }
 
 fn proto_char_code_at(
@@ -289,7 +308,6 @@ fn proto_char_code_at(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
     let idx = args
         .first()
         .map(|v| v.to_number_lossy() as isize)
@@ -297,7 +315,7 @@ fn proto_char_code_at(
     if idx < 0 {
         return Ok(JsValue::NAN);
     }
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     match units.get(idx as usize) {
         Some(&u) => Ok(JsValue::from_int32(u as i32)),
         None => Ok(JsValue::NAN),
@@ -310,7 +328,6 @@ fn proto_code_point_at(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
     let idx = args
         .first()
         .map(|v| v.to_number_lossy() as isize)
@@ -318,16 +335,21 @@ fn proto_code_point_at(
     if idx < 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    let mut u16_pos = 0usize;
-    let mut work = 0usize;
-    for ch in s.chars() {
-        rt.work_step(&mut work)?;
-        if u16_pos == idx as usize {
-            return Ok(JsValue::from_int32(ch as i32));
+    let units = string_units(rt, this);
+    let Some(&unit) = units.get(idx as usize) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let cp = if (0xD800..=0xDBFF).contains(&unit) {
+        match units.get(idx as usize + 1) {
+            Some(&low) if (0xDC00..=0xDFFF).contains(&low) => {
+                0x1_0000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32
+            }
+            _ => unit as u32,
         }
-        u16_pos += ch.len_utf16();
-    }
-    Ok(JsValue::UNDEFINED)
+    } else {
+        unit as u32
+    };
+    Ok(JsValue::from_int32(cp as i32))
 }
 
 fn proto_at(
@@ -336,8 +358,7 @@ fn proto_at(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     let len = units.len() as i64;
     let raw = args
         .first()
@@ -347,8 +368,10 @@ fn proto_at(
     if idx < 0 || idx >= len {
         Ok(JsValue::UNDEFINED)
     } else {
-        let out = String::from_utf16_lossy(&units[idx as usize..idx as usize + 1]);
-        Ok(rt.alloc_string_value(&out))
+        Ok(alloc_js_string_utf16(
+            rt,
+            &units[idx as usize..idx as usize + 1],
+        ))
     }
 }
 
@@ -366,8 +389,7 @@ fn proto_slice(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     let len = units.len();
     let start = args
         .first()
@@ -378,12 +400,11 @@ fn proto_slice(
         .filter(|v| !v.is_undefined())
         .map(|v| clamp_u16_idx(v.to_number_lossy() as i64, len))
         .unwrap_or(len);
-    let out = if start < end {
-        String::from_utf16_lossy(&units[start..end])
+    if start < end {
+        Ok(alloc_js_string_utf16(rt, &units[start..end]))
     } else {
-        String::new()
-    };
-    Ok(rt.alloc_string_value(&out))
+        Ok(JsValue::EMPTY_STR)
+    }
 }
 
 fn proto_substring(
@@ -392,8 +413,7 @@ fn proto_substring(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     let len = units.len();
     let mut start = args
         .first()
@@ -407,8 +427,7 @@ fn proto_substring(
     if start > end {
         std::mem::swap(&mut start, &mut end);
     }
-    let out = String::from_utf16_lossy(&units[start..end]);
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(rt, &units[start..end]))
 }
 
 fn proto_substr(
@@ -417,8 +436,7 @@ fn proto_substr(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let s = rt.format_value(this);
-    let units: Vec<u16> = s.encode_utf16().collect();
+    let units = string_units(rt, this);
     let len = units.len() as isize;
     let mut start = args
         .first()
@@ -444,8 +462,7 @@ fn proto_substr(
     };
     let s_idx = start as usize;
     let e_idx = (start + count) as usize;
-    let out = String::from_utf16_lossy(&units[s_idx..e_idx]);
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(rt, &units[s_idx..e_idx]))
 }
 
 fn proto_index_of(
@@ -1355,17 +1372,17 @@ fn proto_concat(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let mut out = rt.format_value(this);
+    let mut out = string_units(rt, this);
     let mut work = 0usize;
     for &a in args {
         rt.work_step(&mut work)?;
-        out.push_str(&rt.format_value(a));
+        out.extend_from_slice(&string_units(rt, a));
         if (work & 1023) == 0 {
-            ensure_string_output(rt, out.len(), "Invalid string length")?;
+            ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
         }
     }
-    ensure_string_output(rt, out.len(), "Invalid string length")?;
-    Ok(rt.alloc_string_value(&out))
+    ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn proto_string_iterator(

@@ -191,6 +191,8 @@ impl WellKnownAtoms {
 pub struct AtomTable {
     strings: Vec<Box<str>>,
     map: HashMap<Box<str>, AtomId>,
+    utf16_strings: HashMap<AtomId, Box<[u16]>>,
+    utf16_map: HashMap<Box<[u16]>, AtomId>,
 }
 
 impl Default for AtomTable {
@@ -204,6 +206,8 @@ impl AtomTable {
         let mut table = Self {
             strings: Vec::with_capacity(128),
             map: HashMap::with_capacity(128),
+            utf16_strings: HashMap::new(),
+            utf16_map: HashMap::new(),
         };
         for &(expected, s) in WellKnownAtoms::LIST {
             let id = table.intern(s);
@@ -227,6 +231,33 @@ impl AtomTable {
     #[inline]
     pub fn get(&self, id: AtomId) -> &str {
         &self.strings[id.0 as usize]
+    }
+
+    /// Interns a UTF-16 code unit sequence. Valid Unicode scalar sequences are
+    /// interned as ordinary UTF-8 atoms; sequences containing lone surrogates
+    /// keep their exact code units in a side table (the `&str` view is lossy).
+    pub fn intern_utf16(&mut self, units: &[u16]) -> AtomId {
+        if let Ok(s) = String::from_utf16(units) {
+            return self.intern(&s);
+        }
+        if let Some(&id) = self.utf16_map.get(units) {
+            return id;
+        }
+        let id =
+            AtomId(u32::try_from(self.strings.len()).expect("AtomTable exceeded u32::MAX entries"));
+        let lossy: Box<str> = String::from_utf16_lossy(units).into_boxed_str();
+        self.strings.push(lossy);
+        let boxed: Box<[u16]> = units.into();
+        self.utf16_strings.insert(id, boxed.clone());
+        self.utf16_map.insert(boxed, id);
+        id
+    }
+
+    /// Returns the exact UTF-16 code units for an atom interned through
+    /// [`AtomTable::intern_utf16`] with lone surrogates.
+    #[inline]
+    pub fn utf16_units(&self, id: AtomId) -> Option<&[u16]> {
+        self.utf16_strings.get(&id).map(|units| &units[..])
     }
 
     #[inline]
@@ -281,6 +312,22 @@ mod tests {
         assert_eq!(table.get(first), "hello");
         assert_eq!(table.get(second), "world");
         assert_eq!(table.lookup("hello"), Some(first));
+    }
+
+    #[test]
+    fn interns_utf16_lone_surrogates_preserving_code_units() {
+        let mut table = AtomTable::new();
+        let units = [0xD801u16, 0x0061];
+        let id = table.intern_utf16(&units);
+        assert_eq!(table.utf16_units(id), Some(&units[..]));
+        assert_eq!(table.intern_utf16(&units), id);
+        assert!(table.utf16_units(AtomId::EMPTY).is_none());
+
+        // Valid UTF-16 sequences are canonicalized into ordinary UTF-8 atoms.
+        let astral = table.intern_utf16(&[0xD83D, 0xDE00]);
+        assert_eq!(table.get(astral), "😀");
+        assert!(table.utf16_units(astral).is_none());
+        assert_eq!(table.lookup("😀"), Some(astral));
     }
 
     #[test]

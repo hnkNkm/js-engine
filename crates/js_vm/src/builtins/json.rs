@@ -6,6 +6,7 @@ use crate::arena::RealmId;
 use crate::builtins::define_method_atom;
 use crate::embedder::VmError;
 use crate::shape::PropKey;
+use crate::string::{alloc_js_string_utf16, js_string_utf16};
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -139,9 +140,9 @@ impl<'a> JsonParser<'a> {
         };
         match b {
             b'"' => {
-                let s = self.parse_string(rt)?;
-                ensure_json_output(rt, s.len())?;
-                Ok(rt.alloc_string_value(&s))
+                let units = self.parse_string(rt)?;
+                ensure_json_output(rt, units.len().saturating_mul(2))?;
+                Ok(alloc_js_string_utf16(rt, &units))
             }
             b'{' => self.parse_object(rt, realm, depth),
             b'[' => self.parse_array(rt, realm, depth),
@@ -177,12 +178,12 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_string(&mut self, rt: &mut Runtime) -> Result<String, VmError> {
+    fn parse_string(&mut self, rt: &mut Runtime) -> Result<Vec<u16>, VmError> {
         self.pos += 1; // opening quote
-        let mut out = String::new();
+        let mut out: Vec<u16> = Vec::new();
         while let Some(b) = self.peek() {
             self.tick(rt)?;
-            if out.len() > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            if out.len().saturating_mul(2) > crate::vm::MAX_SINGLE_ALLOC_BYTES {
                 return Err(VmError::RangeError("JSON string too long".into()));
             }
             if b == b'"' {
@@ -197,27 +198,17 @@ impl<'a> JsonParser<'a> {
                     .ok_or_else(|| VmError::SyntaxError("unterminated escape in JSON".into()))?;
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.push(b'"' as u16),
+                    b'\\' => out.push(b'\\' as u16),
+                    b'/' => out.push(b'/' as u16),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b'n' => out.push(b'\n' as u16),
+                    b'r' => out.push(b'\r' as u16),
+                    b't' => out.push(b'\t' as u16),
                     b'u' => {
                         let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                        {
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            let ch = String::from_utf16_lossy(&[code, low]);
-                            out.push_str(&ch);
-                        } else {
-                            let ch = char::from_u32(code as u32).unwrap_or('\u{FFFD}');
-                            out.push(ch);
-                        }
+                        out.push(code);
                     }
                     _ => return Err(VmError::SyntaxError("invalid escape in JSON string".into())),
                 }
@@ -226,7 +217,8 @@ impl<'a> JsonParser<'a> {
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
-                out.push(ch);
+                let mut buf = [0u16; 2];
+                out.extend_from_slice(ch.encode_utf16(&mut buf));
             }
         }
         Err(VmError::SyntaxError("unterminated string in JSON".into()))
@@ -413,7 +405,7 @@ impl<'a> JsonParser<'a> {
                     return Err(e);
                 }
             };
-            let key_atom = rt.atoms.intern(&key_s);
+            let key_atom = rt.atoms.intern_utf16(&key_s);
             rt.heap.set_own_property(obj, key_atom, val);
             if let Err(e) = self.skip_ws(rt) {
                 rt.pop_roots(root_mark);
@@ -521,8 +513,8 @@ fn stringify_value(
         }));
     }
     if val.is_string() {
-        let s = rt.format_value(val);
-        return Ok(Some(escape_json_string(rt, work, &s)?));
+        let units = js_string_utf16(rt, val).unwrap_or_default();
+        return Ok(Some(escape_json_string_utf16(rt, work, &units)?));
     }
     if let Some(arr_id) = val.as_array() {
         let bits = val.raw_bits();
@@ -603,8 +595,13 @@ fn stringify_value(
                     if let Some(s) =
                         stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
                     {
-                        let k = rt.format_value(k);
-                        let mut entry = escape_json_string(rt, work, &k)?;
+                        let mut entry = match js_string_utf16(rt, k) {
+                            Some(units) => escape_json_string_utf16(rt, work, &units)?,
+                            None => {
+                                let k = rt.format_value(k);
+                                escape_json_string(rt, work, &k)?
+                            }
+                        };
                         if indent.is_empty() {
                             entry.push(':');
                         } else {
@@ -655,8 +652,16 @@ fn stringify_value(
             if let Some(s) =
                 stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
             {
-                let k = rt.atoms.get(a).to_string();
-                let mut entry = escape_json_string(rt, work, &k)?;
+                let mut entry = match rt.atoms.utf16_units(a) {
+                    Some(units) => {
+                        let units = units.to_vec();
+                        escape_json_string_utf16(rt, work, &units)?
+                    }
+                    None => {
+                        let k = rt.atoms.get(a).to_string();
+                        escape_json_string(rt, work, &k)?
+                    }
+                };
                 if indent.is_empty() {
                     entry.push(':');
                 } else {
@@ -723,8 +728,16 @@ fn stringify_value(
                 let out = stringify_value(rt, realm, prop_val, indent, next_depth, visited, work);
                 rt.pop_roots(item_mark);
                 if let Some(s) = out? {
-                    let k = rt.atoms.get(atom).to_string();
-                    let mut entry = escape_json_string(rt, work, &k)?;
+                    let mut entry = match rt.atoms.utf16_units(atom) {
+                        Some(units) => {
+                            let units = units.to_vec();
+                            escape_json_string_utf16(rt, work, &units)?
+                        }
+                        None => {
+                            let k = rt.atoms.get(atom).to_string();
+                            escape_json_string(rt, work, &k)?
+                        }
+                    };
                     if indent.is_empty() {
                         entry.push(':');
                     } else {
@@ -783,6 +796,50 @@ fn escape_json_string(rt: &mut Runtime, work: &mut usize, s: &str) -> Result<Str
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
+    }
+    out.push('"');
+    ensure_json_output(rt, out.len())?;
+    Ok(out)
+}
+
+fn escape_json_string_utf16(
+    rt: &mut Runtime,
+    work: &mut usize,
+    units: &[u16],
+) -> Result<String, VmError> {
+    let mut out = String::with_capacity(units.len() + 2);
+    out.push('"');
+    let mut i = 0usize;
+    while i < units.len() {
+        rt.work_step(work)?;
+        let unit = units[i];
+        match unit {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            0x00..=0x1F => out.push_str(&format!("\\u{:04x}", unit)),
+            0xD800..=0xDBFF => {
+                if let Some(&low) = units.get(i + 1) {
+                    if (0xDC00..=0xDFFF).contains(&low) {
+                        let code =
+                            0x1_0000 + (((unit - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(&format!("\\u{:04x}", unit));
+            }
+            0xDC00..=0xDFFF => out.push_str(&format!("\\u{:04x}", unit)),
+            other => out.push(char::from_u32(other as u32).unwrap()),
+        }
+        i += 1;
     }
     out.push('"');
     ensure_json_output(rt, out.len())?;

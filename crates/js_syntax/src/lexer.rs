@@ -56,12 +56,6 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         self.bytes.get(self.pos + offset).copied()
     }
 
-    fn advance_byte(&mut self) -> Option<u8> {
-        let b = self.peek()?;
-        self.pos += 1;
-        Some(b)
-    }
-
     fn skip_whitespace_and_comments(&mut self) -> Result<bool, LexError> {
         let mut saw_newline = false;
         while self.pos < self.src.len() {
@@ -618,7 +612,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
 
     fn lex_string(&mut self, quote: u8, start: u32) -> Result<TokenKind, LexError> {
         self.pos += 1;
-        let mut buf = String::new();
+        let mut units: Vec<u16> = Vec::new();
         let mut had_escape = false;
         let mut legacy_octal = false;
         while let Some(b) = self.peek() {
@@ -627,10 +621,10 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 if legacy_octal {
                     self.next_legacy_octal = true;
                 }
-                if !had_escape && buf == "use strict" {
+                if !had_escape && units.iter().copied().eq("use strict".encode_utf16()) {
                     self.next_use_strict_literal = true;
                 }
-                let atom = self.atoms.intern(&buf);
+                let atom = self.atoms.intern_utf16(&units);
                 return Ok(TokenKind::String(atom));
             }
             if b == b'\n' || b == b'\r' {
@@ -642,70 +636,11 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             if b == b'\\' {
                 had_escape = true;
                 self.pos += 1;
-                let esc = self.advance_byte().ok_or_else(|| LexError {
-                    message: "unterminated escape sequence".into(),
-                    span: Span::new(start, self.pos as u32),
-                })?;
-                match esc {
-                    b'n' => buf.push('\n'),
-                    b'r' => buf.push('\r'),
-                    b't' => buf.push('\t'),
-                    b'\\' => buf.push('\\'),
-                    b'\'' => buf.push('\''),
-                    b'"' => buf.push('"'),
-                    b'0' => {
-                        if matches!(self.peek(), Some(b'0'..=b'9')) {
-                            legacy_octal = true;
-                        }
-                        buf.push('\0');
-                    }
-                    b'x' => {
-                        let ch = self.lex_hex_escape(2, start)?;
-                        buf.push(ch);
-                    }
-                    b'u' => {
-                        if self.peek() == Some(b'{') {
-                            self.pos += 1;
-                            let code_start = self.pos;
-                            while let Some(h) = self.peek() {
-                                if h == b'}' {
-                                    break;
-                                }
-                                self.pos += 1;
-                            }
-                            if self.peek() != Some(b'}') {
-                                return Err(LexError {
-                                    message: "unterminated unicode escape".into(),
-                                    span: Span::new(start, self.pos as u32),
-                                });
-                            }
-                            let hex = &self.src[code_start..self.pos];
-                            self.pos += 1;
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| LexError {
-                                message: "invalid unicode escape".into(),
-                                span: Span::new(start, self.pos as u32),
-                            })?;
-                            let ch = char::from_u32(code).ok_or_else(|| LexError {
-                                message: "unicode code point out of range".into(),
-                                span: Span::new(start, self.pos as u32),
-                            })?;
-                            buf.push(ch);
-                        } else {
-                            let ch = self.lex_hex_escape(4, start)?;
-                            buf.push(ch);
-                        }
-                    }
-                    other => {
-                        if other.is_ascii_digit() {
-                            legacy_octal = true;
-                        }
-                        buf.push(other as char);
-                    }
-                }
+                self.lex_escape_into_units(&mut units, start, &mut legacy_octal)?;
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
-                buf.push(ch);
+                push_char_utf16(&mut units, ch);
             }
         }
         Err(LexError {
@@ -714,24 +649,86 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         })
     }
 
-    fn lex_hex_escape(&mut self, digits: usize, start: u32) -> Result<char, LexError> {
-        let end = self.pos + digits;
-        if end > self.bytes.len() {
+    fn lex_escape_into_units(
+        &mut self,
+        units: &mut Vec<u16>,
+        start: u32,
+        legacy_octal: &mut bool,
+    ) -> Result<(), LexError> {
+        let Some(ch) = self.src[self.pos..].chars().next() else {
             return Err(LexError {
-                message: "incomplete hex escape".into(),
-                span: Span::new(start, self.bytes.len() as u32),
+                message: "unterminated escape sequence".into(),
+                span: Span::new(start, self.pos as u32),
             });
+        };
+        if is_line_terminator(ch) {
+            self.pos += ch.len_utf8();
+            if ch == '\r' && self.peek() == Some(b'\n') {
+                self.pos += 1;
+            }
+            return Ok(());
         }
-        let hex = &self.src[self.pos..end];
-        self.pos = end;
-        let code = u32::from_str_radix(hex, 16).map_err(|_| LexError {
-            message: "invalid hex escape".into(),
-            span: Span::new(start, self.pos as u32),
-        })?;
-        char::from_u32(code).ok_or_else(|| LexError {
-            message: "invalid code point in escape".into(),
-            span: Span::new(start, self.pos as u32),
-        })
+        if ch.is_ascii() {
+            self.pos += 1;
+            match ch as u8 {
+                b'n' => units.push(b'\n' as u16),
+                b'r' => units.push(b'\r' as u16),
+                b't' => units.push(b'\t' as u16),
+                b'b' => units.push(0x08),
+                b'f' => units.push(0x0C),
+                b'v' => units.push(0x0B),
+                b'\\' => units.push(b'\\' as u16),
+                b'\'' => units.push(b'\'' as u16),
+                b'"' => units.push(b'"' as u16),
+                b'`' => units.push(b'`' as u16),
+                b'$' => units.push(b'$' as u16),
+                b'0' => {
+                    if matches!(self.peek(), Some(b'0'..=b'9')) {
+                        *legacy_octal = true;
+                    }
+                    units.push(0);
+                }
+                b'x' => {
+                    let code = self.lex_hex_digits(2, start)?;
+                    units.push(code as u16);
+                }
+                b'u' => {
+                    let code = self.lex_unicode_escape_code(start)?;
+                    push_code_point_utf16(units, code);
+                }
+                other => {
+                    if other.is_ascii_digit() {
+                        *legacy_octal = true;
+                    }
+                    units.push(other as u16);
+                }
+            }
+        } else {
+            self.pos += ch.len_utf8();
+            push_char_utf16(units, ch);
+        }
+        Ok(())
+    }
+
+    fn lex_hex_digits(&mut self, digits: usize, start: u32) -> Result<u32, LexError> {
+        let mut value = 0u32;
+        for _ in 0..digits {
+            let Some(b) = self.peek() else {
+                return Err(LexError {
+                    message: "incomplete hex escape".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            };
+            if !b.is_ascii_hexdigit() {
+                return Err(LexError {
+                    message: "invalid hex escape".into(),
+                    span: Span::new(start, self.pos as u32),
+                });
+            }
+            value = (value << 4) | (b as char).to_digit(16).unwrap();
+            self.pos += 1;
+        }
+        Ok(value)
     }
 
     fn lex_number(&mut self, start: u32) -> Result<TokenKind, LexError> {
@@ -873,10 +870,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         let start = self.pos;
         let mut out = String::new();
         let mut first = true;
-        loop {
-            let Some(ch) = self.src[self.pos..].chars().next() else {
-                break;
-            };
+        while let Some(ch) = self.src[self.pos..].chars().next() {
             if ch == '\\' {
                 let esc_start = self.pos as u32;
                 self.pos += 1;
@@ -929,10 +923,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         let start = self.pos;
         let mut text: Option<String> = None;
         let mut first = true;
-        loop {
-            let Some(ch) = self.src[self.pos..].chars().next() else {
-                break;
-            };
+        while let Some(ch) = self.src[self.pos..].chars().next() {
             if ch == '\\' {
                 let esc_start = self.pos as u32;
                 self.pos += 1;
@@ -1085,7 +1076,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
 
     fn lex_template(&mut self, is_head: bool, start: u32) -> Result<TokenKind, LexError> {
         let raw_start = self.pos;
-        let mut buf = String::new();
+        let mut units: Vec<u16> = Vec::new();
         let mut legacy_octal = false;
         while let Some(b) = self.peek() {
             if b == b'`' {
@@ -1097,7 +1088,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 let raw_norm = self.src[raw_start..raw_end]
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                let cooked = self.atoms.intern(&buf);
+                let cooked = self.atoms.intern_utf16(&units);
                 let raw = self.atoms.intern(&raw_norm);
                 return Ok(if is_head {
                     TokenKind::TemplateNoSub { cooked, raw }
@@ -1115,7 +1106,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 let raw_norm = self.src[raw_start..raw_end]
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
-                let cooked = self.atoms.intern(&buf);
+                let cooked = self.atoms.intern_utf16(&units);
                 let raw = self.atoms.intern(&raw_norm);
                 return Ok(if is_head {
                     TokenKind::TemplateHead { cooked, raw }
@@ -1125,76 +1116,32 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = self.advance_byte().ok_or_else(|| LexError {
-                    message: "unterminated template escape".into(),
-                    span: Span::new(start, self.pos as u32),
-                })?;
-                match esc {
-                    b'n' => buf.push('\n'),
-                    b'r' => buf.push('\r'),
-                    b't' => buf.push('\t'),
-                    b'\\' => buf.push('\\'),
-                    b'`' => buf.push('`'),
-                    b'$' => buf.push('$'),
-                    b'0' => {
-                        if matches!(self.peek(), Some(b'0'..=b'9')) {
-                            legacy_octal = true;
-                        }
-                        buf.push('\0');
-                    }
-                    b'x' => {
-                        let ch = self.lex_hex_escape(2, start)?;
-                        buf.push(ch);
-                    }
-                    b'u' => {
-                        if self.peek() == Some(b'{') {
-                            self.pos += 1;
-                            let code_start = self.pos;
-                            while let Some(h) = self.peek() {
-                                if h == b'}' {
-                                    break;
-                                }
-                                self.pos += 1;
-                            }
-                            if self.peek() != Some(b'}') {
-                                return Err(LexError {
-                                    message: "unterminated unicode escape".into(),
-                                    span: Span::new(start, self.pos as u32),
-                                });
-                            }
-                            let hex = &self.src[code_start..self.pos];
-                            self.pos += 1;
-                            let code = u32::from_str_radix(hex, 16).map_err(|_| LexError {
-                                message: "invalid unicode escape".into(),
-                                span: Span::new(start, self.pos as u32),
-                            })?;
-                            let ch = char::from_u32(code).ok_or_else(|| LexError {
-                                message: "unicode code point out of range".into(),
-                                span: Span::new(start, self.pos as u32),
-                            })?;
-                            buf.push(ch);
-                        } else {
-                            let ch = self.lex_hex_escape(4, start)?;
-                            buf.push(ch);
-                        }
-                    }
-                    other => {
-                        if other.is_ascii_digit() {
-                            legacy_octal = true;
-                        }
-                        buf.push(other as char);
-                    }
-                }
+                self.lex_escape_into_units(&mut units, start, &mut legacy_octal)?;
             } else {
                 let ch = self.src[self.pos..].chars().next().unwrap();
                 self.pos += ch.len_utf8();
-                buf.push(ch);
+                push_char_utf16(&mut units, ch);
             }
         }
         Err(LexError {
             message: "unterminated template literal".into(),
             span: Span::new(start, self.pos as u32),
         })
+    }
+}
+
+fn push_char_utf16(units: &mut Vec<u16>, ch: char) {
+    let mut buf = [0u16; 2];
+    units.extend_from_slice(ch.encode_utf16(&mut buf));
+}
+
+fn push_code_point_utf16(units: &mut Vec<u16>, code: u32) {
+    if code <= 0xFFFF {
+        units.push(code as u16);
+    } else {
+        let code = code - 0x1_0000;
+        units.push(0xD800 + ((code >> 10) as u16));
+        units.push(0xDC00 + ((code & 0x3FF) as u16));
     }
 }
 
@@ -1605,5 +1552,53 @@ mod tests {
         assert_lex_err(r"\u{41", "unterminated unicode escape");
         assert_lex_err(r"\u12", "incomplete unicode escape");
         assert_lex_err(r"\u12xz", "invalid unicode escape");
+    }
+
+    #[test]
+    fn lexes_lone_surrogates_and_code_points_in_strings_and_templates() {
+        let (tokens, atoms) = tokenize(
+            r#""\ud801" "\u{D800}" "\uD83D\uDE00" "\u{1F600}" "\x41" "a\
+b""#,
+        );
+        let lone_units = |idx: usize, expected: &[u16]| match tokens[idx].kind {
+            TokenKind::String(atom) => assert_eq!(atoms.utf16_units(atom), Some(expected)),
+            other => panic!("expected string, got {other:?}"),
+        };
+        lone_units(0, &[0xD801]);
+        lone_units(1, &[0xD800]);
+        match (tokens[2].kind, tokens[3].kind) {
+            (TokenKind::String(a), TokenKind::String(b)) => {
+                assert_eq!(atoms.get(a), "😀");
+                assert_eq!(a, b);
+                assert!(atoms.utf16_units(a).is_none());
+            }
+            other => panic!("expected strings, got {other:?}"),
+        }
+        match tokens[4].kind {
+            TokenKind::String(atom) => assert_eq!(atoms.get(atom), "A"),
+            other => panic!("expected string, got {other:?}"),
+        }
+        match tokens[5].kind {
+            TokenKind::String(atom) => assert_eq!(atoms.get(atom), "ab"),
+            other => panic!("expected string, got {other:?}"),
+        }
+
+        let (tokens, atoms) = tokenize(r"`\ud801`");
+        match tokens[0].kind {
+            TokenKind::TemplateNoSub { cooked, raw } => {
+                assert_eq!(atoms.utf16_units(cooked), Some(&[0xD801u16][..]));
+                assert_eq!(atoms.get(raw), r"\ud801");
+            }
+            other => panic!("expected template, got {other:?}"),
+        }
+
+        assert_lex_err(r#""\u{110000}""#, "unicode code point out of range");
+        assert_lex_err(r#""\u{}""#, "unterminated unicode escape");
+        assert_lex_err("\"\\u12\"", "invalid unicode escape");
+        assert_lex_err("\"\\u12", "incomplete unicode escape");
+        assert_lex_err("\"\\u12xz\"", "invalid unicode escape");
+        assert_lex_err("\"\\x4\"", "invalid hex escape");
+        assert_lex_err("\"\\x4", "incomplete hex escape");
+        assert_lex_err("\"\\xzz\"", "invalid hex escape");
     }
 }

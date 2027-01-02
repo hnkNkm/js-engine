@@ -1968,6 +1968,9 @@ impl Runtime {
     pub fn value_to_prop_key(&mut self, val: JsValue) -> PropKey {
         if let Some(sym) = val.as_symbol() {
             PropKey::Symbol(sym)
+        } else if val.is_string() {
+            let units = crate::string::js_string_utf16(self, val).unwrap_or_default();
+            PropKey::Atom(self.atoms.intern_utf16(&units))
         } else {
             let s = self.format_value(val);
             PropKey::Atom(self.atoms.intern(&s))
@@ -4620,11 +4623,16 @@ impl Runtime {
                         Constant::Int(i) => JsValue::from_int32(i),
                         Constant::Float(f) => JsValue::from_f64(f),
                         Constant::Atom(atom) => {
-                            let s = self.atoms.get(atom);
-                            if let Some(inline) = JsValue::try_from_inline_ascii(s) {
-                                inline
+                            if let Some(units) = self.atoms.utf16_units(atom) {
+                                let units = units.to_vec();
+                                crate::string::alloc_js_string_utf16(self, &units)
                             } else {
-                                JsValue::from_atom_str(atom)
+                                let s = self.atoms.get(atom);
+                                if let Some(inline) = JsValue::try_from_inline_ascii(s) {
+                                    inline
+                                } else {
+                                    JsValue::from_atom_str(atom)
+                                }
                             }
                         }
                         Constant::BigInt(atom) => {
@@ -5011,12 +5019,18 @@ impl Runtime {
                             self.regs[reg_base + a] = JsValue::from_f64(sum as f64);
                         }
                     } else if lhs.is_string() || rhs.is_string() {
-                        let ls = self.format_value(lhs);
-                        let rs = self.format_value(rhs);
-                        let mut combined = String::with_capacity(ls.len() + rs.len());
-                        combined.push_str(&ls);
-                        combined.push_str(&rs);
-                        let val = self.alloc_string_value(&combined);
+                        let ls: Vec<u16> = match crate::string::js_string_utf16(self, lhs) {
+                            Some(units) => units,
+                            None => self.format_value(lhs).encode_utf16().collect(),
+                        };
+                        let rs: Vec<u16> = match crate::string::js_string_utf16(self, rhs) {
+                            Some(units) => units,
+                            None => self.format_value(rhs).encode_utf16().collect(),
+                        };
+                        let mut combined = Vec::with_capacity(ls.len() + rs.len());
+                        combined.extend_from_slice(&ls);
+                        combined.extend_from_slice(&rs);
+                        let val = crate::string::alloc_js_string_utf16(self, &combined);
                         self.regs[reg_base + a] = val;
                     } else {
                         let res = to_number_strict(self, lhs) + to_number_strict(self, rhs);
@@ -5211,8 +5225,12 @@ impl Runtime {
                     } else {
                         v
                     };
-                    let s = self.format_value(prim);
-                    let out = self.alloc_string_value(&s);
+                    let out = if prim.is_string() {
+                        prim
+                    } else {
+                        let s = self.format_value(prim);
+                        self.alloc_string_value(&s)
+                    };
                     self.regs[reg_base + a] = out;
                 }
                 OpCode::Not => {
@@ -8139,7 +8157,10 @@ impl Runtime {
         if let Some((_, len)) = v.as_inline_ascii_bytes() {
             len
         } else if let Some(atom) = v.as_atom_str() {
-            self.atoms.get(atom).encode_utf16().count()
+            match self.atoms.utf16_units(atom) {
+                Some(units) => units.len(),
+                None => self.atoms.get(atom).encode_utf16().count(),
+            }
         } else if let Some(sid) = v.as_heap_str() {
             self.heap.strings.get(sid.0).len_utf16()
         } else {
@@ -8150,6 +8171,22 @@ impl Runtime {
     pub fn strings_equal(&self, a: JsValue, b: JsValue) -> bool {
         if a.raw_bits() == b.raw_bits() {
             return true;
+        }
+        if let Some(atom) = a.as_atom_str() {
+            if let Some(units) = self.atoms.utf16_units(atom) {
+                let units = units.to_vec();
+                return crate::string::js_string_utf16(self, b)
+                    .map(|b_units| b_units == units)
+                    .unwrap_or(false);
+            }
+        }
+        if let Some(atom) = b.as_atom_str() {
+            if let Some(units) = self.atoms.utf16_units(atom) {
+                let units = units.to_vec();
+                return crate::string::js_string_utf16(self, a)
+                    .map(|a_units| a_units == units)
+                    .unwrap_or(false);
+            }
         }
         match (a.as_inline_ascii_bytes(), b.as_inline_ascii_bytes()) {
             (Some((ab, al)), Some((bb, bl))) => return ab[..al] == bb[..bl],

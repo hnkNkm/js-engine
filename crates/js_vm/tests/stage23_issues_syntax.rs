@@ -185,6 +185,91 @@ fn unicode_escaped_identifiers_and_property_names() {
 }
 
 #[test]
+fn lone_surrogate_string_literals() {
+    for stress_gc in [false, true] {
+        let mut rt = make_rt(stress_gc);
+        let realm = rt.default_realm();
+        let out = eval_string(
+            &mut rt,
+            realm,
+            r#"
+            const lone = "\ud801";
+            const high = "\uD800";
+            const low = "\u{DC00}";
+            const pair = "\uD83D\uDE00";
+            const cp = "\u{1F600}";
+            const fromCode = String.fromCharCode(0xD801);
+            const fromCP = String.fromCodePoint(0xD800);
+            const fromAstral = String.fromCodePoint(0x1F600);
+            const concat = lone + "a";
+            const json = JSON.stringify(lone);
+            const parsed = JSON.parse(json);
+            const obj = { "\ud801": 7 };
+            const tagged = (function(strings) {
+                return [strings[0].length, strings[0].charCodeAt(0), strings.raw[0].length].join(":");
+            })`\ud801`;
+            const template = `\ud801${1}\ud802`;
+            [
+                lone.length,
+                lone.charCodeAt(0),
+                lone.charCodeAt(1),
+                high.length,
+                high.charCodeAt(0),
+                low.length,
+                low.charCodeAt(0),
+                pair.length,
+                pair === cp,
+                pair.charCodeAt(0),
+                pair.charCodeAt(1),
+                pair.codePointAt(0),
+                cp === fromAstral,
+                fromAstral.length,
+                fromCode.length,
+                fromCode.charCodeAt(0),
+                fromCode === lone,
+                fromCP.length,
+                fromCP.charCodeAt(0),
+                JSON.stringify(pair) === JSON.stringify(cp),
+                json.length,
+                json === "\"\\ud801\"",
+                parsed.length,
+                parsed.charCodeAt(0),
+                parsed === lone,
+                concat.length,
+                concat.charCodeAt(0),
+                concat.charCodeAt(1),
+                JSON.stringify(concat) === "\"\\ud801a\"",
+                lone === "\ufffd",
+                lone.charAt(0).charCodeAt(0),
+                lone.slice(0, 1).charCodeAt(0),
+                lone.substring(0, 1).charCodeAt(0),
+                lone.at(0).charCodeAt(0),
+                lone.concat("\ud802").length,
+                lone.concat("\ud802").charCodeAt(1),
+                obj["\ud801"],
+                JSON.stringify(obj) === "{\"\\ud801\":7}",
+                tagged,
+                template.length,
+                template.charCodeAt(0),
+                template.charCodeAt(1),
+                template.charCodeAt(2),
+                String(lone) === lone,
+                lone + pair === "\ud801\uD83D\uDE00"
+            ].join(",");
+            "#,
+        );
+        assert_eq!(
+            out,
+            "1,55297,NaN,1,55296,1,56320,2,true,55357,56832,128512,true,2,1,55297,true,1,55296,true,8,true,1,55297,true,2,55297,97,true,false,55297,55297,55297,55297,2,55298,7,true,1:55297:6,3,55297,49,55298,true,true"
+        );
+
+        for src in [r#""\u{110000}""#, r#""\u{}""#, r#""\x4""#, r#""\xzz""#] {
+            assert_syntax_error(&mut rt, realm, src);
+        }
+    }
+}
+
+#[test]
 fn module_export_reserved_and_string_aliases() {
     let hooks = ModuleHooks::new(&[
         (
