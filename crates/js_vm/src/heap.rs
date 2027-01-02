@@ -185,6 +185,7 @@ pub struct SuspendedAsyncFrame {
     pub this_val: JsValue,
     pub new_target: JsValue,
     pub this_cell: Option<UpvalueId>,
+    pub super_init_cell: Option<UpvalueId>,
     pub upvalues: Vec<UpvalueId>,
     pub raw_args: Vec<JsValue>,
     /// Settlement promise for async functions/modules; `None` for async
@@ -412,6 +413,9 @@ pub struct JsFunction {
     pub lexical_new_target: JsValue,
     /// Arrow functions capture the defining constructor (for `super()`).
     pub lexical_super_owner: Option<FunctionId>,
+    /// Shared cell tracking whether the derived constructor's `this` binding
+    /// has already been initialized by `super()`.
+    pub lexical_super_init: Option<UpvalueId>,
     pub is_constructor: bool,
     pub prototype_writable: bool,
     pub name_override: Option<AtomId>,
@@ -776,6 +780,7 @@ impl Heap {
             lexical_this: None,
             lexical_new_target: JsValue::UNDEFINED,
             lexical_super_owner: None,
+            lexical_super_init: None,
             is_constructor,
             prototype_writable,
             name_override: None,

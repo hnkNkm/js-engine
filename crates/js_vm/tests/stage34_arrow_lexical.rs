@@ -296,6 +296,31 @@ fn lexical_super_methods_getters_setters_static_fields_and_escaped() {
                 }
             }
             const cs = new CtorSuper();
+
+            // super() after the derived constructor's this binding is
+            // initialized must still run the super constructor, then throw.
+            let superCalls = 0;
+            class CountingBase extends A {
+                constructor() { super(); superCalls++; }
+            }
+            class PostSuper extends CountingBase {
+                constructor() {
+                    super();
+                    this.afterCtor = () => super();
+                }
+            }
+            const ps = new PostSuper();
+            let postSuperError = "";
+            try { ps.afterCtor(); } catch (e) { postSuperError = e.name; }
+
+            class DoubleSuper extends A {
+                constructor() {
+                    super();
+                    this.doubleError = "";
+                    try { super(); } catch (e) { this.doubleError = e.name; }
+                }
+            }
+            const ds = new DoubleSuper();
             [
                 pre(),
                 b.ctorSuper(),
@@ -310,12 +335,15 @@ fn lexical_super_methods_getters_setters_static_fields_and_escaped() {
                 B.sbg(),
                 setterObj(),
                 cs.after(),
+                postSuperError,
+                superCalls,
+                ds.doubleError,
             ].join("|");
             "#,
         );
         assert_eq!(
             out,
-            "A.foo:B1|A.foo:B1|get:B1|A.foo:B1|get:B1|A.foo:B1|get:B1|A.sfoo|A.sprop|A.sfoo|A.sprop|get:B1:7|A.foo:CS",
+            "A.foo:B1|A.foo:B1|get:B1|A.foo:B1|get:B1|A.foo:B1|get:B1|A.sfoo|A.sprop|A.sfoo|A.sprop|get:B1:7|A.foo:CS|ReferenceError|2|ReferenceError",
             "stress_gc={stress_gc}"
         );
     }
