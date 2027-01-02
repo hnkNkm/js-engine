@@ -1,6 +1,7 @@
 use js_common::{AtomTable, Span};
 
 use crate::token::{Token, TokenKind};
+use crate::unicode_id::{is_id_continue, is_id_start};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LexError {
@@ -423,7 +424,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             b'#' => {
                 self.pos += 1;
                 let name_start = self.pos;
-                if !is_ident_start_char(self.src[self.pos..].chars().next())
+                if !self.src[self.pos..].chars().next().is_some_and(is_id_start)
                     && self.peek() != Some(b'\\')
                 {
                     return Err(LexError {
@@ -456,7 +457,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             }
             b'0'..=b'9' => self.lex_number(start)?,
             b'\\' if self.peek_at(1) == Some(b'u') => self.lex_ident_or_keyword()?,
-            _ if is_ident_start_char(self.src[self.pos..].chars().next()) => {
+            _ if self.src[self.pos..].chars().next().is_some_and(is_id_start) => {
                 self.lex_ident_or_keyword()?
             }
             _ => {
@@ -889,9 +890,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     });
                 };
                 let valid = if first {
-                    is_ident_start_char(Some(decoded))
+                    is_id_start(decoded)
                 } else {
-                    is_ident_continue(decoded)
+                    is_id_continue(decoded)
                 };
                 if !valid {
                     return Err(LexError {
@@ -901,8 +902,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 }
                 out.push(decoded);
                 first = false;
-            } else if (first && is_ident_start_char(Some(ch))) || (!first && is_ident_continue(ch))
-            {
+            } else if (first && is_id_start(ch)) || (!first && is_id_continue(ch)) {
                 out.push(ch);
                 self.pos += ch.len_utf8();
                 first = false;
@@ -942,9 +942,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     });
                 };
                 let valid = if first {
-                    is_ident_start_char(Some(decoded))
+                    is_id_start(decoded)
                 } else {
-                    is_ident_continue(decoded)
+                    is_id_continue(decoded)
                 };
                 if !valid {
                     return Err(LexError {
@@ -956,8 +956,7 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                     text.get_or_insert_with(|| self.src[start..esc_start as usize].to_string());
                 buf.push(decoded);
                 first = false;
-            } else if (first && is_ident_start_char(Some(ch))) || (!first && is_ident_continue(ch))
-            {
+            } else if (first && is_id_start(ch)) || (!first && is_id_continue(ch)) {
                 if let Some(buf) = text.as_mut() {
                     buf.push(ch);
                 }
@@ -1157,36 +1156,6 @@ fn is_ecmascript_whitespace(ch: char) -> bool {
 #[inline]
 fn is_line_terminator(ch: char) -> bool {
     matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
-
-#[inline]
-fn is_ident_start_char(ch: Option<char>) -> bool {
-    match ch {
-        Some(c) => c == '_' || c == '$' || c.is_alphabetic(),
-        None => false,
-    }
-}
-
-#[inline]
-fn is_ident_continue(c: char) -> bool {
-    c == '_'
-        || c == '$'
-        || c == '\u{200C}'
-        || c == '\u{200D}'
-        || c.is_alphanumeric()
-        || is_combining_mark(c)
-}
-
-#[inline]
-fn is_combining_mark(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
 }
 
 #[cfg(test)]
