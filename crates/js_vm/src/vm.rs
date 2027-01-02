@@ -175,6 +175,7 @@ impl Runtime {
         let generator_proto = self.heap.alloc_object(Some(object_proto));
         let async_iterator_proto = self.heap.alloc_object(Some(object_proto));
         let async_generator_proto = self.heap.alloc_object(Some(async_iterator_proto));
+        let async_from_sync_iterator_proto = self.heap.alloc_object(Some(async_iterator_proto));
         let date_proto = self.heap.alloc_object(Some(object_proto));
         let promise_proto = self.heap.alloc_object(Some(object_proto));
         let regexp_proto = self.heap.alloc_object(Some(object_proto));
@@ -1188,6 +1189,22 @@ impl Runtime {
         )
     }
 
+    fn make_return_completion(&mut self, value: JsValue) -> JsValue {
+        let id = self
+            .heap
+            .register_native_kind(AtomId::EMPTY, NativeKind::ReturnCompletion { value });
+        JsValue::from_native_fn(id)
+    }
+
+    fn return_completion_value(&self, value: JsValue) -> Option<JsValue> {
+        let nf_id = value.as_native_fn()?;
+        let entry = self.heap.native_fn(nf_id)?;
+        match entry.kind {
+            NativeKind::ReturnCompletion { value } => Some(value),
+            _ => None,
+        }
+    }
+
     pub fn resume_generator(
         &mut self,
         realm: RealmId,
@@ -1277,6 +1294,49 @@ impl Runtime {
                     self.regs[reg_base + snap.resume_reg] = val;
                     if let Some(mode_reg) = snap.resume_mode_reg {
                         self.regs[reg_base + mode_reg] = JsValue::from_int32(0);
+                    }
+                }
+                ResumeMode::Throw(err) => {
+                    if let Some(mode_reg) = snap.resume_mode_reg {
+                        self.regs[reg_base + snap.resume_reg] = err;
+                        self.regs[reg_base + mode_reg] = JsValue::from_int32(1);
+                    } else if let Err(unhandled) =
+                        self.handle_exception(base_depth, snap.realm, VmError::Throw(err))
+                    {
+                        set_generator_completed(self, gen_id);
+                        self.pop_roots(root_mark);
+                        return Err(unhandled);
+                    }
+                    if self.frames.len() <= base_depth {
+                        set_generator_completed(self, gen_id);
+                        self.pop_roots(root_mark);
+                        return Ok(make_iter_result(self, realm, JsValue::UNDEFINED, true));
+                    }
+                }
+                ResumeMode::Return(val) => {
+                    if let Some(mode_reg) = snap.resume_mode_reg {
+                        self.regs[reg_base + snap.resume_reg] = val;
+                        self.regs[reg_base + mode_reg] = JsValue::from_int32(2);
+                    } else {
+                        let marker = self.make_return_completion(val);
+                        let marker_root = self.push_root(marker);
+                        let outcome =
+                            self.handle_exception(base_depth, snap.realm, VmError::Throw(marker));
+                        self.pop_roots(marker_root);
+                        if let Err(unhandled) = outcome {
+                            self.pending_generator_return = None;
+                            set_generator_completed(self, gen_id);
+                            self.pop_roots(root_mark);
+                            return Err(unhandled);
+                        }
+                        if self.frames.len() <= base_depth {
+                            let value = self
+                                .pending_generator_return
+                                .take()
+                                .unwrap_or(JsValue::UNDEFINED);
+                            self.pop_roots(root_mark);
+                            return Ok(make_iter_result(self, realm, value, true));
+                        }
                     }
                 }
             }
@@ -1643,6 +1703,71 @@ impl Runtime {
         outcome
     }
 
+    fn start_async_generator_return(
+        &mut self,
+        gen_id: ObjectId,
+        value: JsValue,
+    ) -> Result<(), VmError> {
+        let (
+            proto_id,
+            func_val,
+            realm,
+            pc,
+            resume_reg,
+            resume_mode_reg,
+            regs,
+            this_val,
+            upvalues,
+            raw_args,
+        ) = {
+            let ex = self.heap.objects.get(gen_id.0).exotic;
+            let ExoticData::Generator(gen) = self.heap.exotics.get(ex) else {
+                return Ok(());
+            };
+            (
+                gen.proto_id,
+                gen.func_val,
+                gen.realm,
+                gen.pc,
+                gen.resume_reg,
+                gen.resume_mode_reg,
+                gen.regs.clone(),
+                gen.this_val,
+                gen.upvalues.clone(),
+                gen.raw_args.clone(),
+            )
+        };
+        let target_p = match promise_resolve_value(self, realm, value) {
+            Ok(p) => p,
+            Err(err @ (VmError::Interrupted | VmError::OutOfMemory)) => return Err(err),
+            Err(err) => {
+                let reason = self.vm_error_to_thrown(realm, err)?;
+                self.complete_async_generator_with_reject(gen_id, reason);
+                return Ok(());
+            }
+        };
+        let root_mark = self.push_root(JsValue::from_object(target_p));
+        let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
+            proto_id,
+            func_val,
+            realm,
+            pc,
+            resume_reg,
+            resume_mode_reg,
+            regs,
+            this_val,
+            upvalues,
+            raw_args,
+            promise: None,
+            module_ns: None,
+            generator_id: Some(gen_id),
+            kind: SuspendedAsyncKind::Return,
+        });
+        attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
+        self.pop_roots(root_mark);
+        Ok(())
+    }
+
     fn async_generator_pump(&mut self, gen_id: ObjectId) -> Result<(), VmError> {
         let root_mark = self.push_root(JsValue::from_object(gen_id));
         let result = (|| -> Result<(), VmError> {
@@ -1876,6 +2001,31 @@ impl Runtime {
                             self.complete_async_generator_with_reject(gen_id, reason);
                             self.async_generator_pump(gen_id)?;
                             return Ok(());
+                        }
+                    }
+                }
+            } else if kind == SuspendedAsyncKind::Return {
+                if let Some(mode_reg) = resume_mode_reg {
+                    if resume_reg < max_regs {
+                        self.regs[reg_base + resume_reg] = settled_val;
+                    }
+                    if mode_reg < max_regs {
+                        self.regs[reg_base + mode_reg] = JsValue::from_int32(2);
+                    }
+                } else {
+                    let marker = self.make_return_completion(settled_val);
+                    let marker_root = self.push_root(marker);
+                    let outcome = self.handle_exception(base_depth, realm, VmError::Throw(marker));
+                    self.pop_roots(marker_root);
+                    if let Err(err) = outcome {
+                        match err {
+                            VmError::Interrupted | VmError::OutOfMemory => return Err(err),
+                            other => {
+                                let reason = self.vm_error_to_thrown(realm, other)?;
+                                self.complete_async_generator_with_reject(gen_id, reason);
+                                self.async_generator_pump(gen_id)?;
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -6407,35 +6557,85 @@ impl Runtime {
                         })
                     );
                     if self.generator_is_async(gen_id) {
-                        let target_p = try_vm!(realm, promise_resolve_value(self, realm, yielded));
-                        let target_root = self.push_root(JsValue::from_object(target_p));
-                        self.push_root(JsValue::from_object(gen_id));
-                        self.close_upvalues_from(reg_base);
-                        let popped = self.frames.pop().unwrap();
-                        let saved_regs =
-                            self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
-                        self.regs.truncate(popped.reg_base);
-                        let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
-                            proto_id: popped.proto_id,
-                            func_val: popped.func_val,
-                            realm: popped.realm,
-                            pc: popped.pc,
-                            resume_reg: a,
-                            regs: saved_regs,
-                            this_val: popped.this_val,
-                            upvalues: popped.upvalues,
-                            raw_args: popped.raw_args,
-                            promise: None,
-                            module_ns: popped.module_ns,
-                            generator_id: Some(gen_id),
-                            kind: SuspendedAsyncKind::Yield,
-                        });
-                        attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
-                        self.pop_roots(target_root);
-                        if popped.is_top || self.frames.len() <= base_depth {
-                            return Ok(JsValue::UNDEFINED);
+                        if op == OpCode::YieldStar {
+                            self.close_upvalues_from(reg_base);
+                            let popped = self.frames.pop().unwrap();
+                            let saved_regs = self.regs
+                                [popped.reg_base..popped.reg_base + popped.max_regs]
+                                .to_vec();
+                            self.regs.truncate(popped.reg_base);
+                            for &v in &saved_regs {
+                                self.heap.write_barrier(v);
+                            }
+                            let ex = self.heap.objects.get(gen_id.0).exotic;
+                            let (gen_realm, request) = {
+                                let ExoticData::Generator(gen) = self.heap.exotics.get_mut(ex)
+                                else {
+                                    return Err(VmError::TypeError(
+                                        "not an AsyncGenerator object".into(),
+                                    ));
+                                };
+                                gen.status = GeneratorStatus::SuspendedYield;
+                                gen.pc = popped.pc;
+                                gen.resume_reg = a;
+                                gen.resume_mode_reg = mode_reg;
+                                gen.regs = saved_regs;
+                                gen.this_val = popped.this_val;
+                                gen.upvalues = popped.upvalues;
+                                gen.raw_args = popped.raw_args;
+                                (gen.realm, gen.current_request.take())
+                            };
+                            if let Some(promise) = request {
+                                let promise_root = self.push_root(JsValue::from_object(promise));
+                                let iter_result = make_iter_result(self, gen_realm, yielded, false);
+                                let result_root = self.push_root(iter_result);
+                                let outcome = resolve_promise(self, promise, iter_result);
+                                self.pop_roots(result_root);
+                                self.pop_roots(promise_root);
+                                outcome?;
+                            }
+                            if popped.is_top || self.frames.len() <= base_depth {
+                                return Ok(JsValue::UNDEFINED);
+                            }
+                            self.regs[popped.ret_reg] = JsValue::UNDEFINED;
+                        } else {
+                            let target_p =
+                                try_vm!(realm, promise_resolve_value(self, realm, yielded));
+                            let target_root = self.push_root(JsValue::from_object(target_p));
+                            self.push_root(JsValue::from_object(gen_id));
+                            self.close_upvalues_from(reg_base);
+                            let popped = self.frames.pop().unwrap();
+                            let saved_regs = self.regs
+                                [popped.reg_base..popped.reg_base + popped.max_regs]
+                                .to_vec();
+                            self.regs.truncate(popped.reg_base);
+                            let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
+                                proto_id: popped.proto_id,
+                                func_val: popped.func_val,
+                                realm: popped.realm,
+                                pc: popped.pc,
+                                resume_reg: a,
+                                resume_mode_reg: mode_reg,
+                                regs: saved_regs,
+                                this_val: popped.this_val,
+                                upvalues: popped.upvalues,
+                                raw_args: popped.raw_args,
+                                promise: None,
+                                module_ns: popped.module_ns,
+                                generator_id: Some(gen_id),
+                                kind: SuspendedAsyncKind::Yield,
+                            });
+                            attach_reaction(
+                                self,
+                                target_p,
+                                PromiseReaction::ResumeAsync { frame_id },
+                            );
+                            self.pop_roots(target_root);
+                            if popped.is_top || self.frames.len() <= base_depth {
+                                return Ok(JsValue::UNDEFINED);
+                            }
+                            self.regs[popped.ret_reg] = JsValue::UNDEFINED;
                         }
-                        self.regs[popped.ret_reg] = JsValue::UNDEFINED;
                     } else {
                         self.close_upvalues_from(reg_base);
                         let popped = self.frames.pop().unwrap();
@@ -6458,6 +6658,58 @@ impl Runtime {
                         }
                         self.regs[popped.ret_reg] = yielded;
                     }
+                }
+                OpCode::SuspendGeneratorStart => {
+                    let frame = &self.frames[frame_idx];
+                    let proto_id = frame.proto_id;
+                    let func_val = frame.func_val;
+                    let realm = frame.realm;
+                    let pc = frame.pc;
+                    let reg_base = frame.reg_base;
+                    let max_regs = frame.max_regs;
+                    let this_val = frame.this_val;
+                    let upvalues = frame.upvalues.clone();
+                    let raw_args = frame.raw_args.clone();
+                    let saved_regs = self.regs[reg_base..reg_base + max_regs].to_vec();
+                    let (gen_proto, gen_is_async) = {
+                        let r = &self.realms[realm.0 as usize];
+                        if self.heap.protos[proto_id as usize].is_async {
+                            (r.async_generator_proto, true)
+                        } else {
+                            (r.generator_proto, false)
+                        }
+                    };
+                    let gen_obj = self.heap.alloc_object_with_exotic(
+                        Some(gen_proto),
+                        ExoticData::Generator(Box::new(GeneratorState {
+                            status: GeneratorStatus::SuspendedStart,
+                            proto_id,
+                            func_val,
+                            realm,
+                            is_async: gen_is_async,
+                            pc,
+                            resume_reg: 0,
+                            resume_mode_reg: None,
+                            regs: saved_regs,
+                            this_val,
+                            upvalues,
+                            raw_args,
+                            requests: std::collections::VecDeque::new(),
+                            current_request: None,
+                        })),
+                    );
+                    self.close_upvalues_from(reg_base);
+                    let popped = self.frames.pop().unwrap();
+                    self.regs.truncate(popped.reg_base);
+                    return Ok(JsValue::from_object(gen_obj));
+                }
+                OpCode::ThrowTypeError => {
+                    try_vm!(
+                        realm,
+                        Err(VmError::TypeError(
+                            "iterator does not have a throw method".into()
+                        ))
+                    );
                 }
                 OpCode::ImportAsync => {
                     try_vm!(realm, self.gc_safepoint());
@@ -7032,6 +7284,29 @@ impl Runtime {
             ));
         }
         Ok(iter)
+    }
+
+    pub(crate) fn create_async_from_sync_iterator(
+        &mut self,
+        realm: RealmId,
+        sync_iter: JsValue,
+    ) -> Result<JsValue, VmError> {
+        let next_fn = self.get_value_prop_with_getter_key(realm, sync_iter, AtomId::NEXT.into())?;
+        if !self.is_callable_value(next_fn) {
+            return Err(VmError::TypeError("iterator.next is not a function".into()));
+        }
+        let proto = self.realms[realm.0 as usize].async_from_sync_iterator_proto;
+        let root = self.push_root(sync_iter);
+        self.push_root(next_fn);
+        let obj = self.heap.alloc_object_with_exotic(
+            Some(proto),
+            ExoticData::AsyncFromSyncIterator {
+                iterator: sync_iter,
+                next_method: next_fn,
+            },
+        );
+        self.pop_roots(root);
+        Ok(JsValue::from_object(obj))
     }
 
     /// Calls `iterator.next()` and validates the synchronous result object,
@@ -8546,6 +8821,7 @@ impl Runtime {
                         return crate::builtins::date::format_date_string(*ms);
                     }
                     ExoticData::Promise(_) => return "[object Promise]".into(),
+                    ExoticData::AsyncFromSyncIterator { .. } => return "[object Object]".into(),
                     ExoticData::Generator(gen) => {
                         return if gen.is_async {
                             "[object AsyncGenerator]".into()

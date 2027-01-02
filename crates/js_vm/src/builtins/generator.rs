@@ -196,3 +196,235 @@ pub fn set_generator_completed(rt: &mut Runtime, gen_id: ObjectId) {
         }
     }
 }
+
+fn require_async_from_sync(this: JsValue, rt: &Runtime) -> Result<(JsValue, JsValue), VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(
+            "Method called on incompatible receiver".into(),
+        ));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::AsyncFromSyncIterator {
+            iterator,
+            next_method,
+        } = rt.heap.exotics.get(ex)
+        {
+            return Ok((*iterator, *next_method));
+        }
+    }
+    Err(VmError::TypeError(
+        "Method called on incompatible receiver".into(),
+    ))
+}
+
+fn reject_with_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    promise: ObjectId,
+    err: VmError,
+) -> Result<JsValue, VmError> {
+    let promise_val = JsValue::from_object(promise);
+    let root = rt.push_root(promise_val);
+    let outcome = match rt.vm_error_to_thrown_public(realm, err) {
+        Ok(reason) => {
+            let reason_root = rt.push_root(reason);
+            reject_promise(rt, promise, reason);
+            rt.pop_roots(reason_root);
+            Ok(promise_val)
+        }
+        Err(uncatchable) => Err(uncatchable),
+    };
+    rt.pop_roots(root);
+    outcome
+}
+
+fn async_from_sync_continuation(
+    rt: &mut Runtime,
+    realm: RealmId,
+    iterator: JsValue,
+    result: JsValue,
+    close_on_rejection: bool,
+) -> Result<JsValue, VmError> {
+    let out = alloc_promise(rt, realm);
+    let out_val = JsValue::from_object(out);
+    let root = rt.push_root(out_val);
+    rt.push_root(iterator);
+    rt.push_root(result);
+    let outcome = (|| -> Result<JsValue, VmError> {
+        let done_val = match rt.get_value_prop_with_getter_key(realm, result, AtomId::DONE.into()) {
+            Ok(v) => v,
+            Err(err) => return reject_with_error(rt, realm, out, err),
+        };
+        let done = rt.is_truthy(done_val);
+        let value = match rt.get_value_prop_with_getter_key(realm, result, AtomId::VALUE.into()) {
+            Ok(v) => v,
+            Err(err) => return reject_with_error(rt, realm, out, err),
+        };
+        let value_p = match promise_resolve_value(rt, realm, value) {
+            Ok(p) => p,
+            Err(err @ (VmError::Interrupted | VmError::OutOfMemory)) => return Err(err),
+            Err(err) => return reject_with_error(rt, realm, out, err),
+        };
+        let value_val = JsValue::from_object(value_p);
+        rt.push_root(value_val);
+        let fulfill_fn = rt
+            .heap
+            .register_native_kind(AtomId::EMPTY, NativeKind::AsyncFromSyncOnFulfill { done });
+        let fulfill_val = JsValue::from_native_fn(fulfill_fn);
+        rt.push_root(fulfill_val);
+        let reject_val = if !done && close_on_rejection {
+            let reject_fn = rt.heap.register_native_kind(
+                AtomId::EMPTY,
+                NativeKind::AsyncFromSyncOnReject {
+                    iterator,
+                    close: true,
+                },
+            );
+            let reject_val = JsValue::from_native_fn(reject_fn);
+            rt.push_root(reject_val);
+            reject_val
+        } else {
+            JsValue::UNDEFINED
+        };
+        attach_reaction(
+            rt,
+            value_p,
+            PromiseReaction::Callback {
+                on_fulfill: fulfill_val,
+                on_reject: reject_val,
+                target: Some(out),
+            },
+        );
+        Ok(out_val)
+    })();
+    rt.pop_roots(root);
+    outcome
+}
+
+fn async_from_sync_next(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (iterator, next_method) = require_async_from_sync(this, rt)?;
+    let call_args: &[JsValue] = if args.is_empty() { &[] } else { &args[..1] };
+    let result = match rt.call_value(realm, next_method, iterator, call_args) {
+        Ok(v) => v,
+        Err(err) => {
+            let out = alloc_promise(rt, realm);
+            return reject_with_error(rt, realm, out, err);
+        }
+    };
+    if !Runtime::is_object_like(result) {
+        let out = alloc_promise(rt, realm);
+        return reject_with_error(
+            rt,
+            realm,
+            out,
+            VmError::TypeError("iterator result is not an object".into()),
+        );
+    }
+    async_from_sync_continuation(rt, realm, iterator, result, true)
+}
+
+fn async_from_sync_return(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (iterator, _) = require_async_from_sync(this, rt)?;
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let return_method =
+        match rt.get_value_prop_with_getter_key(realm, iterator, AtomId::RETURN.into()) {
+            Ok(v) => v,
+            Err(err) => {
+                let out = alloc_promise(rt, realm);
+                return reject_with_error(rt, realm, out, err);
+            }
+        };
+    if return_method.is_nullish() {
+        let out = alloc_promise(rt, realm);
+        let out_val = JsValue::from_object(out);
+        let out_root = rt.push_root(out_val);
+        let result = make_iter_result(rt, realm, value, true);
+        let root = rt.push_root(result);
+        let outcome = resolve_promise(rt, out, result);
+        rt.pop_roots(root);
+        rt.pop_roots(out_root);
+        outcome?;
+        return Ok(out_val);
+    }
+    let call_args: &[JsValue] = if args.is_empty() { &[] } else { &args[..1] };
+    let result = match rt.call_value(realm, return_method, iterator, call_args) {
+        Ok(v) => v,
+        Err(err) => {
+            let out = alloc_promise(rt, realm);
+            return reject_with_error(rt, realm, out, err);
+        }
+    };
+    if !Runtime::is_object_like(result) {
+        let out = alloc_promise(rt, realm);
+        return reject_with_error(
+            rt,
+            realm,
+            out,
+            VmError::TypeError("iterator result is not an object".into()),
+        );
+    }
+    async_from_sync_continuation(rt, realm, iterator, result, false)
+}
+
+fn async_from_sync_throw(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (iterator, _) = require_async_from_sync(this, rt)?;
+    let throw_method =
+        match rt.get_value_prop_with_getter_key(realm, iterator, AtomId::THROW.into()) {
+            Ok(v) => v,
+            Err(err) => {
+                let out = alloc_promise(rt, realm);
+                return reject_with_error(rt, realm, out, err);
+            }
+        };
+    if throw_method.is_nullish() {
+        let out = alloc_promise(rt, realm);
+        let out_val = JsValue::from_object(out);
+        let out_root = rt.push_root(out_val);
+        let close_result = rt.close_iterator(realm, iterator);
+        let outcome = match close_result {
+            Err(err) => reject_with_error(rt, realm, out, err),
+            Ok(()) => reject_with_error(
+                rt,
+                realm,
+                out,
+                VmError::TypeError("iterator does not have a throw method".into()),
+            ),
+        };
+        rt.pop_roots(out_root);
+        return outcome;
+    }
+    let call_args: &[JsValue] = if args.is_empty() { &[] } else { &args[..1] };
+    let result = match rt.call_value(realm, throw_method, iterator, call_args) {
+        Ok(v) => v,
+        Err(err) => {
+            let out = alloc_promise(rt, realm);
+            return reject_with_error(rt, realm, out, err);
+        }
+    };
+    if !Runtime::is_object_like(result) {
+        let out = alloc_promise(rt, realm);
+        return reject_with_error(
+            rt,
+            realm,
+            out,
+            VmError::TypeError("iterator result is not an object".into()),
+        );
+    }
+    async_from_sync_continuation(rt, realm, iterator, result, true)
+}

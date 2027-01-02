@@ -788,7 +788,7 @@ impl FnCompiler {
         Ok(slot)
     }
 
-    fn declare_param_local(&mut self, name: AtomId, span: Span) -> Result<u8, CompileError> {
+    fn declare_param_tdz_local(&mut self, name: AtomId, span: Span) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
         for local in self.locals.iter().rev() {
             if local.scope_depth < depth {
@@ -2294,8 +2294,12 @@ impl FnCompiler {
         let rest_param = data.params.iter().find(|p| p.is_rest);
 
         let result = (|| -> Result<(), CompileError> {
-            // Apply defaults and destructure non-ident parameters.
-            for &(p, reg) in &param_regs {
+            for (p, &reg) in data
+                .params
+                .iter()
+                .filter(|p| !p.is_rest)
+                .zip(&incoming_regs)
+            {
                 if let Some(def_expr) = p.default {
                     let skip = child.emit_jump(OpCode::JumpIfNotUndef, reg);
                     child.compile_expr(def_expr, reg, arena, builder)?;
@@ -2655,7 +2659,63 @@ impl FnCompiler {
             ));
             return Ok(());
         }
-        self.finally_stack = saved_stack;
+        let saved = self.next_reg;
+        let method_reg = self.alloc_temp(span)?;
+        let result_reg = self.alloc_temp(span)?;
+        let call_base = self.alloc_temp_block(2, span)?;
+        let handler_index = if suppress_errors {
+            let catch_reg = self.alloc_temp(span)?;
+            let scope_close_reg = if self.next_spill_slot > 256 {
+                self.next_spill_slot
+            } else {
+                u16::from(self.next_reg)
+            };
+            let try_start = self.code.len() as u32;
+            let idx = self.exception_handlers.len();
+            self.exception_handlers.push(ExceptionHandler {
+                try_start,
+                try_end: try_start,
+                handler_pc: 0,
+                exception_reg: catch_reg,
+                scope_close_reg,
+                is_finally: false,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let return_const = self.add_const(Constant::Atom(AtomId::RETURN), span)?;
+        let return_ic = self.alloc_ic_slot(span)?;
+        self.emit(Instruction::abc(
+            OpCode::GetProp,
+            method_reg,
+            info.iter_reg,
+            0,
+        ));
+        self.emit(Instruction::prop_extra(return_const, return_ic));
+        let skip_null = self.emit_jump(OpCode::JumpIfNullish, method_reg);
+        self.emit(Instruction::abc(OpCode::Move, call_base, info.iter_reg, 0));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 1, method_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::CallMethod,
+            result_reg,
+            call_base + 1,
+            0,
+        ));
+        self.emit(Instruction::abc(OpCode::Await, result_reg, result_reg, 0));
+        self.emit(Instruction::abc(OpCode::RequireObject, result_reg, 0, 0));
+        let after_skip = self.code.len();
+        self.patch_jump(skip_null, after_skip, span)?;
+        if let Some(idx) = handler_index {
+            let try_end = self.code.len() as u32;
+            let jmp_over = self.emit_jump(OpCode::Jump, 0);
+            let handler_pc = self.code.len() as u32;
+            let after_handler = self.code.len();
+            self.patch_jump(jmp_over, after_handler, span)?;
+            self.exception_handlers[idx].try_end = try_end;
+            self.exception_handlers[idx].handler_pc = handler_pc;
+        }
+        self.next_reg = saved;
         Ok(())
     }
 
@@ -2702,7 +2762,243 @@ impl FnCompiler {
                 }
             }
         }
-        self.finally_stack = saved_stack;
+        if target_loop.is_none() {
+            for i in (0..full.len()).rev() {
+                if full[i].1 == 0 {
+                    actions.push(Action::Finally(i));
+                }
+            }
+        }
+        let mut result = Ok(());
+        for action in actions {
+            match action {
+                Action::Finally(i) => {
+                    self.finally_stack = full[..i].to_vec();
+                    let saved = self.next_reg;
+                    result = self.compile_stmt(full[i].0, arena, builder, is_script);
+                    self.next_reg = saved;
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                Action::CloseLoop(level) => {
+                    if let Some(info) = self.loops[level].iterator_close {
+                        self.emit(Instruction::abx(OpCode::LoadBool, info.closed_reg, 1));
+                        result = self.emit_iterator_close(info, false, span);
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.finally_stack = full;
+        result
+    }
+
+    fn compile_yield_delegate(
+        &mut self,
+        arg: Option<ExprId>,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let saved = self.next_reg;
+        let is_async_gen = self.is_async && self.is_generator;
+        let obj_reg = self.alloc_temp(span)?;
+        let iter_reg = self.alloc_temp(span)?;
+        let next_method_reg = self.alloc_temp(span)?;
+        let mode_reg = self.alloc_temp(span)?;
+        let arg_reg = self.alloc_temp(span)?;
+        let res_reg = self.alloc_temp(span)?;
+        let done_reg = self.alloc_temp(span)?;
+        let val_reg = self.alloc_temp(span)?;
+        let cond_reg = self.alloc_temp(span)?;
+        let tmp_reg = self.alloc_temp(span)?;
+        let method_reg = self.alloc_temp(span)?;
+        let call_base = self.alloc_temp_block(3, span)?;
+
+        if let Some(expr_id) = arg {
+            self.compile_expr(expr_id, obj_reg, arena, builder)?;
+        } else {
+            self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
+        }
+        let get_iter_op = if is_async_gen {
+            OpCode::GetAsyncIterator
+        } else {
+            OpCode::GetIterator
+        };
+        self.emit(Instruction::abc(get_iter_op, iter_reg, obj_reg, 0));
+        let next_const = self.add_const(Constant::Atom(AtomId::NEXT), span)?;
+        let next_ic = self.alloc_ic_slot(span)?;
+        self.emit(Instruction::abc(
+            OpCode::GetProp,
+            next_method_reg,
+            iter_reg,
+            0,
+        ));
+        self.emit(Instruction::prop_extra(next_const, next_ic));
+        self.emit(Instruction::asbx(OpCode::LoadSmi, mode_reg, 0));
+        self.emit(Instruction::abx(OpCode::LoadUndefined, arg_reg, 0));
+        let done_const = self.add_const(Constant::Atom(AtomId::DONE), span)?;
+        let done_ic = self.alloc_ic_slot(span)?;
+        let value_const = self.add_const(Constant::Atom(AtomId::VALUE), span)?;
+        let value_ic = self.alloc_ic_slot(span)?;
+
+        let loop_start = self.code.len();
+        // mode == 0: next branch
+        self.emit(Instruction::asbx(OpCode::LoadSmi, tmp_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::StrictEq,
+            cond_reg,
+            mode_reg,
+            tmp_reg,
+        ));
+        let jmp_not_next = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+        self.emit(Instruction::abc(OpCode::Move, call_base, iter_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::Move,
+            call_base + 1,
+            next_method_reg,
+            0,
+        ));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 2, arg_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::CallMethod,
+            res_reg,
+            call_base + 1,
+            1,
+        ));
+        if is_async_gen {
+            self.emit(Instruction::abc(OpCode::Await, res_reg, res_reg, 0));
+        }
+        self.emit(Instruction::abc(OpCode::RequireObject, res_reg, 0, 0));
+        self.emit(Instruction::abc(OpCode::GetProp, done_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(done_const, done_ic));
+        self.emit(Instruction::abc(OpCode::GetProp, val_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(value_const, value_ic));
+        let jmp_next_done = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+        self.emit(Instruction::abc(
+            OpCode::YieldStar,
+            arg_reg,
+            val_reg,
+            mode_reg,
+        ));
+        let jmp_back_next = self.emit_jump(OpCode::Jump, 0);
+        self.patch_jump(jmp_back_next, loop_start, span)?;
+
+        // mode == 1: throw branch
+        let throw_label = self.code.len();
+        self.patch_jump(jmp_not_next, throw_label, span)?;
+        self.emit(Instruction::asbx(OpCode::LoadSmi, tmp_reg, 1));
+        self.emit(Instruction::abc(
+            OpCode::StrictEq,
+            cond_reg,
+            mode_reg,
+            tmp_reg,
+        ));
+        let jmp_not_throw = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+        let throw_const = self.add_const(Constant::Atom(AtomId::THROW), span)?;
+        let throw_ic = self.alloc_ic_slot(span)?;
+        self.emit(Instruction::abc(OpCode::GetProp, method_reg, iter_reg, 0));
+        self.emit(Instruction::prop_extra(throw_const, throw_ic));
+        let jmp_missing_throw = self.emit_jump(OpCode::JumpIfNullish, method_reg);
+        self.emit(Instruction::abc(OpCode::Move, call_base, iter_reg, 0));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 1, method_reg, 0));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 2, arg_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::CallMethod,
+            res_reg,
+            call_base + 1,
+            1,
+        ));
+        if is_async_gen {
+            self.emit(Instruction::abc(OpCode::Await, res_reg, res_reg, 0));
+        }
+        self.emit(Instruction::abc(OpCode::RequireObject, res_reg, 0, 0));
+        self.emit(Instruction::abc(OpCode::GetProp, done_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(done_const, done_ic));
+        self.emit(Instruction::abc(OpCode::GetProp, val_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(value_const, value_ic));
+        let jmp_throw_done = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+        self.emit(Instruction::abc(
+            OpCode::YieldStar,
+            arg_reg,
+            val_reg,
+            mode_reg,
+        ));
+        let jmp_back_throw = self.emit_jump(OpCode::Jump, 0);
+        self.patch_jump(jmp_back_throw, loop_start, span)?;
+
+        let throw_missing_label = self.code.len();
+        self.patch_jump(jmp_missing_throw, throw_missing_label, span)?;
+        self.emit_iterator_close(
+            IterCloseInfo {
+                iter_reg,
+                closed_reg: 0,
+                is_async: is_async_gen,
+            },
+            false,
+            span,
+        )?;
+        self.emit(Instruction::abx(OpCode::ThrowTypeError, 0, 0));
+
+        // mode == 2: return branch
+        let return_label = self.code.len();
+        self.patch_jump(jmp_not_throw, return_label, span)?;
+        let return_const = self.add_const(Constant::Atom(AtomId::RETURN), span)?;
+        let return_ic = self.alloc_ic_slot(span)?;
+        self.emit(Instruction::abc(OpCode::GetProp, method_reg, iter_reg, 0));
+        self.emit(Instruction::prop_extra(return_const, return_ic));
+        let jmp_missing_return = self.emit_jump(OpCode::JumpIfNullish, method_reg);
+        self.emit(Instruction::abc(OpCode::Move, call_base, iter_reg, 0));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 1, method_reg, 0));
+        self.emit(Instruction::abc(OpCode::Move, call_base + 2, arg_reg, 0));
+        self.emit(Instruction::abc(
+            OpCode::CallMethod,
+            res_reg,
+            call_base + 1,
+            1,
+        ));
+        if is_async_gen {
+            self.emit(Instruction::abc(OpCode::Await, res_reg, res_reg, 0));
+        }
+        self.emit(Instruction::abc(OpCode::RequireObject, res_reg, 0, 0));
+        self.emit(Instruction::abc(OpCode::GetProp, done_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(done_const, done_ic));
+        self.emit(Instruction::abc(OpCode::GetProp, val_reg, res_reg, 0));
+        self.emit(Instruction::prop_extra(value_const, value_ic));
+        let jmp_return_done = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+        self.emit(Instruction::abc(
+            OpCode::YieldStar,
+            arg_reg,
+            val_reg,
+            mode_reg,
+        ));
+        let jmp_back_return = self.emit_jump(OpCode::Jump, 0);
+        self.patch_jump(jmp_back_return, loop_start, span)?;
+
+        let return_missing_label = self.code.len();
+        self.patch_jump(jmp_missing_return, return_missing_label, span)?;
+        if is_async_gen {
+            self.emit(Instruction::abc(OpCode::Await, arg_reg, arg_reg, 0));
+        }
+        self.emit_abrupt_exit(None, false, span, arena, builder, false)?;
+        self.emit(Instruction::abx(OpCode::Return, arg_reg, 0));
+
+        let return_done_label = self.code.len();
+        self.patch_jump(jmp_return_done, return_done_label, span)?;
+        self.emit_abrupt_exit(None, false, span, arena, builder, false)?;
+        self.emit(Instruction::abx(OpCode::Return, val_reg, 0));
+
+        let result_done_label = self.code.len();
+        self.patch_jump(jmp_next_done, result_done_label, span)?;
+        self.patch_jump(jmp_throw_done, result_done_label, span)?;
+        if dst != val_reg {
+            self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+        }
+        self.next_reg = saved;
         Ok(())
     }
 
@@ -3504,7 +3800,7 @@ impl FnCompiler {
                 } else {
                     self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
                 }
-                self.emit_active_finallies(arena, builder, is_script)?;
+                self.emit_abrupt_exit(None, false, stmt.span, arena, builder, is_script)?;
                 self.emit(Instruction::abx(OpCode::Return, dst, 0));
                 self.next_reg = saved;
                 Ok(())
@@ -3558,7 +3854,7 @@ impl FnCompiler {
                     });
                 };
                 let depth = self.loops[idx].scope_depth;
-                self.emit_finallies_above_loop(idx, arena, builder, is_script)?;
+                self.emit_abrupt_exit(Some(idx), true, stmt.span, arena, builder, is_script)?;
                 self.emit_close_to_depth(depth);
                 let jmp = self.emit_jump(OpCode::Jump, 0);
                 self.loops[idx].break_jumps.push(jmp);
@@ -3579,7 +3875,7 @@ impl FnCompiler {
                     });
                 };
                 let depth = self.loops[idx].scope_depth;
-                self.emit_finallies_above_loop(idx, arena, builder, is_script)?;
+                self.emit_abrupt_exit(Some(idx), false, stmt.span, arena, builder, is_script)?;
                 self.emit_close_to_depth(depth);
                 let jmp = self.emit_jump(OpCode::Jump, 0);
                 self.loops[idx].continue_jumps.push(jmp);
