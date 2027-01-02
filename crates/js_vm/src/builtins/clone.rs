@@ -551,6 +551,11 @@ fn clone_value(
                     return Ok(new_val);
                 }
                 ExoticData::Map(m) => {
+                    rt.ensure_heap_bytes(
+                        m.entries
+                            .len()
+                            .saturating_mul(Runtime::MAP_ENTRY_HEAP_BYTES),
+                    )?;
                     let proto = rt.realms[realm.0 as usize].map_proto;
                     let new_obj = rt.heap.alloc_object_with_exotic(
                         Some(proto),
@@ -574,6 +579,9 @@ fn clone_value(
                     return Ok(new_val);
                 }
                 ExoticData::Set(s) => {
+                    rt.ensure_heap_bytes(
+                        s.values.len().saturating_mul(Runtime::SET_ENTRY_HEAP_BYTES),
+                    )?;
                     let proto = rt.realms[realm.0 as usize].set_proto;
                     let new_obj = rt.heap.alloc_object_with_exotic(
                         Some(proto),

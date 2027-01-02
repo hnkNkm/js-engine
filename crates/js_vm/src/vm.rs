@@ -372,6 +372,9 @@ impl Runtime {
         self.in_rejection_tracker = false;
     }
 
+    pub(crate) const MAP_ENTRY_HEAP_BYTES: usize = std::mem::size_of::<(JsValue, JsValue)>() + 32;
+    pub(crate) const SET_ENTRY_HEAP_BYTES: usize = std::mem::size_of::<JsValue>() + 24;
+
     pub fn approx_heap_bytes(&self) -> usize {
         let mut total = 0usize;
         total = total.saturating_add(self.heap.objects.live_count().saturating_mul(64));
@@ -419,6 +422,25 @@ impl Runtime {
         }
         for id in self.heap.bigints.iter_live_ids() {
             total = total.saturating_add(self.heap.bigints.get(id).heap_bytes());
+        }
+        for id in self.heap.exotics.iter_live_ids() {
+            match self.heap.exotics.get(id) {
+                ExoticData::Map(map) => {
+                    total = total.saturating_add(
+                        map.entries
+                            .capacity()
+                            .saturating_mul(Self::MAP_ENTRY_HEAP_BYTES),
+                    );
+                }
+                ExoticData::Set(set) => {
+                    total = total.saturating_add(
+                        set.values
+                            .capacity()
+                            .saturating_mul(Self::SET_ENTRY_HEAP_BYTES),
+                    );
+                }
+                _ => {}
+            }
         }
         total = total.saturating_add(self.heap.protos.len().saturating_mul(128));
         total = total.saturating_add(self.heap.shapes.shape_count().saturating_mul(64));
@@ -3305,7 +3327,46 @@ impl Runtime {
         let is_array_ctor = entry.is_constructor
             && entry.name == AtomId::ARRAY
             && matches!(&kind, NativeKind::Plain(_));
+        let collection_extra = if !is_construct && self.heap.max_heap_bytes.is_some() {
+            if let Some(obj_id) = this_val.as_object() {
+                let ex = self.heap.objects.get(obj_id.0).exotic;
+                if ex != ObjectRecord::NO_EXOTIC {
+                    let method_name = self.atoms.get(entry.name);
+                    match self.heap.exotics.get(ex) {
+                        ExoticData::Map(map) if method_name == "set" => {
+                            let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                            if map.entries.iter().any(|(k, _)| self.strict_eq(*k, key)) {
+                                None
+                            } else {
+                                Some(Self::MAP_ENTRY_HEAP_BYTES)
+                            }
+                        }
+                        ExoticData::Set(set) if method_name == "add" => {
+                            let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                            if set.values.iter().any(|v| self.strict_eq(*v, value)) {
+                                None
+                            } else {
+                                Some(Self::SET_ENTRY_HEAP_BYTES)
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let root = self.push_root(JsValue::from_native_fn(nf_id));
+        if let Some(extra) = collection_extra {
+            if let Err(err) = self.ensure_heap_bytes(extra) {
+                self.pop_roots(root);
+                return Err(err);
+            }
+        }
         let previous_construct = self.native_call_is_construct;
         self.native_call_is_construct = is_construct;
         let result = if is_string_ctor {
@@ -3326,6 +3387,18 @@ impl Runtime {
             } else {
                 out
             }
+        };
+        let result = match result {
+            Ok(value) if self.heap.max_heap_bytes.is_some() => {
+                let value_root = self.push_root(value);
+                let check = self.ensure_heap_bytes(0);
+                self.pop_roots(value_root);
+                match check {
+                    Ok(()) => Ok(value),
+                    Err(err) => Err(err),
+                }
+            }
+            other => other,
         };
         self.native_call_is_construct = previous_construct;
         self.pop_roots(root);
