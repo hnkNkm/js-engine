@@ -346,6 +346,18 @@ pub enum NativeKind {
         iterator: JsValue,
         close: bool,
     },
+    EvalBindingGet {
+        uv: UpvalueId,
+        is_cell: bool,
+        name: AtomId,
+    },
+    EvalBindingSet {
+        uv: UpvalueId,
+        is_cell: bool,
+        is_const: bool,
+        is_function_name: bool,
+        name: AtomId,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -545,6 +557,7 @@ pub struct NativeFunctionEntry {
     pub kind: NativeKind,
     pub backing_object: Option<ObjectId>,
     pub is_constructor: bool,
+    pub is_eval: bool,
     pub length: u8,
     pub name_deleted: bool,
     pub length_deleted: bool,
@@ -654,6 +667,7 @@ impl NativeFnTable {
                 entry.kind = NativeKind::Plain(collected_native_fn);
                 entry.backing_object = None;
                 entry.is_constructor = false;
+                entry.is_eval = false;
                 self.free_list.push(idx as u32);
                 self.live_count -= 1;
             } else {
@@ -677,6 +691,7 @@ static DEAD_NATIVE_FN_ENTRY: NativeFunctionEntry = NativeFunctionEntry {
     kind: NativeKind::Plain(collected_native_fn),
     backing_object: None,
     is_constructor: false,
+    is_eval: false,
     length: 0,
     name_deleted: false,
     length_deleted: false,
@@ -968,6 +983,7 @@ impl Heap {
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: false,
+            is_eval: false,
             length: 0,
             name_deleted: false,
             length_deleted: false,
@@ -982,6 +998,7 @@ impl Heap {
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: true,
+            is_eval: false,
             length: 0,
             name_deleted: false,
             length_deleted: false,
@@ -1016,12 +1033,19 @@ impl Heap {
             kind,
             backing_object: None,
             is_constructor,
+            is_eval: false,
             length: 0,
             name_deleted: false,
             length_deleted: false,
             live: false,
             color: MarkColor::White,
         })
+    }
+
+    pub fn mark_native_fn_is_eval(&mut self, id: NativeFnId) {
+        if let Some(entry) = self.native_fn_mut(id) {
+            entry.is_eval = true;
+        }
     }
 
     pub fn set_native_fn_length(&mut self, id: NativeFnId, length: u8) {

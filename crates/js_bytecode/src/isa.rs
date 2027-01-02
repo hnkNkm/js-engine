@@ -128,6 +128,10 @@ pub enum OpCode {
     WithSetBindingValue = 116,
     SetHomeObject = 117,
     ToPropertyKey = 118,
+    CallEval = 119,
+    CallEvalSpread = 120,
+    CallEvalMethod = 121,
+    CallEvalMethodSpread = 122,
 }
 
 impl OpCode {
@@ -253,6 +257,10 @@ impl OpCode {
             116 => Self::WithSetBindingValue,
             117 => Self::SetHomeObject,
             118 => Self::ToPropertyKey,
+            119 => Self::CallEval,
+            120 => Self::CallEvalSpread,
+            121 => Self::CallEvalMethod,
+            122 => Self::CallEvalMethodSpread,
             _ => return None,
         })
     }
@@ -336,6 +344,10 @@ impl OpCode {
             Self::CallSpread => "CALL_SPREAD",
             Self::CallMethodSpread => "CALL_METHOD_SPREAD",
             Self::ConstructSpread => "CONSTRUCT_SPREAD",
+            Self::CallEval => "CALL_EVAL",
+            Self::CallEvalSpread => "CALL_EVAL_SPREAD",
+            Self::CallEvalMethod => "CALL_EVAL_METHOD",
+            Self::CallEvalMethodSpread => "CALL_EVAL_METHOD_SPREAD",
             Self::Return => "RETURN",
             Self::NewRegExp => "NEW_REGEXP",
             Self::ImportModule => "IMPORT_MODULE",
@@ -543,10 +555,14 @@ mod tests {
         assert_eq!(OpCode::from_u8(116), Some(OpCode::WithSetBindingValue));
         assert_eq!(OpCode::from_u8(117), Some(OpCode::SetHomeObject));
         assert_eq!(OpCode::from_u8(118), Some(OpCode::ToPropertyKey));
-        assert_eq!(OpCode::from_u8(119), None);
+        assert_eq!(OpCode::from_u8(119), Some(OpCode::CallEval));
+        assert_eq!(OpCode::from_u8(120), Some(OpCode::CallEvalSpread));
+        assert_eq!(OpCode::from_u8(121), Some(OpCode::CallEvalMethod));
+        assert_eq!(OpCode::from_u8(122), Some(OpCode::CallEvalMethodSpread));
+        assert_eq!(OpCode::from_u8(123), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=118u8 {
+        for v in 0..=122u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());

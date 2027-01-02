@@ -7,7 +7,10 @@ use js_syntax::{
     PropKeyKind, PropKind, StmtId, StmtKind, UnaryOp, UpdateOp, VarKind,
 };
 
-use crate::chunk::{BytecodeChunk, Constant, ExceptionHandler, FunctionProto, UpvalueDesc};
+use crate::chunk::{
+    BytecodeChunk, Constant, EvalBinding, EvalSite, EvalSource, EvalWithSource, ExceptionHandler,
+    FunctionProto, UpvalueDesc,
+};
 use crate::isa::{Instruction, OpCode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,65 @@ pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeCh
     ctx.last_script_value_reg = Some(script_result_reg);
 
     ctx.hoist_statements(&program.body, arena, &mut builder, true)?;
+    for &stmt_id in &program.body {
+        ctx.compile_stmt(stmt_id, arena, &mut builder, true)?;
+    }
+
+    ctx.emit(Instruction::abx(OpCode::Return, script_result_reg, 0));
+
+    let proto = ctx.finish();
+    let entry_proto = builder.push_proto(proto);
+    Ok(BytecodeChunk {
+        protos: builder.protos,
+        entry_proto,
+    })
+}
+
+/// Compiles the source of a direct `eval` call. `outer_scopes` describes the
+/// synthetic outer environment scopes supplied by the caller frame (synthetic
+/// lexical-env objects and captured `with` objects, outermost first); each
+/// boolean records whether that scope contributes a `with`-style receiver for
+/// call expressions.
+pub fn compile_eval_program(
+    program: &Program,
+    arena: &AstArena,
+    outer_scopes: &[bool],
+) -> Result<BytecodeChunk, CompileError> {
+    let mut builder = ChunkBuilder { protos: Vec::new() };
+    let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
+    ctx.is_script = true;
+    ctx.is_eval = true;
+    ctx.is_strict = program.is_strict;
+    for &callable in outer_scopes {
+        let slot = ctx.alloc_local_slot(Span::DUMMY)?;
+        ctx.eval_scope_slots.push(slot);
+        ctx.push_local(Local {
+            name: AtomId::EMPTY,
+            slot,
+            scope_depth: 0,
+            is_const: false,
+            is_function_name: false,
+            is_lexical: false,
+            is_param: false,
+            with_level: 0,
+            is_captured: false,
+            is_cell: false,
+        });
+        ctx.with_scopes.push(WithScope {
+            source: WithSource::Local(slot),
+            callable,
+        });
+    }
+
+    let script_result_reg = ctx.alloc_reg(Span::DUMMY)?;
+    ctx.emit(Instruction::abx(
+        OpCode::LoadUndefined,
+        script_result_reg,
+        0,
+    ));
+    ctx.last_script_value_reg = Some(script_result_reg);
+
+    ctx.hoist_statements(&program.body, arena, &mut builder, false)?;
     for &stmt_id in &program.body {
         ctx.compile_stmt(stmt_id, arena, &mut builder, true)?;
     }
@@ -109,6 +171,8 @@ struct Local {
     scope_depth: u32,
     is_const: bool,
     is_function_name: bool,
+    is_lexical: bool,
+    is_param: bool,
     /// Number of active with environments when this binding was created.
     with_level: usize,
     is_captured: bool,
@@ -143,6 +207,7 @@ enum WithSource {
 #[derive(Clone, Copy, Debug)]
 struct WithScope {
     source: WithSource,
+    callable: bool,
 }
 
 struct WithResolution {
@@ -191,6 +256,8 @@ struct FnCompiler {
     new_target_is_undefined: bool,
     is_script: bool,
     is_module: bool,
+    is_eval: bool,
+    in_params: bool,
     arguments_slot: Option<u16>,
     arguments_init_pc: Option<usize>,
     arguments_used: bool,
@@ -221,6 +288,8 @@ struct FnCompiler {
     finally_stack: Vec<FinallyCtx>,
     enclosing: Option<Box<FnCompiler>>,
     last_script_value_reg: Option<u8>,
+    eval_sites: Vec<EvalSite>,
+    eval_scope_slots: Vec<u16>,
     depth: usize,
     call_depth: usize,
 }
@@ -233,6 +302,7 @@ struct ArrayCompileSnapshot {
     nested_len: usize,
     upvalues_len: usize,
     protos_len: usize,
+    eval_sites_len: usize,
     next_reg: u8,
     max_regs: u8,
     next_spill_slot: u16,
@@ -307,6 +377,7 @@ struct PendingCall {
     mem_opt: bool,
     opt_jmp: Option<usize>,
     call_opt: Option<usize>,
+    eval_site: Option<u16>,
 }
 
 struct PendingNew {
@@ -504,6 +575,30 @@ fn collect_hoisted_var_names(stmt_id: StmtId, arena: &AstArena, out: &mut Vec<(A
     }
 }
 
+/// Collects the `var`-declared names (including hoisted `var` declarations in
+/// nested blocks and top-level function declarations) of an eval script.
+pub fn eval_var_declared_names(program: &Program, arena: &AstArena) -> Vec<AtomId> {
+    let mut raw = Vec::new();
+    for &stmt_id in &program.body {
+        let stmt = arena.stmt(stmt_id);
+        match &stmt.kind {
+            StmtKind::FunctionDecl(data) => {
+                if let Some(name) = data.name {
+                    raw.push((name, stmt.span));
+                }
+            }
+            _ => collect_hoisted_var_names(stmt_id, arena, &mut raw),
+        }
+    }
+    let mut names = Vec::new();
+    for (name, _) in raw {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn push_script_lexical(
     lexicals: &mut Vec<(AtomId, bool, Span)>,
     name: AtomId,
@@ -543,6 +638,8 @@ impl FnCompiler {
             new_target_is_undefined: false,
             is_script: false,
             is_module: false,
+            is_eval: false,
+            in_params: false,
             arguments_slot: None,
             arguments_init_pc: None,
             arguments_used: false,
@@ -570,6 +667,8 @@ impl FnCompiler {
             finally_stack: Vec::new(),
             enclosing: enclosing.map(Box::new),
             last_script_value_reg: None,
+            eval_sites: Vec::new(),
+            eval_scope_slots: Vec::new(),
             depth: 0,
             call_depth: 0,
         }
@@ -614,6 +713,7 @@ impl FnCompiler {
             nested_len: self.nested_protos.len(),
             upvalues_len: self.upvalues.len(),
             protos_len: builder.protos.len(),
+            eval_sites_len: self.eval_sites.len(),
             next_reg: self.next_reg,
             max_regs: self.max_regs,
             next_spill_slot: self.next_spill_slot,
@@ -638,6 +738,7 @@ impl FnCompiler {
         self.upvalues.truncate(snapshot.upvalues_len);
         self.upvalue_with_levels.truncate(snapshot.upvalues_len);
         builder.protos.truncate(snapshot.protos_len);
+        self.eval_sites.truncate(snapshot.eval_sites_len);
         self.next_reg = snapshot.next_reg;
         self.max_regs = snapshot.max_regs;
         self.next_spill_slot = snapshot.next_spill_slot;
@@ -814,6 +915,23 @@ impl FnCompiler {
         let idx = self.code.len();
         self.code.push(inst);
         idx
+    }
+
+    fn emit_call_instruction(
+        &mut self,
+        normal: OpCode,
+        direct_eval: OpCode,
+        dst: u8,
+        callee: u8,
+        third: u8,
+        eval_site: Option<u16>,
+    ) {
+        if let Some(site) = eval_site {
+            self.emit(Instruction::abc(direct_eval, dst, callee, third));
+            self.emit(Instruction::prop_extra(site, 0));
+        } else {
+            self.emit(Instruction::abc(normal, dst, callee, third));
+        }
     }
 
     fn emit_jump(&mut self, op: OpCode, cond_reg: u8) -> usize {
@@ -1372,20 +1490,54 @@ impl FnCompiler {
         span: Span,
     ) -> Result<(), CompileError> {
         self.emit(Instruction::abx(OpCode::LoadUndefined, this_reg, 0));
-        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
-            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
-            self.emit(Instruction::abc(OpCode::Move, this_reg, res.obj_reg, 0));
-            self.emit_get_prop_atom(callee_reg, res.obj_reg, atom, span)?;
-            let jmp_resolved = self.emit_jump(OpCode::Jump, 0);
-            let fallback_pc = self.code.len();
-            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+        let total = self.with_scopes.len();
+        let binding_with_level = var.with_level();
+        if total <= binding_with_level {
             self.emit_load_resolved(callee_reg, atom, var, span)?;
-            let end_pc = self.code.len();
-            self.patch_jump(jmp_resolved, end_pc, span)?;
-            self.next_reg = res.saved_next_reg;
-        } else {
-            self.emit_load_resolved(callee_reg, atom, var, span)?;
+            return Ok(());
         }
+        let saved = self.next_reg;
+        let obj_reg = self.alloc_temp(span)?;
+        let flag_reg = self.alloc_temp(span)?;
+        self.emit(Instruction::abx(OpCode::LoadBool, flag_reg, 0));
+        let mut found_jumps = Vec::new();
+        for idx in (binding_with_level..total).rev() {
+            let scope = self.with_scopes[idx];
+            match scope.source {
+                WithSource::Local(slot) => self.emit_load_local(obj_reg, slot),
+                WithSource::Upvalue(index) => {
+                    self.emit(Instruction::abx(OpCode::GetUpval, obj_reg, index));
+                }
+            }
+            let c = self.add_const(Constant::Atom(atom), span)?;
+            self.emit(Instruction::abc(
+                OpCode::WithHasBinding,
+                flag_reg,
+                obj_reg,
+                0,
+            ));
+            self.emit(Instruction::prop_extra(c, 0));
+            if scope.callable {
+                self.emit(Instruction::abc(OpCode::Move, this_reg, obj_reg, 0));
+            } else {
+                self.emit(Instruction::abx(OpCode::LoadUndefined, this_reg, 0));
+            }
+            found_jumps.push(self.emit_jump(OpCode::JumpIfTrue, flag_reg));
+        }
+        let resolved_pc = self.code.len();
+        for jump in found_jumps {
+            self.patch_jump(jump, resolved_pc, span)?;
+        }
+        let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, flag_reg);
+        self.emit_get_prop_atom(callee_reg, obj_reg, atom, span)?;
+        let jmp_resolved = self.emit_jump(OpCode::Jump, 0);
+        let fallback_pc = self.code.len();
+        self.patch_jump(jmp_fallback, fallback_pc, span)?;
+        self.emit(Instruction::abx(OpCode::LoadUndefined, this_reg, 0));
+        self.emit_load_resolved(callee_reg, atom, var, span)?;
+        let end_pc = self.code.len();
+        self.patch_jump(jmp_resolved, end_pc, span)?;
+        self.next_reg = saved;
         Ok(())
     }
 
@@ -1501,6 +1653,7 @@ impl FnCompiler {
         args: &[CallArg],
         optional: bool,
         dst: u8,
+        eval_site: Option<u16>,
         span: Span,
         arena: &AstArena,
         builder: &mut ChunkBuilder,
@@ -1517,12 +1670,14 @@ impl FnCompiler {
                 None
             };
             self.compile_call_args_array(args, args_arr, span, arena, builder)?;
-            self.emit(Instruction::abc(
+            self.emit_call_instruction(
                 OpCode::CallMethodSpread,
+                OpCode::CallEvalMethodSpread,
                 dst,
                 base + 1,
                 args_arr,
-            ));
+                eval_site,
+            );
             if let Some(jump) = call_opt {
                 let skip_end = self.emit_jump(OpCode::Jump, 0);
                 let null_pc = self.code.len();
@@ -1544,12 +1699,14 @@ impl FnCompiler {
                     self.compile_expr(*expr, base + 2 + i as u8, arena, builder)?;
                 }
             }
-            self.emit(Instruction::abc(
+            self.emit_call_instruction(
                 OpCode::CallMethod,
+                OpCode::CallEvalMethod,
                 dst,
                 base + 1,
                 args.len() as u8,
-            ));
+                eval_site,
+            );
             if let Some(jump) = call_opt {
                 let skip_end = self.emit_jump(OpCode::Jump, 0);
                 let null_pc = self.code.len();
@@ -1684,6 +1841,8 @@ impl FnCompiler {
             scope_depth: depth,
             is_const,
             is_function_name: false,
+            is_lexical: false,
+            is_param: false,
             with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell: self.binding_is_cell(),
@@ -1712,6 +1871,8 @@ impl FnCompiler {
             scope_depth: depth,
             is_const: false,
             is_function_name: false,
+            is_lexical: false,
+            is_param: true,
             with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell,
@@ -1767,6 +1928,8 @@ impl FnCompiler {
             scope_depth: depth,
             is_const,
             is_function_name: false,
+            is_lexical: true,
+            is_param: false,
             with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell,
@@ -1879,6 +2042,7 @@ impl FnCompiler {
             };
             captured.push(WithScope {
                 source: WithSource::Upvalue(uv_idx),
+                callable: scope.callable,
             });
         }
         Ok(captured)
@@ -1911,6 +2075,132 @@ impl FnCompiler {
             });
         }
         Ok(ResolvedVar::Global)
+    }
+
+    fn build_eval_site(&mut self, span: Span) -> Result<u16, CompileError> {
+        struct RawBinding {
+            name: AtomId,
+            slot: u16,
+            is_const: bool,
+            is_cell: bool,
+            is_function_name: bool,
+            is_lexical: bool,
+            is_param: bool,
+            with_level: usize,
+            owner_self: bool,
+            local_idx: usize,
+            is_arguments: bool,
+        }
+
+        let mut chain: Vec<&FnCompiler> = Vec::new();
+        let mut cur = Some(&*self);
+        while let Some(fc) = cur {
+            chain.push(fc);
+            cur = fc.enclosing.as_deref();
+        }
+        chain.reverse();
+        let self_pos = chain.len() - 1;
+        let mut raw = Vec::new();
+        for (pos, fc) in chain.iter().enumerate() {
+            for (local_idx, local) in fc.locals.iter().enumerate() {
+                if local.name == AtomId::EMPTY {
+                    continue;
+                }
+                raw.push(RawBinding {
+                    name: local.name,
+                    slot: local.slot,
+                    is_const: local.is_const,
+                    is_cell: local.is_cell,
+                    is_function_name: local.is_function_name,
+                    is_lexical: local.is_lexical,
+                    is_param: local.is_param,
+                    with_level: local.with_level,
+                    owner_self: pos == self_pos,
+                    local_idx,
+                    is_arguments: fc.arguments_slot == Some(local.slot),
+                });
+            }
+        }
+        drop(chain);
+
+        let with_sources: Vec<EvalWithSource> = self
+            .with_scopes
+            .iter()
+            .map(|scope| EvalWithSource {
+                source: match scope.source {
+                    WithSource::Local(slot) => EvalSource::Local(slot),
+                    WithSource::Upvalue(index) => EvalSource::Upvalue(index),
+                },
+                callable: scope.callable,
+            })
+            .collect();
+
+        // Keep only the innermost visible binding for each name while preserving
+        // its lexical position relative to `with` environments.
+        let mut seen: Vec<AtomId> = Vec::new();
+        let mut kept = Vec::new();
+        for binding in raw.into_iter().rev() {
+            if seen.contains(&binding.name) {
+                continue;
+            }
+            seen.push(binding.name);
+            kept.push(binding);
+        }
+        kept.reverse();
+
+        let mut bindings = Vec::with_capacity(kept.len());
+        for binding in kept {
+            let (source, is_const, is_cell, is_function_name, with_level) = if binding.owner_self {
+                if let Some(local) = self.locals.get_mut(binding.local_idx) {
+                    local.is_captured = true;
+                }
+                if binding.is_arguments && self.arguments_slot == Some(binding.slot) {
+                    self.arguments_used = true;
+                }
+                (
+                    EvalSource::Local(binding.slot),
+                    binding.is_const,
+                    binding.is_cell,
+                    binding.is_function_name,
+                    binding.with_level,
+                )
+            } else {
+                let (index, is_const, is_cell, is_function_name, with_level) = self
+                    .resolve_upvalue(binding.name, span)?
+                    .ok_or_else(|| CompileError {
+                        message: "direct eval binding is not reachable".into(),
+                        span,
+                    })?;
+                (
+                    EvalSource::Upvalue(index),
+                    is_const,
+                    is_cell,
+                    is_function_name,
+                    with_level,
+                )
+            };
+            bindings.push(EvalBinding {
+                name: binding.name,
+                source,
+                is_const,
+                is_cell,
+                is_function_name,
+                is_lexical: binding.is_lexical,
+                is_param: binding.is_param,
+                with_level: u16::try_from(with_level).unwrap_or(u16::MAX),
+            });
+        }
+
+        let site_idx = u16::try_from(self.eval_sites.len()).map_err(|_| CompileError {
+            message: "too many direct eval sites".into(),
+            span,
+        })?;
+        self.eval_sites.push(EvalSite {
+            bindings,
+            with_sources,
+            in_params: self.in_params,
+        });
+        Ok(site_idx)
     }
 
     fn alloc_raw_module_cell(&mut self, is_tdz: bool, span: Span) -> Result<u16, CompileError> {
@@ -2937,7 +3227,9 @@ impl FnCompiler {
             }
             BindingPattern::Ident(name) => {
                 if var_kind == Some(VarKind::Var) {
-                    if self.lookup_local_in_self(*name).is_none() && !self.is_script {
+                    if self.lookup_local_in_self(*name).is_none()
+                        && (!self.is_script || self.is_eval)
+                    {
                         self.declare_local(*name, false, span)?;
                     }
                     let var = self.resolve_var(*name, span)?;
@@ -3320,6 +3612,8 @@ impl FnCompiler {
                     scope_depth: 0,
                     is_const: false,
                     is_function_name: true,
+                    is_lexical: false,
+                    is_param: false,
                     with_level: child.with_scopes.len(),
                     is_captured: false,
                     is_cell: false,
@@ -3342,6 +3636,8 @@ impl FnCompiler {
                 scope_depth: 0,
                 is_const: false,
                 is_function_name: false,
+                is_lexical: false,
+                is_param: false,
                 with_level: child.with_scopes.len(),
                 is_captured: false,
                 is_cell: false,
@@ -3357,6 +3653,7 @@ impl FnCompiler {
         let rest_param = data.params.iter().find(|p| p.is_rest);
 
         let result = (|| -> Result<(), CompileError> {
+            child.in_params = true;
             for (p, &reg) in data
                 .params
                 .iter()
@@ -3426,6 +3723,7 @@ impl FnCompiler {
                 }
                 child.next_reg = saved;
             }
+            child.in_params = false;
 
             if !init_this_fields.is_empty() {
                 let saved = child.next_reg;
@@ -3738,6 +4036,8 @@ impl FnCompiler {
             upvalues: self.upvalues,
             nested_protos: self.nested_protos,
             exception_handlers: self.exception_handlers,
+            eval_sites: self.eval_sites,
+            eval_scope_slots: self.eval_scope_slots,
         }
     }
 
@@ -4211,6 +4511,18 @@ impl FnCompiler {
             CallShape::MemberElem { mem_opt, .. } => (None, *mem_opt),
             _ => (None, false),
         };
+        let eval_site = if !optional
+            && matches!(
+                shape,
+                CallShape::Ident {
+                    atom: AtomId::EVAL,
+                    ..
+                }
+            ) {
+            Some(self.build_eval_site(span)?)
+        } else {
+            None
+        };
         let mut state = PendingCall {
             dst: target,
             saved_next,
@@ -4230,6 +4542,7 @@ impl FnCompiler {
             mem_opt,
             opt_jmp: None,
             call_opt: None,
+            eval_site,
         };
         if let CallShape::Ident {
             atom,
@@ -4632,6 +4945,7 @@ impl FnCompiler {
             args_arr_slot,
             opt_jmp,
             call_opt,
+            eval_site,
             ..
         } = call;
         self.next_reg = saved_next;
@@ -4663,23 +4977,27 @@ impl FnCompiler {
                 for i in 0..args_len {
                     self.emit_load_local(base + 2 + i as u8, args_base_slot + i as u16);
                 }
-                self.emit(Instruction::abc(
+                self.emit_call_instruction(
                     OpCode::CallMethod,
+                    OpCode::CallEvalMethod,
                     dst_reg,
                     base + 1,
                     args_len as u8,
-                ));
+                    eval_site,
+                );
             } else {
                 self.emit_load_local(base, callee_slot);
                 for i in 0..args_len {
                     self.emit_load_local(base + 1 + i as u8, args_base_slot + i as u16);
                 }
-                self.emit(Instruction::abc(
+                self.emit_call_instruction(
                     OpCode::Call,
+                    OpCode::CallEval,
                     dst_reg,
                     base,
                     args_len as u8,
-                ));
+                    eval_site,
+                );
             }
         } else {
             let low_needed = if is_method { 3 } else { 2 };
@@ -4703,12 +5021,14 @@ impl FnCompiler {
                 }
                 self.emit_load_local(base, receiver_slot);
                 self.emit_load_local(base + 1, callee_slot);
-                self.emit(Instruction::abc(
+                self.emit_call_instruction(
                     OpCode::CallMethodSpread,
+                    OpCode::CallEvalMethodSpread,
                     dst_reg,
                     base + 1,
                     arr_reg,
-                ));
+                    eval_site,
+                );
             } else {
                 let arr_reg = base + 1;
                 if use_array {
@@ -4721,7 +5041,14 @@ impl FnCompiler {
                     }
                 }
                 self.emit_load_local(base, callee_slot);
-                self.emit(Instruction::abc(OpCode::CallSpread, dst_reg, base, arr_reg));
+                self.emit_call_instruction(
+                    OpCode::CallSpread,
+                    OpCode::CallEvalSpread,
+                    dst_reg,
+                    base,
+                    arr_reg,
+                    eval_site,
+                );
             }
         }
         if opt_jmp.is_some() || call_opt.is_some() {
@@ -4853,7 +5180,7 @@ impl FnCompiler {
             | StmtKind::ExportDefaultDecl(_) => Ok(()),
             StmtKind::ClassDecl(data) => {
                 let name = data.name.expect("class decl must have name");
-                if is_script && self.scope_depth == 0 {
+                if is_script && !self.is_eval && self.scope_depth == 0 {
                     let tmp = self.alloc_temp(data.span)?;
                     self.compile_class(data, tmp, arena, builder)?;
                     let c = self.add_const(Constant::Atom(name), data.span)?;
@@ -4914,7 +5241,7 @@ impl FnCompiler {
                         &d.pattern,
                         tmp,
                         Some(*kind),
-                        is_script,
+                        is_script && !self.is_eval,
                         d.span,
                         arena,
                         builder,
@@ -5046,6 +5373,8 @@ impl FnCompiler {
                     scope_depth: self.scope_depth,
                     is_const: false,
                     is_function_name: false,
+                    is_lexical: false,
+                    is_param: false,
                     with_level: self.with_scopes.len(),
                     is_captured: false,
                     is_cell: false,
@@ -5053,6 +5382,7 @@ impl FnCompiler {
                 self.emit_store_local(slot, obj_reg);
                 self.with_scopes.push(WithScope {
                     source: WithSource::Local(slot),
+                    callable: true,
                 });
                 let result = self.compile_stmt(*body, arena, builder, is_script);
                 self.with_scopes.pop();
@@ -6193,11 +6523,19 @@ impl FnCompiler {
                         }
                     }
 
+                    let eval_site = if !*optional
+                        && matches!(arena.expr(*callee).kind, ExprKind::Ident(AtomId::EVAL))
+                    {
+                        Some(self.build_eval_site(span)?)
+                    } else {
+                        None
+                    };
+
                     if let ExprKind::Ident(atom) = arena.expr(*callee).kind {
                         let var = self.resolve_var(atom, span)?;
                         if self.with_scopes.len() > var.with_level() {
                             self.compile_ident_call_with(
-                                atom, &var, args, *optional, dst, span, arena, builder,
+                                atom, &var, args, *optional, dst, eval_site, span, arena, builder,
                             )?;
                             self.next_reg = saved;
                             self.call_depth -= 1;
@@ -6265,12 +6603,14 @@ impl FnCompiler {
                                     None
                                 };
                                 self.compile_call_args_array(args, args_arr, span, arena, builder)?;
-                                self.emit(Instruction::abc(
+                                self.emit_call_instruction(
                                     OpCode::CallSpread,
+                                    OpCode::CallEvalSpread,
                                     dst,
                                     callee_reg,
                                     args_arr,
-                                ));
+                                    eval_site,
+                                );
                                 if let Some(j) = call_opt {
                                     let skip_end = self.emit_jump(OpCode::Jump, 0);
                                     let null_pc = self.code.len();
@@ -6416,12 +6756,14 @@ impl FnCompiler {
                                     )?;
                                 }
                             }
-                            self.emit(Instruction::abc(
+                            self.emit_call_instruction(
                                 OpCode::Call,
+                                OpCode::CallEval,
                                 dst,
                                 callee_reg,
                                 args.len() as u8,
-                            ));
+                                eval_site,
+                            );
                             if let Some(j) = call_opt {
                                 let skip_end = self.emit_jump(OpCode::Jump, 0);
                                 let null_pc = self.code.len();

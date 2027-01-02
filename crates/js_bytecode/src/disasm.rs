@@ -297,6 +297,22 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
                     inst.c()
                 );
             }
+            OpCode::CallEval
+            | OpCode::CallEvalSpread
+            | OpCode::CallEvalMethod
+            | OpCode::CallEvalMethodSpread => {
+                let extra = proto.code[pc + 1];
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} r{}, callee=r{}, arg={}, eval_site={}",
+                    op.name(),
+                    inst.a(),
+                    inst.b(),
+                    inst.c(),
+                    extra.prop_const_idx()
+                );
+                pc += 1;
+            }
             OpCode::Jump
             | OpCode::JumpIfFalse
             | OpCode::JumpIfTrue

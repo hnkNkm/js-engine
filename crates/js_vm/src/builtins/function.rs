@@ -39,7 +39,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, AtomId::FUNCTION_CTOR, ctor_val);
 
     // Global eval()
-    rt.define_global_fn(realm, "eval", global_eval);
+    let eval_val = rt.define_global_fn(realm, "eval", global_eval);
+    if let Some(id) = eval_val.as_native_fn() {
+        rt.heap.mark_native_fn_is_eval(id);
+    }
 }
 
 fn ctor_function(

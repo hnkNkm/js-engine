@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use js_bytecode::{
-    compile_module, compile_program, disassemble_chunk, BytecodeChunk, Constant, OpCode,
+    compile_eval_program, compile_module, compile_program, disassemble_chunk,
+    eval_var_declared_names, BytecodeChunk, Constant, EvalSource, OpCode,
 };
 use js_common::{AtomId, AtomTable};
 use js_syntax::{parse_module, parse_script_with_strict, AstArena};
@@ -2990,6 +2991,278 @@ impl Runtime {
         self.execute_chunk(realm, chunk)
     }
 
+    fn is_intrinsic_eval(&self, callee: JsValue) -> bool {
+        callee
+            .as_native_fn()
+            .and_then(|id| self.heap.native_fn(id))
+            .is_some_and(|entry| entry.is_eval)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn direct_eval(
+        &mut self,
+        realm: RealmId,
+        caller_frame_idx: usize,
+        site_idx: usize,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        let Some(&first) = args.first() else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        if !first.is_string() {
+            return Ok(first);
+        }
+        let src = self.format_value(first);
+        let caller_proto_id = self.frames[caller_frame_idx].proto_id;
+        let caller_strict = self.heap.protos[caller_proto_id as usize].is_strict;
+        let caller_reg_base = self.frames[caller_frame_idx].reg_base;
+        let caller_upvalues = self.frames[caller_frame_idx].upvalues.clone();
+        let caller_this = self.frame_this_value(caller_frame_idx);
+        let caller_new_target = self.frames[caller_frame_idx].new_target;
+        let site = self.heap.protos[caller_proto_id as usize]
+            .eval_sites
+            .get(site_idx)
+            .cloned()
+            .ok_or_else(|| VmError::RuntimeError("direct eval site metadata missing".into()))?;
+
+        enum ScopeLayout {
+            Env(u16),
+            With(usize),
+        }
+        let with_len = site.with_sources.len();
+        let max_level = site
+            .bindings
+            .iter()
+            .map(|binding| binding.with_level as usize)
+            .max()
+            .unwrap_or(0);
+        let levels = max_level.max(with_len);
+        let mut layout = Vec::new();
+        for level in 0..=levels {
+            if site
+                .bindings
+                .iter()
+                .any(|binding| binding.with_level as usize == level)
+            {
+                layout.push(ScopeLayout::Env(level as u16));
+            }
+            if level < with_len {
+                layout.push(ScopeLayout::With(level));
+            }
+        }
+        let outer_callable: Vec<bool> = layout
+            .iter()
+            .map(|scope| match scope {
+                ScopeLayout::Env(_) => false,
+                ScopeLayout::With(index) => site.with_sources[*index].callable,
+            })
+            .collect();
+
+        let mut ast_arena = AstArena::new();
+        let program =
+            parse_script_with_strict(&src, &mut self.atoms, &mut ast_arena, caller_strict)
+                .map_err(|e| {
+                    VmError::SyntaxError(format!(
+                        "SyntaxError: {} (at {}..{})",
+                        e.message, e.span.start, e.span.end
+                    ))
+                })?;
+        if !program.is_strict {
+            let caller_top = self.frames[caller_frame_idx].is_top;
+            for name in eval_var_declared_names(&program, &ast_arena) {
+                let conflicts = site.bindings.iter().any(|binding| {
+                    binding.name == name
+                        && (binding.is_lexical || (binding.is_param && site.in_params))
+                }) || (caller_top
+                    && self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .contains_key(&name));
+                if conflicts {
+                    return Err(VmError::SyntaxError(format!(
+                        "Identifier '{}' has already been declared",
+                        self.atoms.get(name)
+                    )));
+                }
+            }
+        }
+        let chunk = compile_eval_program(&program, &ast_arena, &outer_callable).map_err(|e| {
+            VmError::SyntaxError(format!(
+                "SyntaxError: {} (at {}..{})",
+                e.message, e.span.start, e.span.end
+            ))
+        })?;
+        drop(program);
+        ast_arena.clear();
+
+        let mut scope_values = Vec::with_capacity(layout.len());
+        for scope in &layout {
+            match *scope {
+                ScopeLayout::Env(level) => {
+                    let obj_id = self.heap.alloc_object(None);
+                    let obj_val = JsValue::from_object(obj_id);
+                    for binding in &site.bindings {
+                        if binding.with_level != level {
+                            continue;
+                        }
+                        let uv = match binding.source {
+                            EvalSource::Local(slot) => {
+                                let abs = caller_reg_base.checked_add(slot as usize).ok_or_else(
+                                    || VmError::RuntimeError("eval binding slot overflow".into()),
+                                )?;
+                                if abs >= self.regs.len() {
+                                    return Err(VmError::RuntimeError(
+                                        "eval binding slot out of range".into(),
+                                    ));
+                                }
+                                self.capture_upvalue(abs)
+                            }
+                            EvalSource::Upvalue(index) => {
+                                *caller_upvalues.get(index as usize).ok_or_else(|| {
+                                    VmError::RuntimeError(
+                                        "eval binding upvalue out of range".into(),
+                                    )
+                                })?
+                            }
+                        };
+                        let getter = self.heap.register_native_kind(
+                            binding.name,
+                            NativeKind::EvalBindingGet {
+                                uv,
+                                is_cell: binding.is_cell,
+                                name: binding.name,
+                            },
+                        );
+                        let setter = self.heap.register_native_kind(
+                            binding.name,
+                            NativeKind::EvalBindingSet {
+                                uv,
+                                is_cell: binding.is_cell,
+                                is_const: binding.is_const,
+                                is_function_name: binding.is_function_name,
+                                name: binding.name,
+                            },
+                        );
+                        self.heap.define_accessor_with_flags(
+                            obj_id,
+                            binding.name.into(),
+                            Some(JsValue::from_native_fn(getter)),
+                            Some(JsValue::from_native_fn(setter)),
+                            PropertyFlags::NON_ENUM_CONST,
+                        );
+                    }
+                    scope_values.push(obj_val);
+                }
+                ScopeLayout::With(index) => {
+                    let value = match site.with_sources[index].source {
+                        EvalSource::Local(slot) => {
+                            let abs =
+                                caller_reg_base.checked_add(slot as usize).ok_or_else(|| {
+                                    VmError::RuntimeError("eval with slot overflow".into())
+                                })?;
+                            if abs >= self.regs.len() {
+                                return Err(VmError::RuntimeError(
+                                    "eval with slot out of range".into(),
+                                ));
+                            }
+                            self.regs[abs]
+                        }
+                        EvalSource::Upvalue(index) => {
+                            let uv = *caller_upvalues.get(index as usize).ok_or_else(|| {
+                                VmError::RuntimeError("eval with upvalue out of range".into())
+                            })?;
+                            self.upvalue_value(uv)
+                        }
+                    };
+                    scope_values.push(value);
+                }
+            }
+        }
+
+        let root_mark = self.roots.len();
+        for &value in &scope_values {
+            self.push_root(value);
+        }
+        let result =
+            self.execute_eval_chunk(realm, chunk, scope_values, caller_this, caller_new_target);
+        self.pop_roots(root_mark);
+        result
+    }
+
+    fn execute_eval_chunk(
+        &mut self,
+        realm: RealmId,
+        chunk: BytecodeChunk,
+        scope_values: Vec<JsValue>,
+        this_val: JsValue,
+        new_target: JsValue,
+    ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
+        let base_proto_id = self.heap.protos.len() as u32;
+        let entry_local = chunk.entry_proto;
+        for mut proto in chunk.protos {
+            for nested in &mut proto.nested_protos {
+                *nested += base_proto_id;
+            }
+            self.heap.register_proto(proto);
+        }
+        let entry_proto_id = base_proto_id + entry_local;
+        let (max_regs, scope_slots) = {
+            let proto = &self.heap.protos[entry_proto_id as usize];
+            (proto.max_regs as usize, proto.eval_scope_slots.clone())
+        };
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+        for (i, &slot) in scope_slots.iter().enumerate() {
+            if let Some(&value) = scope_values.get(i) {
+                let abs = reg_base + slot as usize;
+                if abs < self.regs.len() {
+                    self.regs[abs] = value;
+                    self.heap.write_barrier(value);
+                }
+            }
+        }
+        self.frames.push(CallFrame {
+            proto_id: entry_proto_id,
+            func_val: JsValue::UNDEFINED,
+            realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val,
+            new_target,
+            upvalues: Vec::new(),
+            raw_args: Vec::new(),
+            async_promise: None,
+            active_generator: None,
+            is_top: true,
+            is_construct: false,
+            is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
+            this_cell: None,
+            super_init_cell: None,
+            super_bind_throws: false,
+            this_placeholder_cell: None,
+        });
+        let result = self.run_loop(self.frames.len() - 1);
+        if result.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while !self.frames.is_empty() && self.frames.last().unwrap().reg_base >= reg_base {
+                self.frames.pop();
+            }
+        }
+        result
+    }
+
     pub fn execute_chunk(
         &mut self,
         realm: RealmId,
@@ -3195,6 +3468,10 @@ impl Runtime {
                 | OpCode::WithHasBinding
                 | OpCode::WithGetBindingValue
                 | OpCode::WithSetBindingValue
+                | OpCode::CallEval
+                | OpCode::CallEvalSpread
+                | OpCode::CallEvalMethod
+                | OpCode::CallEvalMethodSpread
                 | OpCode::NewRegExp
                 | OpCode::DefineAccessor
                 | OpCode::ImportBinding
@@ -3221,6 +3498,99 @@ impl Runtime {
             UpvalueState::Open(slot) => self.regs[slot],
             UpvalueState::Closed(v) => v,
         }
+    }
+
+    fn eval_binding_get(
+        &self,
+        uv: UpvalueId,
+        is_cell: bool,
+        name: AtomId,
+    ) -> Result<JsValue, VmError> {
+        let raw = self.upvalue_value(uv);
+        let value = if is_cell {
+            let Some(cell) = raw.as_object() else {
+                return Err(VmError::TypeError("invalid lexical binding cell".into()));
+            };
+            self.binding_cell_get(cell)
+        } else {
+            raw
+        };
+        if value.is_tdz() {
+            return Err(VmError::ReferenceError(format!(
+                "Cannot access '{}' before initialization",
+                self.atoms.get(name)
+            )));
+        }
+        Ok(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_binding_set(
+        &mut self,
+        realm: RealmId,
+        uv: UpvalueId,
+        is_cell: bool,
+        is_const: bool,
+        is_function_name: bool,
+        name: AtomId,
+        value: JsValue,
+    ) -> Result<(), VmError> {
+        if is_function_name {
+            if self.current_strict() {
+                return Err(VmError::TypeError(
+                    "Assignment to constant variable.".into(),
+                ));
+            }
+            return Ok(());
+        }
+        if is_const {
+            return Err(VmError::TypeError(
+                "Assignment to constant variable.".into(),
+            ));
+        }
+        if is_cell {
+            let raw = self.upvalue_value(uv);
+            let Some(cell) = raw.as_object() else {
+                return Err(VmError::TypeError("invalid lexical binding cell".into()));
+            };
+            if self.binding_cell_get(cell).is_tdz() {
+                return Err(VmError::ReferenceError(format!(
+                    "Cannot access '{}' before initialization",
+                    self.atoms.get(name)
+                )));
+            }
+            self.binding_cell_set(realm, cell, value);
+            return Ok(());
+        }
+        match self.heap.upvalues.get(uv.0).state {
+            UpvalueState::Open(abs) => {
+                if abs >= self.regs.len() {
+                    return Err(VmError::ReferenceError(format!(
+                        "Cannot access '{}' after frame exit",
+                        self.atoms.get(name)
+                    )));
+                }
+                if self.regs[abs].is_tdz() {
+                    return Err(VmError::ReferenceError(format!(
+                        "Cannot access '{}' before initialization",
+                        self.atoms.get(name)
+                    )));
+                }
+                self.heap.write_barrier(value);
+                self.regs[abs] = value;
+            }
+            UpvalueState::Closed(current) => {
+                if current.is_tdz() {
+                    return Err(VmError::ReferenceError(format!(
+                        "Cannot access '{}' before initialization",
+                        self.atoms.get(name)
+                    )));
+                }
+                self.heap.write_barrier(value);
+                self.heap.upvalues.get_mut(uv.0).state = UpvalueState::Closed(value);
+            }
+        }
+        Ok(())
     }
 
     fn frame_this_value(&self, frame_idx: usize) -> JsValue {
@@ -4106,6 +4476,20 @@ impl Runtime {
                 let error = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 Err(VmError::Throw(error))
             }
+            NativeKind::EvalBindingGet { uv, is_cell, name } => {
+                self.eval_binding_get(uv, is_cell, name)
+            }
+            NativeKind::EvalBindingSet {
+                uv,
+                is_cell,
+                is_const,
+                is_function_name,
+                name,
+            } => {
+                let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.eval_binding_set(realm, uv, is_cell, is_const, is_function_name, name, value)?;
+                Ok(JsValue::UNDEFINED)
+            }
         }
     }
 
@@ -4808,6 +5192,10 @@ impl Runtime {
                     NativeKind::AsyncFromSyncOnFulfill { .. } => {}
                     NativeKind::AsyncFromSyncOnReject { iterator, .. } => {
                         tracer.mark_value(*iterator);
+                    }
+                    NativeKind::EvalBindingGet { uv, .. }
+                    | NativeKind::EvalBindingSet { uv, .. } => {
+                        tracer.mark_upvalue(*uv);
                     }
                 }
             }
@@ -7762,18 +8150,30 @@ impl Runtime {
                         return Ok(JsValue::UNDEFINED);
                     }
                 }
-                OpCode::Call | OpCode::CallMethod => {
+                OpCode::Call | OpCode::CallMethod | OpCode::CallEval | OpCode::CallEvalMethod => {
                     self.tick_fuel()?;
+                    let direct_eval_op = matches!(op, OpCode::CallEval | OpCode::CallEvalMethod);
+                    let eval_site = if direct_eval_op {
+                        let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                        self.frames[frame_idx].pc = pc + 2;
+                        Some(extra.prop_const_idx() as usize)
+                    } else {
+                        None
+                    };
                     let callee_reg = reg_base + inst.b() as usize;
                     let argc = inst.c() as usize;
                     let callee = self.regs[callee_reg];
-                    let this_val = if op == OpCode::CallMethod {
+                    let this_val = if matches!(op, OpCode::CallMethod | OpCode::CallEvalMethod) {
                         self.regs[callee_reg - 1]
                     } else {
                         JsValue::UNDEFINED
                     };
                     let args = self.regs[callee_reg + 1..callee_reg + 1 + argc].to_vec();
-                    if let Some(ret) = try_vm!(
+                    if let Some(site_idx) = eval_site.filter(|_| self.is_intrinsic_eval(callee)) {
+                        let ret =
+                            try_vm!(realm, self.direct_eval(realm, frame_idx, site_idx, &args));
+                        self.regs[reg_base + a] = ret;
+                    } else if let Some(ret) = try_vm!(
                         realm,
                         self.invoke_dispatch(
                             realm,
@@ -7810,8 +8210,21 @@ impl Runtime {
                         self.regs[reg_base + a] = ret;
                     }
                 }
-                OpCode::CallSpread | OpCode::CallMethodSpread | OpCode::ConstructSpread => {
+                OpCode::CallSpread
+                | OpCode::CallMethodSpread
+                | OpCode::ConstructSpread
+                | OpCode::CallEvalSpread
+                | OpCode::CallEvalMethodSpread => {
                     self.tick_fuel()?;
+                    let direct_eval_op =
+                        matches!(op, OpCode::CallEvalSpread | OpCode::CallEvalMethodSpread);
+                    let eval_site = if direct_eval_op {
+                        let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                        self.frames[frame_idx].pc = pc + 2;
+                        Some(extra.prop_const_idx() as usize)
+                    } else {
+                        None
+                    };
                     let callee_reg = reg_base + inst.b() as usize;
                     let arr_reg = reg_base + inst.c() as usize;
                     let callee = self.regs[callee_reg];
@@ -7819,13 +8232,18 @@ impl Runtime {
                         .as_array()
                         .map(|aid| self.heap.arrays.get(aid.0).elements.clone())
                         .unwrap_or_default();
-                    let this_val = if op == OpCode::CallMethodSpread {
-                        self.regs[callee_reg - 1]
-                    } else {
-                        JsValue::UNDEFINED
-                    };
+                    let this_val =
+                        if matches!(op, OpCode::CallMethodSpread | OpCode::CallEvalMethodSpread) {
+                            self.regs[callee_reg - 1]
+                        } else {
+                            JsValue::UNDEFINED
+                        };
                     let is_ctor = op == OpCode::ConstructSpread;
-                    if let Some(ret) = try_vm!(
+                    if let Some(site_idx) = eval_site.filter(|_| self.is_intrinsic_eval(callee)) {
+                        let ret =
+                            try_vm!(realm, self.direct_eval(realm, frame_idx, site_idx, &args));
+                        self.regs[reg_base + a] = ret;
+                    } else if let Some(ret) = try_vm!(
                         realm,
                         self.invoke_dispatch(
                             realm,

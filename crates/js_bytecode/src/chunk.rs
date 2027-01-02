@@ -31,6 +31,37 @@ pub struct ExceptionHandler {
     pub runs_on_return: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvalSource {
+    Local(u16),
+    Upvalue(u16),
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalBinding {
+    pub name: AtomId,
+    pub source: EvalSource,
+    pub is_const: bool,
+    pub is_cell: bool,
+    pub is_function_name: bool,
+    pub is_lexical: bool,
+    pub is_param: bool,
+    pub with_level: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct EvalWithSource {
+    pub source: EvalSource,
+    pub callable: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EvalSite {
+    pub bindings: Vec<EvalBinding>,
+    pub with_sources: Vec<EvalWithSource>,
+    pub in_params: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FunctionProto {
     pub name: Option<AtomId>,
@@ -51,6 +82,10 @@ pub struct FunctionProto {
     pub upvalues: Vec<UpvalueDesc>,
     pub nested_protos: Vec<u32>,
     pub exception_handlers: Vec<ExceptionHandler>,
+    pub eval_sites: Vec<EvalSite>,
+    /// Hidden local slots initialized from the direct-eval outer scope objects
+    /// when this proto is an eval entry proto.
+    pub eval_scope_slots: Vec<u16>,
 }
 
 impl FunctionProto {
