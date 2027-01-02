@@ -41,17 +41,23 @@ Run the full local gate from the repository root:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
 cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p js_vm --example browser_dom
 cargo run -p js_test262 -- crates/js_test262/tests/cases
-cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
+cargo test -p js_ffi
 ```
+
+Use `cc` as shown with `-std=c11` (the repository CI invokes `cc` directly; if a Nix cc
+wrapper adds unrelated `-L` flags, invoke `/usr/bin/cc` for the syntax-only check).
 
 `include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
 threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
-The workspace currently has 260 `#[test]` tests, and the curated Test262 suite collects
-106 cases from 114 `.js` files (8 `_FIXTURE.js` helpers are excluded).
+The workspace currently has **392 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
+`js_bytecode` 10, `js_vm` 288, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
+Test262 suite collects **160 cases from 169 `.js` files** (9 `_FIXTURE.js` helpers are
+excluded).
 
 Quality helpers:
 
@@ -80,17 +86,40 @@ or `.direnv/`.
 - Build runtimes with `Runtime::new(Box::new(BufferHostHooks::default()))` for
   deterministic tests. Get `rt.default_realm()`, evaluate with `eval_script`/
   `eval_module`, drain microtasks when Promises/async are involved, and assert on
-  `rt.format_value` or typed accessors.
+  `rt.format_value` or typed accessors. For exact lone-surrogate assertions use
+  `Runtime::read_string_units` / `js_string_utf16`, not the display-lossy
+  `format_value`/`read_string_value`.
 - For GC-sensitive work, cover both normal and stress-GC modes
   (`rt.set_stress_gc(true)` or CLI `--stress-gc`), and check that native functions,
   symbols, realms, and weak collections behave correctly under incremental steps.
 - Add regression tests for bug fixes and edge cases. Place VM integration tests in
-  `crates/js_vm/tests/` using the `stageN_*.rs` naming convention (for example
-  `stage20_limits.rs` covers fuel, heap, depth, and RegExp step limits,
-  `stage21_async_generators.rs` covers async generators and `for await`,
-  `stage22_test262_fixes.rs` covers Test262-driven fixes, and
-  `stage23_issues_syntax.rs`/`stage23_issues_vm.rs` cover issue-fix regressions). Keep tests
-  deterministic, fast, and isolated; do not rely on wall-clock timing or shared state.
+  `crates/js_vm/tests/` using the `stageN_*.rs` naming convention. Current suites include:
+  - `stage20_limits.rs` (fuel, heap, depth, RegExp steps, resume depth)
+  - `stage21_async_generators.rs` and `stage24_async_semantics.rs` (async generators,
+    `for await`, loop-body IteratorClose, `yield*` argument forwarding, pending `finally`,
+    `for-let` freshness, parameter timing/length, `AsyncFromSyncIterator`, tick ordering)
+  - `stage22_test262_fixes.rs` and `stage31_conformance.rs` (Test262-driven parser,
+    Promise, TypedArray, coercion, async generator, and for-await regressions)
+  - `stage23_issues_syntax.rs` / `stage23_issues_vm.rs` and
+    `stage27_issue7_descriptors.rs` / `stage27_issue8_array_literal.rs` /
+    `stage28_issue9_regex_header.rs` (issues #1–#9)
+  - `stage25_string_surrogates.rs`, `stage30_string_vm_paths.rs`,
+    `stage30_regexp_utf16.rs`, `stage30_regexp_lastindex.rs`,
+    `stage31_json_string_edges.rs`, `stage32_small_edges.rs` (UTF-16 strings/JSON/
+    RegExp/Array.join/source)
+  - `stage26_promise_capability.rs` and `stage26_regexp_protocol.rs` (Promise
+    capability/subclass/species; RegExp Symbol methods, Unicode property escapes,
+    v-mode, species split)
+  - `stage29_function_prototype.rs`, `stage29_proxy_enumeration.rs`,
+    `stage29_host_freeze.rs`, `stage29_module_namespace.rs`,
+    `stage29_heap_accounting.rs` (metadata, Proxy enumeration, HostObject freeze/seal,
+    module namespace descriptors/order, Map/Set accounting)
+  - `stage30_numeric_strings.rs`, `stage30_module_specifiers.rs`,
+    `stage30_well_known_symbols.rs` (numeric coercion, UTF-16 module hooks, GC roots)
+  - `stage32_with.rs` (sloppy `with`, `Symbol.unscopables`, closures, control flow)
+  - `stage33_wrappers.rs` (Number/Boolean/Symbol wrapper objects and Symbol ToString)
+  Keep tests deterministic, fast, and isolated; do not rely on wall-clock timing or
+  shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
   If you extend its token pools or curated cases, keep it deterministic and fast (it runs
   under `cargo test --workspace --all-targets`), and avoid inputs that can overflow the
@@ -102,14 +131,20 @@ or `.direnv/`.
   the runner injects the built-in assertion prelude (`Test262Error`, `assert.sameValue`,
   `assert.notSameValue`, `assert.throws`) and `$262`/`$DONE`. Use `--filter`,
   `--skip-feature`, and `--limit` for focused runs. Update the `compliance_suite.rs`
-  pass-count floor only when adding cases, never to hide a regression.
+  pass-count floor only when adding cases, never to hide a regression. The current floor
+  is `passed >= 160` for 160 collected cases (169 `.js` / 9 fixtures).
   `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
   and `--help` behaviour.
 - The official `tc39/test262` suite is run only as informational, non-blocking CI via
   `.github/workflows/test262-external.yml` (`workflow_dispatch` or weekly `schedule`,
   pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7`). It sparse-checks out
   `harness` plus a few directories, runs tiny 100% directories and `--limit 30` smoke
-  sets under `timeout 60s`, and never gates pull requests. To run the same way locally:
+  sets under `timeout 60s`, and never gates pull requests. Local probe results on the
+  pinned commit (informational): targeted subsets before `with` were 2441/2448 (99.71%);
+  after `with`, `with` 181/181, `addition` 48/48, `let` 145/145,
+  `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
+  `async-generator` 628/631 (99.52%). The remaining 3 failures are direct eval
+  lexical/parameter-environment semantics. To run a subset locally:
   ```sh
   git clone --no-checkout --filter=blob:none --depth 1 https://github.com/tc39/test262.git /tmp/test262
   git -C /tmp/test262 fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7

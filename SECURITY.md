@@ -48,10 +48,11 @@ custom browser. Its security posture is deliberately conservative:
   throws a catchable `RangeError`.
 - **Heap and depth limits**: `max_heap_objects` bounds live arena allocations;
   `max_heap_bytes` bounds `approx_heap_bytes` (fixed per-slot estimates plus buffers,
-  arrays, strings, BigInt limbs, property-slot values, protos, and shapes; Map/Set
-  payloads are not separately counted). Limits are checked at `gc_safepoint` and via
-  `ensure_heap_bytes` before large allocations, with a GC retry before raising
-  uncatchable `VmError::OutOfMemory`; any single allocation above 512 MiB is rejected.
+  arrays, strings, BigInt limbs, property-slot values, protos, shapes, and Map/Set entry/
+  value storage and table overhead). Limits are checked at `gc_safepoint` and via
+  `ensure_heap_bytes` before large allocations, with a GC retry before raising uncatchable
+  `VmError::OutOfMemory`; `Map.set`/`Set.add` and `structuredClone` precheck Map/Set
+  payload growth, and any single allocation above 512 MiB is rejected.
   `max_call_stack_depth` (default 1024) applies to calls, module entry, and
   generator/async resume, throwing a catchable `RangeError` on overflow. Parser,
   compiler, JSON, and `structuredClone` nesting are capped at 128, 70, 128, and 128
@@ -77,56 +78,58 @@ custom browser. Its security posture is deliberately conservative:
   iterations; RegExp every 4096 steps), so a single expensive host callback or huge
   input still needs host-side wall-clock/process limits.
 - **Non-GC metadata grows monotonically.** Shapes/transitions (`ShapeTree`), compiled
-  bytecode protos, inline-cache feedback, and interned atoms (`AtomTable`) are not
-  reclaimed by GC. Realm teardown reclaims objects, native functions, and symbols, but not
-  this metadata. Long-lived runtimes evaluating ever-changing untrusted source should be
-  periodically recycled or process-isolated.
+  bytecode protos, inline-cache feedback, and interned atoms (`AtomTable`, including its
+  lone-surrogate UTF-16 side table) are not reclaimed by GC. Realm teardown reclaims
+  objects, native functions, and symbols, but not this metadata. Long-lived runtimes
+  evaluating ever-changing untrusted source should be periodically recycled or
+  process-isolated.
 - **RegExp**: ordinary patterns use the PikeVM (`MAX_PIKE_STEPS = 50_000_000`) and
   backreferences/lookbehind use the backtracker (`MAX_BACKTRACK_STEPS = 500_000`), with
   overflow mapped to catchable `RangeError`; large patterns/inputs still consume CPU and
-  memory up to those caps, so bound sizes at the host boundary. `\p{...}` supports only a
-  limited subset (General_Category `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`, `ASCII`, `White_Space`,
-  `Script=Latin/Greek/Cyrillic`), `v` rejects set operations, nested classes, and
-  `\q{...}`, and `RegExp.prototype[Symbol.match/replace/search/split]` is not implemented
-  (String methods handle built-in RegExp directly).
-- **Proxy, structuredClone, and modules**: `for...in` and object spread do not consult
-  Proxy traps; host objects cannot be Proxy targets. `structuredClone` transfers only
-  ArrayBuffers and rejects functions, symbols, WeakMap/WeakSet/WeakRef, Promise,
-  Generator, Proxy, HtmlDda, and host objects with `TypeError`. Module namespaces expose
-  live non-writable/non-configurable data properties in definition order (not the
-  specification's sorted order) and do not reproduce `writable: true`; cyclic
-  re-export/star resolution during instantiation is best-effort.
-- **HostObject**: there are no dedicated `Object.freeze`/`Object.seal` hooks (only
-  `is_extensible`/`prevent_extensions`), and `HostObject::trace`/`HostFunction::with_trace`
-  must mark every stored JS reference.
-- **Async generators and `for await`**: async generator request queues are FIFO,
-  promise-backed, and GC-traced. Limitations: sync/async `yield*` does not forward
-  received `next`/`throw`/`return` arguments to the delegated iterator; iterator close
-  (`return()`) on abrupt `break`/`continue`/`throw`/`return` is not implemented for
-  sync or async `for-of`; `return(v)` on a suspended-yield async generator completes
-  immediately without running pending `finally` blocks; open upvalues across `await` are
-  closed at suspension so closure-mutated outer locals are not synced back on resume;
-  the sync `for await` fallback returns the sync iterator directly rather than a full
-  `AsyncFromSyncIterator` object/prototype with `throw`/`return` forwarding; async
-  generator start may run synchronously inside `next()` up to the first await/yield
-  (microtask timing approximation).
-- **Strings and identifiers**: lone UTF-16 surrogate escapes are preserved in string and
-  template literals and the core string APIs (`length`/`charCodeAt`/`codePointAt`/`charAt`/
-  `slice`/`substring`/`substr`/`at`/`concat`, `String` constructor/`fromCharCode`/
-  `fromCodePoint`, `+`, ToString, templates/tagged templates, `JSON.parse`/`stringify`,
-  computed property keys), but `Runtime::format_value`/`read_string_value` and some String
-  methods (`split`/`replace`/`indexOf`/`includes`/`startsWith`/`endsWith`, trim/case/pad/
-  repeat, string iterator, `String.raw`) may replace lone surrogates with U+FFFD, and
-  module specifiers with lone surrogates use a lossy atom view. Unicode identifier escape
-  validation is approximate (`char::is_alphabetic`/`is_alphanumeric` plus combining ranges
-  and ZWNJ/ZWJ; no full Unicode tables).
-- **Function `prototype` metadata**: arrow functions have no own `prototype`, but class and
-  object methods and async non-generator functions still report an own `prototype` through
-  `in`/`hasOwnProperty`/`getOwnPropertyDescriptor`/get/set/delete because `FunctionProto`
-  lacks method metadata.
-- **Heap accounting is approximate**: `max_heap_bytes` omits Map/Set payloads and other
-  inline storage not listed above; use `max_heap_objects`, process isolation, or OS-level
-  memory limits for hard guarantees.
+  memory up to those caps, so bound sizes at the host boundary. Unicode 18.0.0 property
+  escapes, `v`-mode set operations/nested classes/`\q{...}`/reserved punctuators/case
+  folding, `RegExp.prototype[Symbol.{match,matchAll,replace,search,split}]`, species split,
+  UTF-16 input/captures, and raw constructor `source` are implemented. Remaining edges:
+  ignore-case uses Rust simple `to_lowercase` rather than full Unicode CaseFolding, and
+  the generic `exec`-based `Symbol.split` fallback for non-builtin regexp-like objects
+  simplifies code-unit stepping/flag handling.
+- **Proxy, structuredClone, and modules**: `for...in` and object spread/rest now route
+  through Proxy traps. Host objects still cannot be Proxy targets. `structuredClone`
+  transfers only ArrayBuffers and rejects functions, symbols, WeakMap/WeakSet/WeakRef,
+  Promise, Generator, Proxy, HtmlDda, and host objects with `TypeError`; it clones
+  Map/Set/Date/RegExp/TypedArray/DataView/Error/cyclic graphs and Number/Boolean/String/
+  BigInt/Symbol wrapper objects. Module namespaces expose live enumerable, writable:true,
+  configurable:false data properties with UTF-16-sorted keys and reject `Object.freeze`
+  and mutation per the Module Namespace exotic; cyclic re-export/star resolution beyond
+  tested cases remains best-effort. `load_module_utf16`/`resolve_module_utf16` default to
+  lossy delegation to legacy `&str` hooks unless overridden.
+- **HostObject**: `freeze`/`seal`/`is_frozen`/`is_sealed` hooks are supported with
+  backward-compatible defaults, and `HostObject::trace`/`HostFunction::with_trace` must
+  mark every stored JS reference. Host objects cannot be Proxy targets and are rejected by
+  `structuredClone`.
+- **Direct eval and remaining async/Promise/function edges**: direct eval evaluates in the
+  realm global script environment with inherited strictness rather than the caller's
+  lexical/parameter environment; this accounts for the remaining 3 official
+  `async-generator` probe failures. Native built-ins are not individually realm-tagged, so
+  cross-realm Promise constructor calls tag with the caller realm; `Promise.prototype.then`
+  requires an actual engine Promise exotic rather than arbitrary thenable/object receivers;
+  arrow lexical `this` reads the active caller frame's `this_val` instead of capturing the
+  defining frame.
+- **Strings and identifiers**: Unicode identifier validation uses the complete Unicode
+  18.0.0 `ID_Start`/`ID_Continue` tables in `unicode_id.rs`. Lone UTF-16 surrogates are
+  preserved through string/template literals, all String methods, VM paths, JSON
+  parse/stringify, `Array.prototype.join`, RegExp input/captures/`source`, computed
+  property keys, and UTF-16 module hooks. `Runtime::format_value`/`read_string_value` are
+  display-lossy by design (use `js_string_utf16`/`Runtime::read_string_units` for exact
+  units), and default `Array.prototype.sort` string comparison goes through that display
+  view.
+- **Array attribute/hole model**: arrays use a compact element vector plus a single
+  `frozen` flag rather than independent per-index attributes; defining one index as
+  non-writable/non-configurable can freeze the whole array, and `new Array(n).fill(undefined)`
+  leaves holes instead of present properties.
+- **Heap accounting is approximate**: `max_heap_bytes` includes Map/Set payload/table
+  overhead but remains an estimate from fixed constants and listed allocations; use
+  `max_heap_objects`, process isolation, or OS-level memory limits for hard guarantees.
 - **Microtask and host responsibilities.** Embedders must drain microtasks per realm
   after evaluation (`Runtime::drain_microtasks(realm)`) and drive incremental GC. Queued
   jobs are tagged with their originating `RealmId`; destroying a realm drops its pending
@@ -138,15 +141,19 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (106 collected cases from 114 `.js` files
-  at this revision); treat conformance gaps as correctness issues, not as sandbox
-  guarantees. Official `tc39/test262` runs are informational only
-  (`.github/workflows/test262-external.yml`, non-blocking); the runner's harness support
-  is incomplete (limited `$262`, no dual strict/sloppy execution, simplified frontmatter,
-  no per-test wall-clock timeout, and known harness-file incompatibilities), so passing
-  external subsets do not imply full conformance. Recent local external subsets remain
-  partial (for example `async-generator` 478/631 and `TypedArray` 392/1453); remaining
-  gaps are tracked in `docs/architecture.md` §9.
+  ES6+ compatibility and a curated Test262 suite (169 `.js` files, 9 `_FIXTURE.js`
+  fixtures, 160 collected cases, gate `passed >= 160` at this revision); treat conformance
+  gaps as correctness issues, not as sandbox guarantees. Official `tc39/test262` runs are
+  informational only (`.github/workflows/test262-external.yml`, non-blocking); the
+  runner's harness support is incomplete (limited `$262`, no dual strict/sloppy execution,
+  simplified frontmatter, no per-test wall-clock timeout, and known harness-file
+  incompatibilities), so passing external subsets do not imply full conformance. Recent
+  local probe on pinned commit `3bdf15a6e251c469fea90cc613486b84272785a7`: targeted
+  subsets before `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition`
+  48/48, `let` 145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of`
+  1234/1234, and `async-generator` 628/631 (99.52%), with the remaining 3 failures caused
+  by direct eval lexical/parameter-environment semantics. Remaining gaps are tracked in
+  `docs/architecture.md` §9 and the Unreleased known limitations in `CHANGELOG.md`.
 
 ## Supported versions
 
