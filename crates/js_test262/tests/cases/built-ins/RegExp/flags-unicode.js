@@ -30,8 +30,10 @@ assert.throws(SyntaxError, function() {
 assert.throws(SyntaxError, function() {
     new RegExp("a", "uv");
 });
+assert.sameValue(new RegExp("[a--b]", "v").test("a"), true);
+assert.sameValue(new RegExp("[a--b]", "v").test("b"), false);
 assert.throws(SyntaxError, function() {
-    new RegExp("[a--b]", "v");
+    new RegExp("[a-z&&b]", "v");
 });
 assert.throws(SyntaxError, function() {
     new RegExp("\\p{Unknown}", "u");

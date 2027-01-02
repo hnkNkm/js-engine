@@ -9,6 +9,7 @@ pub mod heap;
 pub mod regexp;
 pub mod shape;
 pub mod string;
+mod unicode_props;
 pub mod value;
 pub mod vm;
 

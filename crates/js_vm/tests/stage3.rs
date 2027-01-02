@@ -63,7 +63,7 @@ fn pikevm_regexp_features_and_redos_resistance() {
         const searched = "hello world".search(/wor/);
         const rep1 = "foo-bar-foo".replace(/foo/, "X");
         const rep2 = "foo-bar-foo".replace(/foo/g, "X");
-        const repAll = "a.b.c".replaceAll(/\./, "-");
+        const repAll = "a.b.c".replaceAll(/\./g, "-");
         const parts = "one,two;three".split(/[,;]/).join("|");
         [m[0], m[1], m[2], t1, li1, t2, li2, t3, slash, alt, alt3, matched, searched, rep1, rep2, repAll, parts].join(" :: ");
     "#;

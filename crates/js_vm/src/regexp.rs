@@ -3,8 +3,11 @@
 /// Ordinary patterns run on a Thompson NFA / PikeVM in O(pattern_len * input_len)
 /// worst-case time (ReDoS-resistant). Patterns using backreferences or
 /// lookbehind use a bounded backtracking engine guarded by a step limit.
+/// Character-class set expression used by both classic classes and
+/// unicodeSets (`v` flag) classes. Set operations are evaluated per code point.
 #[derive(Clone, Debug)]
-pub enum CharClassItem {
+pub enum ClassSet {
+    Empty,
     Single(char),
     Range(char, char),
     Digit,
@@ -14,27 +17,13 @@ pub enum CharClassItem {
     Space,
     NotSpace,
     Property {
-        prop: UnicodeProperty,
+        table: &'static [(u32, u32)],
         negated: bool,
     },
-}
-
-/// Small built-in subset of Unicode properties for `\p{...}` / `\P{...}`.
-/// Unsupported property names are rejected with a SyntaxError rather than
-/// silently approximating the full Unicode database.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnicodeProperty {
-    Letter,
-    UppercaseLetter,
-    LowercaseLetter,
-    Number,
-    DecimalNumber,
-    Separator,
-    WhiteSpace,
-    Ascii,
-    Latin,
-    Greek,
-    Cyrillic,
+    Union(Vec<ClassSet>),
+    Intersection(Vec<ClassSet>),
+    Difference(Box<ClassSet>, Box<ClassSet>),
+    Negated(Box<ClassSet>),
 }
 
 #[derive(Clone, Debug)]
@@ -45,8 +34,7 @@ pub enum RegInst {
         dot_all: bool,
     },
     Class {
-        items: Vec<CharClassItem>,
-        negated: bool,
+        set: ClassSet,
     },
     AssertStart,
     AssertEnd,
@@ -422,9 +410,9 @@ impl CompiledRegExp {
                             }
                         }
                     }
-                    RegInst::Class { items, negated } => {
+                    RegInst::Class { set } => {
                         if let Some(ch) = ch_opt {
-                            if class_matches(items, ch, self.ignore_case) != *negated {
+                            if class_matches(set, ch, self.ignore_case) {
                                 self.add_thread(
                                     &mut next,
                                     pc + 1,
@@ -531,9 +519,9 @@ impl CompiledRegExp {
                             }
                         }
                     }
-                    RegInst::Class { items, negated } => {
+                    RegInst::Class { set } => {
                         if let Some(ch) = ch_opt {
-                            if class_matches(items, ch, self.ignore_case) != *negated {
+                            if class_matches(set, ch, self.ignore_case) {
                                 self.add_thread(
                                     &mut next,
                                     pc + 1,
@@ -754,12 +742,12 @@ impl CompiledRegExp {
                         backtrack!();
                     }
                 }
-                RegInst::Class { items, negated } => {
+                RegInst::Class { set } => {
                     if max_end.is_some_and(|m| idx >= m) {
                         backtrack!();
                     }
                     if let Some(&(_, ch)) = chars.get(idx) {
-                        if class_matches(items, ch, self.ignore_case) != *negated {
+                        if class_matches(set, ch, self.ignore_case) {
                             idx += 1;
                             pc += 1;
                         } else {
@@ -1196,201 +1184,27 @@ fn char_in_range(ch: char, start: char, end: char, ignore_case: bool) -> bool {
     ch_lower >= start_lower && ch_lower <= end_lower
 }
 
-fn class_matches(items: &[CharClassItem], ch: char, ignore_case: bool) -> bool {
-    for item in items {
-        let hit = match *item {
-            CharClassItem::Single(c) => chars_eq_ci(c, ch, ignore_case),
-            CharClassItem::Range(a, b) => char_in_range(ch, a, b, ignore_case),
-            CharClassItem::Digit => ch.is_ascii_digit(),
-            CharClassItem::NotDigit => !ch.is_ascii_digit(),
-            CharClassItem::Word => is_word_char(ch),
-            CharClassItem::NotWord => !is_word_char(ch),
-            CharClassItem::Space => ch.is_whitespace(),
-            CharClassItem::NotSpace => !ch.is_whitespace(),
-            CharClassItem::Property { prop, negated } => property_matches(prop, ch) != negated,
-        };
-        if hit {
-            return true;
+fn class_matches(set: &ClassSet, ch: char, ignore_case: bool) -> bool {
+    match set {
+        ClassSet::Empty => false,
+        ClassSet::Single(c) => chars_eq_ci(*c, ch, ignore_case),
+        ClassSet::Range(a, b) => char_in_range(ch, *a, *b, ignore_case),
+        ClassSet::Digit => ch.is_ascii_digit(),
+        ClassSet::NotDigit => !ch.is_ascii_digit(),
+        ClassSet::Word => is_word_char(ch),
+        ClassSet::NotWord => !is_word_char(ch),
+        ClassSet::Space => ch.is_whitespace(),
+        ClassSet::NotSpace => !ch.is_whitespace(),
+        ClassSet::Property { table, negated } => {
+            crate::unicode_props::table_contains(table, ch as u32) != *negated
         }
+        ClassSet::Union(sets) => sets.iter().any(|s| class_matches(s, ch, ignore_case)),
+        ClassSet::Intersection(sets) => sets.iter().all(|s| class_matches(s, ch, ignore_case)),
+        ClassSet::Difference(a, b) => {
+            class_matches(a, ch, ignore_case) && !class_matches(b, ch, ignore_case)
+        }
+        ClassSet::Negated(inner) => !class_matches(inner, ch, ignore_case),
     }
-    false
-}
-
-fn property_matches(prop: UnicodeProperty, ch: char) -> bool {
-    match prop {
-        UnicodeProperty::Letter => ch.is_alphabetic(),
-        UnicodeProperty::UppercaseLetter => ch.is_uppercase(),
-        UnicodeProperty::LowercaseLetter => ch.is_lowercase(),
-        UnicodeProperty::Number => ch.is_numeric(),
-        UnicodeProperty::DecimalNumber => is_decimal_digit(ch),
-        UnicodeProperty::Separator => is_separator(ch),
-        UnicodeProperty::WhiteSpace => ch.is_whitespace(),
-        UnicodeProperty::Ascii => ch.is_ascii(),
-        UnicodeProperty::Latin => is_latin(ch),
-        UnicodeProperty::Greek => is_greek(ch),
-        UnicodeProperty::Cyrillic => is_cyrillic(ch),
-    }
-}
-
-fn is_separator(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0020}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}' | '\u{2028}' | '\u{2029}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
-}
-
-fn is_decimal_digit(ch: char) -> bool {
-    matches!(
-        ch,
-        '0'..='9'
-            | '\u{0660}'..='\u{0669}'
-            | '\u{06F0}'..='\u{06F9}'
-            | '\u{07C0}'..='\u{07C9}'
-            | '\u{0966}'..='\u{096F}'
-            | '\u{09E6}'..='\u{09EF}'
-            | '\u{0A66}'..='\u{0A6F}'
-            | '\u{0AE6}'..='\u{0AEF}'
-            | '\u{0B66}'..='\u{0B6F}'
-            | '\u{0BE6}'..='\u{0BEF}'
-            | '\u{0C66}'..='\u{0C6F}'
-            | '\u{0CE6}'..='\u{0CEF}'
-            | '\u{0D66}'..='\u{0D6F}'
-            | '\u{0DE6}'..='\u{0DEF}'
-            | '\u{0E50}'..='\u{0E59}'
-            | '\u{0ED0}'..='\u{0ED9}'
-            | '\u{0F20}'..='\u{0F29}'
-            | '\u{1040}'..='\u{1049}'
-            | '\u{1090}'..='\u{1099}'
-            | '\u{17E0}'..='\u{17E9}'
-            | '\u{1810}'..='\u{1819}'
-            | '\u{1946}'..='\u{194F}'
-            | '\u{19D0}'..='\u{19D9}'
-            | '\u{1A80}'..='\u{1A89}'
-            | '\u{1A90}'..='\u{1A99}'
-            | '\u{1B50}'..='\u{1B59}'
-            | '\u{1BB0}'..='\u{1BB9}'
-            | '\u{1C40}'..='\u{1C49}'
-            | '\u{1C50}'..='\u{1C59}'
-            | '\u{A620}'..='\u{A629}'
-            | '\u{A8D0}'..='\u{A8D9}'
-            | '\u{A900}'..='\u{A909}'
-            | '\u{A9D0}'..='\u{A9D9}'
-            | '\u{A9F0}'..='\u{A9F9}'
-            | '\u{AA50}'..='\u{AA59}'
-            | '\u{ABF0}'..='\u{ABF9}'
-            | '\u{FF10}'..='\u{FF19}'
-            | '\u{104A0}'..='\u{104A9}'
-            | '\u{10D30}'..='\u{10D39}'
-            | '\u{11066}'..='\u{1106F}'
-            | '\u{110F0}'..='\u{110F9}'
-            | '\u{11136}'..='\u{1113F}'
-            | '\u{111D0}'..='\u{111D9}'
-            | '\u{112F0}'..='\u{112F9}'
-            | '\u{11450}'..='\u{11459}'
-            | '\u{114D0}'..='\u{114D9}'
-            | '\u{11650}'..='\u{11659}'
-            | '\u{116C0}'..='\u{116C9}'
-            | '\u{11730}'..='\u{11739}'
-            | '\u{118E0}'..='\u{118E9}'
-            | '\u{11950}'..='\u{11959}'
-            | '\u{11C50}'..='\u{11C59}'
-            | '\u{11D50}'..='\u{11D59}'
-            | '\u{11DA0}'..='\u{11DA9}'
-            | '\u{16A60}'..='\u{16A69}'
-            | '\u{16AC0}'..='\u{16AC9}'
-            | '\u{16B50}'..='\u{16B59}'
-            | '\u{1D7CE}'..='\u{1D7FF}'
-            | '\u{1E140}'..='\u{1E149}'
-            | '\u{1E2F0}'..='\u{1E2F9}'
-            | '\u{1E4F0}'..='\u{1E4F9}'
-            | '\u{1E950}'..='\u{1E959}'
-            | '\u{1FBF0}'..='\u{1FBF9}'
-    )
-}
-
-fn is_latin(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0041}'..='\u{005A}'
-            | '\u{0061}'..='\u{007A}'
-            | '\u{00AA}'
-            | '\u{00BA}'
-            | '\u{00C0}'..='\u{00D6}'
-            | '\u{00D8}'..='\u{00F6}'
-            | '\u{00F8}'..='\u{02B8}'
-            | '\u{02E0}'..='\u{02E4}'
-            | '\u{1D00}'..='\u{1D25}'
-            | '\u{1D2C}'..='\u{1D5C}'
-            | '\u{1D62}'..='\u{1D65}'
-            | '\u{1D6B}'..='\u{1D77}'
-            | '\u{1D79}'..='\u{1DBE}'
-            | '\u{1E00}'..='\u{1EFF}'
-            | '\u{2C60}'..='\u{2C7F}'
-            | '\u{A722}'..='\u{A787}'
-            | '\u{A78B}'..='\u{A7CA}'
-            | '\u{A7F2}'..='\u{A7FF}'
-            | '\u{AB30}'..='\u{AB5A}'
-            | '\u{AB5C}'..='\u{AB64}'
-            | '\u{FB00}'..='\u{FB06}'
-            | '\u{FF21}'..='\u{FF3A}'
-            | '\u{FF41}'..='\u{FF5A}'
-    )
-}
-
-fn is_greek(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0370}'..='\u{0373}'
-            | '\u{0375}'..='\u{0377}'
-            | '\u{037A}'..='\u{037D}'
-            | '\u{037F}'
-            | '\u{0384}'
-            | '\u{0386}'
-            | '\u{0388}'..='\u{038A}'
-            | '\u{038C}'
-            | '\u{038E}'..='\u{03A1}'
-            | '\u{03A3}'..='\u{03E1}'
-            | '\u{03F0}'..='\u{03FF}'
-            | '\u{1D26}'..='\u{1D2A}'
-            | '\u{1D5D}'..='\u{1D61}'
-            | '\u{1D66}'..='\u{1D6A}'
-            | '\u{1DBF}'
-            | '\u{1F00}'..='\u{1F15}'
-            | '\u{1F18}'..='\u{1F1D}'
-            | '\u{1F20}'..='\u{1F45}'
-            | '\u{1F48}'..='\u{1F4D}'
-            | '\u{1F50}'..='\u{1F57}'
-            | '\u{1F59}'
-            | '\u{1F5B}'
-            | '\u{1F5D}'
-            | '\u{1F5F}'..='\u{1F7D}'
-            | '\u{1F80}'..='\u{1FB4}'
-            | '\u{1FB6}'..='\u{1FC4}'
-            | '\u{1FC6}'..='\u{1FD3}'
-            | '\u{1FD6}'..='\u{1FDB}'
-            | '\u{1FDD}'..='\u{1FEF}'
-            | '\u{1FF2}'..='\u{1FF4}'
-            | '\u{1FF6}'..='\u{1FFE}'
-            | '\u{2126}'
-            | '\u{AB65}'
-            | '\u{10140}'..='\u{1018E}'
-            | '\u{1D200}'..='\u{1D245}'
-    )
-}
-
-fn is_cyrillic(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{0400}'..='\u{0484}'
-            | '\u{0487}'..='\u{052F}'
-            | '\u{1C80}'..='\u{1C88}'
-            | '\u{1D2B}'
-            | '\u{1D78}'
-            | '\u{2DE0}'..='\u{2DFF}'
-            | '\u{A640}'..='\u{A69F}'
-            | '\u{FE2E}'..='\u{FE2F}'
-    )
 }
 
 fn byte_offset(chars: &[(usize, char)], idx: usize) -> usize {
@@ -1418,6 +1232,111 @@ fn u16_to_char_index(chars: &[(usize, char)], start_u16: usize, unicode: bool) -
         return None;
     }
     Some(idx)
+}
+
+#[derive(Clone, Debug)]
+struct ClassExpr {
+    set: ClassSet,
+    strings: Vec<Vec<char>>,
+}
+
+impl ClassExpr {
+    fn empty() -> Self {
+        Self {
+            set: ClassSet::Empty,
+            strings: Vec::new(),
+        }
+    }
+
+    fn from_set(set: ClassSet) -> Self {
+        Self {
+            set,
+            strings: Vec::new(),
+        }
+    }
+
+    fn union(mut self, other: Self) -> Self {
+        self.set = union_sets(std::mem::replace(&mut self.set, ClassSet::Empty), other.set);
+        self.strings.extend(other.strings);
+        self
+    }
+
+    fn intersect(self, other: Self) -> Result<Self, String> {
+        let set = ClassSet::Intersection(vec![class_expr_chars(&self), class_expr_chars(&other)]);
+        let mut strings: Vec<Vec<char>> = Vec::new();
+        for candidate in self.strings.iter().chain(other.strings.iter()) {
+            if string_matches_class_expr(&self, candidate)
+                && string_matches_class_expr(&other, candidate)
+                && !strings.contains(candidate)
+            {
+                strings.push(candidate.clone());
+            }
+        }
+        Ok(Self { set, strings })
+    }
+
+    fn difference(self, other: Self) -> Result<Self, String> {
+        let set = ClassSet::Difference(
+            Box::new(class_expr_chars(&self)),
+            Box::new(class_expr_chars(&other)),
+        );
+        let strings = self
+            .strings
+            .into_iter()
+            .filter(|s| !string_matches_class_expr(&other, s))
+            .collect();
+        Ok(Self { set, strings })
+    }
+
+    fn negate(mut self) -> Result<Self, String> {
+        if !self.strings.is_empty() {
+            return Err("negated character class cannot contain string disjunctions".into());
+        }
+        self.set = ClassSet::Negated(Box::new(self.set));
+        Ok(self)
+    }
+}
+
+fn class_expr_chars(expr: &ClassExpr) -> ClassSet {
+    let mut sets = vec![expr.set.clone()];
+    for s in &expr.strings {
+        if s.len() == 1 {
+            sets.push(ClassSet::Single(s[0]));
+        }
+    }
+    match sets.len() {
+        1 => sets.pop().unwrap(),
+        _ => ClassSet::Union(sets),
+    }
+}
+
+fn string_matches_class_expr(expr: &ClassExpr, s: &[char]) -> bool {
+    if s.len() == 1 && class_matches(&expr.set, s[0], false) {
+        return true;
+    }
+    expr.strings.iter().any(|t| t.as_slice() == s)
+}
+
+fn union_sets(a: ClassSet, b: ClassSet) -> ClassSet {
+    match (a, b) {
+        (ClassSet::Empty, other) | (other, ClassSet::Empty) => other,
+        (ClassSet::Union(mut sets), other) => {
+            sets.push(other);
+            ClassSet::Union(sets)
+        }
+        (other, ClassSet::Union(mut sets)) => {
+            let mut combined = Vec::with_capacity(sets.len() + 1);
+            combined.push(other);
+            combined.append(&mut sets);
+            ClassSet::Union(combined)
+        }
+        (a, b) => ClassSet::Union(vec![a, b]),
+    }
+}
+
+enum ClassAtom {
+    Char(char),
+    Set(ClassExpr),
 }
 
 struct RegCompiler {
@@ -1622,12 +1541,12 @@ impl RegCompiler {
             .ok_or_else(|| "trailing backslash in regex".to_string())?;
         self.pos += 1;
         let node = match esc {
-            'd' => class_inst(vec![CharClassItem::Digit]),
-            'D' => class_inst(vec![CharClassItem::NotDigit]),
-            'w' => class_inst(vec![CharClassItem::Word]),
-            'W' => class_inst(vec![CharClassItem::NotWord]),
-            's' => class_inst(vec![CharClassItem::Space]),
-            'S' => class_inst(vec![CharClassItem::NotSpace]),
+            'd' => class_inst(ClassSet::Digit),
+            'D' => class_inst(ClassSet::NotDigit),
+            'w' => class_inst(ClassSet::Word),
+            'W' => class_inst(ClassSet::NotWord),
+            's' => class_inst(ClassSet::Space),
+            'S' => class_inst(ClassSet::NotSpace),
             'b' => RegNode::Inst(RegInst::WordBoundary { negated: false }),
             'B' => RegNode::Inst(RegInst::WordBoundary { negated: true }),
             'n' => self.char_node('\n'),
@@ -1647,13 +1566,12 @@ impl RegCompiler {
                 self.char_node(ch)
             }
             'p' | 'P' if self.unicode || self.unicode_sets => {
-                let prop = self.parse_property()?;
+                let table = self.parse_property()?;
                 RegNode::Inst(RegInst::Class {
-                    items: vec![CharClassItem::Property {
-                        prop,
+                    set: ClassSet::Property {
+                        table,
                         negated: esc == 'P',
-                    }],
-                    negated: false,
+                    },
                 })
             }
             '1'..='9' => {
@@ -1680,7 +1598,7 @@ impl RegCompiler {
         Ok(node)
     }
 
-    fn parse_property(&mut self) -> Result<UnicodeProperty, String> {
+    fn parse_property(&mut self) -> Result<&'static [(u32, u32)], String> {
         if self.peek() != Some('{') {
             return Err("invalid Unicode property escape".into());
         }
@@ -1696,8 +1614,8 @@ impl RegCompiler {
             }
             name.push(c);
         }
-        lookup_unicode_property(&name)
-            .ok_or_else(|| format!("unsupported Unicode property '{name}'"))
+        crate::unicode_props::lookup_property(&name)
+            .ok_or_else(|| format!("invalid Unicode property escape '{name}'"))
     }
 
     fn char_node(&self, c: char) -> RegNode {
@@ -1709,63 +1627,100 @@ impl RegCompiler {
     }
 
     fn parse_class(&mut self) -> Result<RegNode, String> {
+        let expr = self.parse_class_after_open()?;
+        Ok(self.class_expr_to_node(expr))
+    }
+
+    fn parse_class_after_open(&mut self) -> Result<ClassExpr, String> {
         let negated = if self.peek() == Some('^') {
             self.pos += 1;
             true
         } else {
             false
         };
-        let mut items = Vec::new();
+        let expr = if self.unicode_sets {
+            self.parse_class_v_union()?
+        } else {
+            self.parse_class_classic()?
+        };
+        if self.peek() != Some(']') {
+            return Err("unterminated '[' in regular expression".into());
+        }
+        self.pos += 1;
+        if negated {
+            expr.negate()
+        } else {
+            Ok(expr)
+        }
+    }
+
+    fn class_expr_to_node(&self, expr: ClassExpr) -> RegNode {
+        let mut branches = Vec::new();
+        if !matches!(expr.set, ClassSet::Empty) {
+            branches.push(RegNode::Inst(RegInst::Class { set: expr.set }));
+        }
+        for alt in expr.strings {
+            let mut seq = Vec::with_capacity(alt.len());
+            for ch in alt {
+                seq.push(self.char_node(ch));
+            }
+            let node = match seq.len() {
+                0 => RegNode::Empty,
+                1 => seq.pop().unwrap(),
+                _ => RegNode::Seq(seq),
+            };
+            branches.push(node);
+        }
+        match branches.len() {
+            0 => RegNode::Inst(RegInst::Class {
+                set: ClassSet::Empty,
+            }),
+            1 => branches.pop().unwrap(),
+            _ => RegNode::Alt(branches),
+        }
+    }
+
+    fn parse_class_classic(&mut self) -> Result<ClassExpr, String> {
+        let mut items: Vec<ClassSet> = Vec::new();
         while let Some(c) = self.peek() {
             if c == ']' {
-                self.pos += 1;
-                return Ok(RegNode::Inst(RegInst::Class { items, negated }));
+                break;
             }
-            if self.unicode_sets {
-                if c == '[' {
-                    return Err(
-                        "nested character classes are not supported in unicodeSets mode".into(),
-                    );
-                }
-                if (c == '&' && self.chars.get(self.pos + 1) == Some(&'&'))
-                    || (c == '-' && self.chars.get(self.pos + 1) == Some(&'-'))
-                {
-                    return Err(
-                        "character class set operations are not supported in unicodeSets mode"
-                            .into(),
-                    );
-                }
-            }
-            let first = self.parse_class_char(&mut items)?;
+            let first = self.parse_class_atom_classic(&mut items)?;
             if let Some(a) = first {
                 if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
-                    if self.unicode_sets && self.chars.get(self.pos + 1) == Some(&'-') {
-                        return Err(
-                            "character class set operations are not supported in unicodeSets mode"
-                                .into(),
-                        );
-                    }
                     self.pos += 1;
                     let mut dummy = Vec::new();
-                    if let Some(b) = self.parse_class_char(&mut dummy)? {
+                    if let Some(b) = self.parse_class_atom_classic(&mut dummy)? {
                         if a > b {
                             return Err("range out of order in character class".into());
                         }
-                        items.push(CharClassItem::Range(a, b));
+                        items.push(ClassSet::Range(a, b));
                     } else {
-                        items.push(CharClassItem::Single(a));
-                        items.push(CharClassItem::Single('-'));
+                        items.push(ClassSet::Single(a));
+                        items.push(ClassSet::Single('-'));
                         items.extend(dummy);
                     }
                 } else {
-                    items.push(CharClassItem::Single(a));
+                    items.push(ClassSet::Single(a));
                 }
             }
         }
-        Err("unterminated '[' in regular expression".into())
+        let set = match items.len() {
+            0 => ClassSet::Empty,
+            1 => items.pop().unwrap(),
+            _ => ClassSet::Union(items),
+        };
+        Ok(ClassExpr {
+            set,
+            strings: Vec::new(),
+        })
     }
 
-    fn parse_class_char(&mut self, items: &mut Vec<CharClassItem>) -> Result<Option<char>, String> {
+    fn parse_class_atom_classic(
+        &mut self,
+        items: &mut Vec<ClassSet>,
+    ) -> Result<Option<char>, String> {
         let c = self
             .peek()
             .ok_or_else(|| "unterminated character class".to_string())?;
@@ -1777,33 +1732,33 @@ impl RegCompiler {
             self.pos += 1;
             match esc {
                 'd' => {
-                    items.push(CharClassItem::Digit);
+                    items.push(ClassSet::Digit);
                     Ok(None)
                 }
                 'D' => {
-                    items.push(CharClassItem::NotDigit);
+                    items.push(ClassSet::NotDigit);
                     Ok(None)
                 }
                 'w' => {
-                    items.push(CharClassItem::Word);
+                    items.push(ClassSet::Word);
                     Ok(None)
                 }
                 'W' => {
-                    items.push(CharClassItem::NotWord);
+                    items.push(ClassSet::NotWord);
                     Ok(None)
                 }
                 's' => {
-                    items.push(CharClassItem::Space);
+                    items.push(ClassSet::Space);
                     Ok(None)
                 }
                 'S' => {
-                    items.push(CharClassItem::NotSpace);
+                    items.push(ClassSet::NotSpace);
                     Ok(None)
                 }
                 'p' | 'P' if self.unicode || self.unicode_sets => {
-                    let prop = self.parse_property()?;
-                    items.push(CharClassItem::Property {
-                        prop,
+                    let table = self.parse_property()?;
+                    items.push(ClassSet::Property {
+                        table,
                         negated: esc == 'P',
                     });
                     Ok(None)
@@ -1825,13 +1780,204 @@ impl RegCompiler {
                     let ch = self.parse_unicode_escape(self.unicode || self.unicode_sets)?;
                     Ok(Some(ch))
                 }
-                'q' if self.unicode_sets => {
-                    Err("string literals are not supported in unicodeSets mode".into())
-                }
                 other => Ok(Some(other)),
             }
         } else {
             Ok(Some(c))
+        }
+    }
+
+    fn parse_class_v_union(&mut self) -> Result<ClassExpr, String> {
+        let mut result = ClassExpr::empty();
+        while let Some(c) = self.peek() {
+            if c == ']' {
+                break;
+            }
+            if (c == '&' && self.chars.get(self.pos + 1) == Some(&'&'))
+                || (c == '-' && self.chars.get(self.pos + 1) == Some(&'-'))
+            {
+                return Err("invalid character class set operation".into());
+            }
+            let (mut term, mut is_range) = self.parse_v_class_operand()?;
+            let mut op_kind: Option<u8> = None;
+            loop {
+                if self.peek() == Some('&') && self.chars.get(self.pos + 1) == Some(&'&') {
+                    if is_range || op_kind == Some(2) {
+                        return Err("invalid character class set operation".into());
+                    }
+                    op_kind = Some(1);
+                    self.pos += 2;
+                    let (rhs, rhs_is_range) = self.parse_v_class_operand()?;
+                    if rhs_is_range {
+                        return Err("invalid character class set operation".into());
+                    }
+                    term = term.intersect(rhs)?;
+                    is_range = false;
+                } else if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
+                    if is_range || op_kind == Some(1) {
+                        return Err("invalid character class set operation".into());
+                    }
+                    op_kind = Some(2);
+                    self.pos += 2;
+                    let (rhs, rhs_is_range) = self.parse_v_class_operand()?;
+                    if rhs_is_range {
+                        return Err("invalid character class set operation".into());
+                    }
+                    term = term.difference(rhs)?;
+                    is_range = false;
+                } else {
+                    break;
+                }
+            }
+            result = result.union(term);
+        }
+        Ok(result)
+    }
+
+    fn parse_v_class_operand(&mut self) -> Result<(ClassExpr, bool), String> {
+        if self.peek() == Some('[') {
+            self.pos += 1;
+            return Ok((self.parse_class_after_open()?, false));
+        }
+        let atom = self.parse_v_class_atom()?;
+        match atom {
+            ClassAtom::Set(expr) => Ok((expr, false)),
+            ClassAtom::Char(a) => {
+                if self.peek() == Some('-')
+                    && self.chars.get(self.pos + 1) != Some(&'-')
+                    && self.chars.get(self.pos + 1) != Some(&']')
+                {
+                    self.pos += 1;
+                    match self.parse_v_class_atom()? {
+                        ClassAtom::Char(b) => {
+                            if a > b {
+                                return Err("range out of order in character class".into());
+                            }
+                            Ok((ClassExpr::from_set(ClassSet::Range(a, b)), true))
+                        }
+                        ClassAtom::Set(_) => {
+                            Err("invalid range endpoint in character class".into())
+                        }
+                    }
+                } else {
+                    Ok((ClassExpr::from_set(ClassSet::Single(a)), false))
+                }
+            }
+        }
+    }
+
+    fn parse_v_class_atom(&mut self) -> Result<ClassAtom, String> {
+        let c = self
+            .peek()
+            .ok_or_else(|| "unterminated character class".to_string())?;
+        if c == '\\' {
+            self.pos += 1;
+            let esc = self
+                .peek()
+                .ok_or_else(|| "trailing backslash in character class".to_string())?;
+            self.pos += 1;
+            match esc {
+                'q' => {
+                    if self.peek() != Some('{') {
+                        return Err("invalid string disjunction".into());
+                    }
+                    self.pos += 1;
+                    let strings = self.parse_q_strings()?;
+                    Ok(ClassAtom::Set(ClassExpr {
+                        set: ClassSet::Empty,
+                        strings,
+                    }))
+                }
+                'p' | 'P' => {
+                    let table = self.parse_property()?;
+                    Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::Property {
+                        table,
+                        negated: esc == 'P',
+                    })))
+                }
+                'd' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::Digit))),
+                'D' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::NotDigit))),
+                'w' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::Word))),
+                'W' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::NotWord))),
+                's' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::Space))),
+                'S' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::NotSpace))),
+                'b' => Ok(ClassAtom::Char('\u{0008}')),
+                'n' => Ok(ClassAtom::Char('\n')),
+                'r' => Ok(ClassAtom::Char('\r')),
+                't' => Ok(ClassAtom::Char('\t')),
+                'f' => Ok(ClassAtom::Char('\u{000C}')),
+                'v' => Ok(ClassAtom::Char('\u{000B}')),
+                'x' => match self.parse_hex_escape(2) {
+                    Some(ch) => Ok(ClassAtom::Char(ch)),
+                    None => Err("invalid hexadecimal escape".into()),
+                },
+                'u' => {
+                    let ch = self.parse_unicode_escape(true)?;
+                    Ok(ClassAtom::Char(ch))
+                }
+                other => Ok(ClassAtom::Char(other)),
+            }
+        } else {
+            if (c == '&' && self.chars.get(self.pos + 1) == Some(&'&'))
+                || (c == '-' && self.chars.get(self.pos + 1) == Some(&'-'))
+            {
+                return Err("invalid character class set operation".into());
+            }
+            self.pos += 1;
+            Ok(ClassAtom::Char(c))
+        }
+    }
+
+    fn parse_q_strings(&mut self) -> Result<Vec<Vec<char>>, String> {
+        let mut alts = Vec::new();
+        let mut cur = Vec::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err("unterminated string disjunction".into());
+            };
+            if c == '}' {
+                self.pos += 1;
+                alts.push(cur);
+                break;
+            }
+            if c == '|' {
+                self.pos += 1;
+                alts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            cur.push(self.parse_q_char()?);
+        }
+        Ok(alts)
+    }
+
+    fn parse_q_char(&mut self) -> Result<char, String> {
+        let c = self
+            .peek()
+            .ok_or_else(|| "unterminated string disjunction".to_string())?;
+        self.pos += 1;
+        if c != '\\' {
+            return Ok(c);
+        }
+        let esc = self
+            .peek()
+            .ok_or_else(|| "trailing backslash in string disjunction".to_string())?;
+        self.pos += 1;
+        match esc {
+            'b' => Ok('\u{0008}'),
+            'n' => Ok('\n'),
+            'r' => Ok('\r'),
+            't' => Ok('\t'),
+            'f' => Ok('\u{000C}'),
+            'v' => Ok('\u{000B}'),
+            'x' => match self.parse_hex_escape(2) {
+                Some(ch) => Ok(ch),
+                None => Err("invalid hexadecimal escape".into()),
+            },
+            'u' => self.parse_unicode_escape(true),
+            'q' | 'p' | 'P' | 'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
+                Err("invalid escape in string disjunction".into())
+            }
+            other => Ok(other),
         }
     }
 
@@ -2024,11 +2170,8 @@ impl RegCompiler {
     }
 }
 
-fn class_inst(items: Vec<CharClassItem>) -> RegNode {
-    RegNode::Inst(RegInst::Class {
-        items,
-        negated: false,
-    })
+fn class_inst(set: ClassSet) -> RegNode {
+    RegNode::Inst(RegInst::Class { set })
 }
 
 fn validate_group_name(name: &str) -> Result<(), String> {
@@ -2045,53 +2188,4 @@ fn validate_group_name(name: &str) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn lookup_unicode_property(raw: &str) -> Option<UnicodeProperty> {
-    if let Some(value) = raw
-        .strip_prefix("General_Category=")
-        .or_else(|| raw.strip_prefix("gc="))
-    {
-        return gc_property(value);
-    }
-    if let Some(value) = raw
-        .strip_prefix("Script=")
-        .or_else(|| raw.strip_prefix("sc="))
-        .or_else(|| raw.strip_prefix("Script_Extensions="))
-        .or_else(|| raw.strip_prefix("scx="))
-    {
-        return script_property(value);
-    }
-    if let Some(prop) = script_property(raw) {
-        return Some(prop);
-    }
-    if let Some(prop) = gc_property(raw) {
-        return Some(prop);
-    }
-    match raw {
-        "White_Space" => Some(UnicodeProperty::WhiteSpace),
-        "ASCII" => Some(UnicodeProperty::Ascii),
-        _ => None,
-    }
-}
-
-fn gc_property(value: &str) -> Option<UnicodeProperty> {
-    match value {
-        "L" | "Letter" => Some(UnicodeProperty::Letter),
-        "Lu" | "Uppercase_Letter" => Some(UnicodeProperty::UppercaseLetter),
-        "Ll" | "Lowercase_Letter" => Some(UnicodeProperty::LowercaseLetter),
-        "N" | "Number" => Some(UnicodeProperty::Number),
-        "Nd" | "Decimal_Number" => Some(UnicodeProperty::DecimalNumber),
-        "Z" | "Separator" => Some(UnicodeProperty::Separator),
-        _ => None,
-    }
-}
-
-fn script_property(value: &str) -> Option<UnicodeProperty> {
-    match value {
-        "Latin" | "Latn" => Some(UnicodeProperty::Latin),
-        "Greek" | "Grek" => Some(UnicodeProperty::Greek),
-        "Cyrillic" | "Cyrl" => Some(UnicodeProperty::Cyrillic),
-        _ => None,
-    }
 }
