@@ -9,6 +9,15 @@ use crate::shape::PropKey;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
+const MAX_JSON_DEPTH: usize = 128;
+
+fn ensure_json_output(rt: &mut Runtime, len: usize) -> Result<(), VmError> {
+    if len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError("JSON output too large".into()));
+    }
+    rt.ensure_heap_bytes(len.saturating_mul(2).saturating_add(24))
+}
+
 pub fn install(rt: &mut Runtime, realm: RealmId) {
     let obj_proto = rt.realms[realm.0 as usize].object_proto;
     let json_obj = rt.heap.alloc_object(Some(obj_proto));
@@ -31,9 +40,10 @@ fn json_parse(
         bytes: src.as_bytes(),
         src: &src,
         pos: 0,
+        work: 0,
     };
-    let val = parser.parse_value(rt, realm)?;
-    parser.skip_ws();
+    let val = parser.parse_value(rt, realm, 0)?;
+    parser.skip_ws(rt)?;
     if parser.pos < parser.bytes.len() {
         return Err(VmError::SyntaxError(format!(
             "unexpected trailing character in JSON at position {}",
@@ -87,6 +97,7 @@ struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    work: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -94,28 +105,46 @@ impl<'a> JsonParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
-    fn skip_ws(&mut self) {
+    fn tick(&mut self, rt: &mut Runtime) -> Result<(), VmError> {
+        rt.work_step(&mut self.work)
+    }
+
+    fn skip_ws(&mut self, rt: &mut Runtime) -> Result<(), VmError> {
         while let Some(b) = self.peek() {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
+                self.tick(rt)?;
             } else {
                 break;
             }
         }
+        Ok(())
     }
 
-    fn parse_value(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
-        self.skip_ws();
+    fn parse_value(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        depth: usize,
+    ) -> Result<JsValue, VmError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(VmError::SyntaxError(
+                "JSON nesting depth limit exceeded".into(),
+            ));
+        }
+        self.tick(rt)?;
+        self.skip_ws(rt)?;
         let Some(b) = self.peek() else {
             return Err(VmError::SyntaxError("unexpected end of JSON input".into()));
         };
         match b {
             b'"' => {
-                let s = self.parse_string()?;
+                let s = self.parse_string(rt)?;
+                ensure_json_output(rt, s.len())?;
                 Ok(rt.alloc_string_value(&s))
             }
-            b'{' => self.parse_object(rt, realm),
-            b'[' => self.parse_array(rt, realm),
+            b'{' => self.parse_object(rt, realm, depth),
+            b'[' => self.parse_array(rt, realm, depth),
             b't' => {
                 self.expect_bytes(b"true")?;
                 Ok(JsValue::TRUE)
@@ -128,7 +157,7 @@ impl<'a> JsonParser<'a> {
                 self.expect_bytes(b"null")?;
                 Ok(JsValue::NULL)
             }
-            b'-' | b'0'..=b'9' => self.parse_number(),
+            b'-' | b'0'..=b'9' => self.parse_number(rt),
             other => Err(VmError::SyntaxError(format!(
                 "unexpected token '{}' in JSON at position {}",
                 other as char, self.pos
@@ -148,10 +177,14 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, VmError> {
+    fn parse_string(&mut self, rt: &mut Runtime) -> Result<String, VmError> {
         self.pos += 1; // opening quote
         let mut out = String::new();
         while let Some(b) = self.peek() {
+            self.tick(rt)?;
+            if out.len() > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+                return Err(VmError::RangeError("JSON string too long".into()));
+            }
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -209,7 +242,7 @@ impl<'a> JsonParser<'a> {
             .map_err(|_| VmError::SyntaxError("invalid \\u escape in JSON".into()))
     }
 
-    fn parse_number(&mut self) -> Result<JsValue, VmError> {
+    fn parse_number(&mut self, rt: &mut Runtime) -> Result<JsValue, VmError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -217,6 +250,7 @@ impl<'a> JsonParser<'a> {
         let digits_start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.pos += 1;
+            self.tick(rt)?;
         }
         if self.pos == digits_start {
             return Err(VmError::SyntaxError("invalid number in JSON".into()));
@@ -226,6 +260,7 @@ impl<'a> JsonParser<'a> {
             let frac_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+                self.tick(rt)?;
             }
             if self.pos == frac_start {
                 return Err(VmError::SyntaxError(
@@ -241,6 +276,7 @@ impl<'a> JsonParser<'a> {
             let exp_start = self.pos;
             while matches!(self.peek(), Some(b'0'..=b'9')) {
                 self.pos += 1;
+                self.tick(rt)?;
             }
             if self.pos == exp_start {
                 return Err(VmError::SyntaxError(
@@ -255,27 +291,48 @@ impl<'a> JsonParser<'a> {
         Ok(JsValue::from_number(n))
     }
 
-    fn parse_array(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
+    fn parse_array(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        depth: usize,
+    ) -> Result<JsValue, VmError> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(VmError::SyntaxError(
+                "JSON nesting depth limit exceeded".into(),
+            ));
+        }
         self.pos += 1; // '['
         let arr = rt.heap.alloc_array(Vec::new());
         let arr_val = JsValue::from_array(arr);
         let root_mark = rt.push_root(arr_val);
-        self.skip_ws();
+        if let Err(e) = self.skip_ws(rt) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         if self.peek() == Some(b']') {
             self.pos += 1;
             rt.pop_roots(root_mark);
             return Ok(arr_val);
         }
         loop {
-            let elem = match self.parse_value(rt, realm) {
+            if let Err(e) = rt.alloc_work_step(&mut self.work) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
+            let elem = match self.parse_value(rt, realm, depth + 1) {
                 Ok(v) => v,
                 Err(e) => {
                     rt.pop_roots(root_mark);
                     return Err(e);
                 }
             };
+            rt.heap.write_barrier(elem);
             rt.heap.arrays.get_mut(arr.0).elements.push(elem);
-            self.skip_ws();
+            if let Err(e) = self.skip_ws(rt) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
@@ -293,40 +350,63 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<JsValue, VmError> {
+    fn parse_object(
+        &mut self,
+        rt: &mut Runtime,
+        realm: RealmId,
+        depth: usize,
+    ) -> Result<JsValue, VmError> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(VmError::SyntaxError(
+                "JSON nesting depth limit exceeded".into(),
+            ));
+        }
         self.pos += 1; // '{'
         let proto = rt.realms[realm.0 as usize].object_proto;
         let obj = rt.heap.alloc_object(Some(proto));
         let obj_val = JsValue::from_object(obj);
         let root_mark = rt.push_root(obj_val);
-        self.skip_ws();
+        if let Err(e) = self.skip_ws(rt) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         if self.peek() == Some(b'}') {
             self.pos += 1;
             rt.pop_roots(root_mark);
             return Ok(obj_val);
         }
         loop {
-            self.skip_ws();
+            if let Err(e) = rt.alloc_work_step(&mut self.work) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
+            if let Err(e) = self.skip_ws(rt) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
             if self.peek() != Some(b'"') {
                 rt.pop_roots(root_mark);
                 return Err(VmError::SyntaxError(
                     "expected string key in JSON object".into(),
                 ));
             }
-            let key_s = match self.parse_string() {
+            let key_s = match self.parse_string(rt) {
                 Ok(s) => s,
                 Err(e) => {
                     rt.pop_roots(root_mark);
                     return Err(e);
                 }
             };
-            self.skip_ws();
+            if let Err(e) = self.skip_ws(rt) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
             if self.peek() != Some(b':') {
                 rt.pop_roots(root_mark);
                 return Err(VmError::SyntaxError("expected ':' in JSON object".into()));
             }
             self.pos += 1;
-            let val = match self.parse_value(rt, realm) {
+            let val = match self.parse_value(rt, realm, depth + 1) {
                 Ok(v) => v,
                 Err(e) => {
                     rt.pop_roots(root_mark);
@@ -335,7 +415,10 @@ impl<'a> JsonParser<'a> {
             };
             let key_atom = rt.atoms.intern(&key_s);
             rt.heap.set_own_property(obj, key_atom, val);
-            self.skip_ws();
+            if let Err(e) = self.skip_ws(rt) {
+                rt.pop_roots(root_mark);
+                return Err(e);
+            }
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
@@ -373,9 +456,11 @@ fn json_stringify(
         _ => String::new(),
     };
     let mut visited = HashSet::new();
-    let Some(out) = stringify_value(rt, realm, value, &indent, 0, &mut visited)? else {
+    let mut work = 0usize;
+    let Some(out) = stringify_value(rt, realm, value, &indent, 0, &mut visited, &mut work)? else {
         return Ok(JsValue::UNDEFINED);
     };
+    ensure_json_output(rt, out.len())?;
     Ok(rt.alloc_string_value(&out))
 }
 
@@ -386,7 +471,14 @@ fn stringify_value(
     indent: &str,
     depth: usize,
     visited: &mut HashSet<u64>,
+    work: &mut usize,
 ) -> Result<Option<String>, VmError> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(VmError::RangeError(
+            "JSON.stringify nesting depth limit exceeded".into(),
+        ));
+    }
+    rt.work_step(work)?;
     if let Some(obj_id) = val.as_object() {
         let to_json = rt.get_object_prop_with_getter(realm, obj_id, AtomId::TO_JSON.into())?;
         if rt.is_callable_value(to_json) {
@@ -430,7 +522,7 @@ fn stringify_value(
     }
     if val.is_string() {
         let s = rt.format_value(val);
-        return Ok(Some(escape_json_string(&s)));
+        return Ok(Some(escape_json_string(rt, work, &s)?));
     }
     if let Some(arr_id) = val.as_array() {
         let bits = val.raw_bits();
@@ -447,6 +539,10 @@ fn stringify_value(
         let mut out = String::from("[");
         let next_depth = depth + 1;
         for (i, el) in els.into_iter().enumerate() {
+            rt.work_step(work)?;
+            if (i & 1023) == 0 {
+                ensure_json_output(rt, out.len())?;
+            }
             if i > 0 {
                 out.push(',');
             }
@@ -456,7 +552,7 @@ fn stringify_value(
                     out.push_str(indent);
                 }
             }
-            match stringify_value(rt, realm, el, indent, next_depth, visited)? {
+            match stringify_value(rt, realm, el, indent, next_depth, visited, work)? {
                 Some(s) => out.push_str(&s),
                 None => out.push_str("null"),
             }
@@ -469,6 +565,7 @@ fn stringify_value(
         }
         out.push(']');
         visited.remove(&bits);
+        ensure_json_output(rt, out.len())?;
         return Ok(Some(out));
     }
     if let Some(obj_id) = val.as_object() {
@@ -486,6 +583,7 @@ fn stringify_value(
                 let keys = crate::builtins::proxy_reflect::proxy_own_keys(rt, realm, obj_id)?;
                 let mut pairs = Vec::new();
                 for k in keys {
+                    rt.work_step(work)?;
                     if k.is_symbol() {
                         continue;
                     }
@@ -503,10 +601,10 @@ fn stringify_value(
                     let prop_val = rt.get_object_prop_with_getter(realm, obj_id, key)?;
                     rt.push_root(prop_val);
                     if let Some(s) =
-                        stringify_value(rt, realm, prop_val, indent, next_depth, visited)?
+                        stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
                     {
                         let k = rt.format_value(k);
-                        let mut entry = escape_json_string(&k);
+                        let mut entry = escape_json_string(rt, work, &k)?;
                         if indent.is_empty() {
                             entry.push(':');
                         } else {
@@ -539,6 +637,7 @@ fn stringify_value(
                     }
                 }
                 out.push('}');
+                ensure_json_output(rt, out.len())?;
                 Ok(Some(out))
             })();
             rt.pop_roots(mark);
@@ -548,13 +647,16 @@ fn stringify_value(
         let keys = rt.heap.own_enumerable_atoms(obj_id);
         let mut pairs = Vec::new();
         for a in keys {
+            rt.work_step(work)?;
             if rt.atoms.get(a).starts_with('\0') {
                 continue;
             }
             let prop_val = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
-            if let Some(s) = stringify_value(rt, realm, prop_val, indent, next_depth, visited)? {
-                let k = rt.atoms.get(a);
-                let mut entry = escape_json_string(k);
+            if let Some(s) =
+                stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
+            {
+                let k = rt.atoms.get(a).to_string();
+                let mut entry = escape_json_string(rt, work, &k)?;
                 if indent.is_empty() {
                     entry.push(':');
                 } else {
@@ -588,6 +690,7 @@ fn stringify_value(
             }
         }
         out.push('}');
+        ensure_json_output(rt, out.len())?;
         return Ok(Some(out));
     }
     if let Some(host_id) = val.as_host_object() {
@@ -604,6 +707,7 @@ fn stringify_value(
             let keys = rt.host_enumerable_own_keys(realm, host_id, false)?;
             let mut pairs = Vec::new();
             for key in keys {
+                rt.work_step(work)?;
                 let PropKey::Atom(atom) = key else {
                     continue;
                 };
@@ -616,11 +720,11 @@ fn stringify_value(
                     }
                 };
                 rt.push_root(prop_val);
-                let out = stringify_value(rt, realm, prop_val, indent, next_depth, visited);
+                let out = stringify_value(rt, realm, prop_val, indent, next_depth, visited, work);
                 rt.pop_roots(item_mark);
                 if let Some(s) = out? {
-                    let k = rt.atoms.get(atom);
-                    let mut entry = escape_json_string(k);
+                    let k = rt.atoms.get(atom).to_string();
+                    let mut entry = escape_json_string(rt, work, &k)?;
                     if indent.is_empty() {
                         entry.push(':');
                     } else {
@@ -653,6 +757,7 @@ fn stringify_value(
                 }
             }
             out.push('}');
+            ensure_json_output(rt, out.len())?;
             Ok(Some(out))
         })();
         rt.pop_roots(mark);
@@ -662,10 +767,11 @@ fn stringify_value(
     Ok(None)
 }
 
-fn escape_json_string(s: &str) -> String {
+fn escape_json_string(rt: &mut Runtime, work: &mut usize, s: &str) -> Result<String, VmError> {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
+        rt.work_step(work)?;
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -679,5 +785,6 @@ fn escape_json_string(s: &str) -> String {
         }
     }
     out.push('"');
-    out
+    ensure_json_output(rt, out.len())?;
+    Ok(out)
 }

@@ -16,6 +16,8 @@ pub struct CompileError {
     pub span: Span,
 }
 
+const MAX_COMPILE_DEPTH: usize = 70;
+
 pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
     let mut builder = ChunkBuilder { protos: Vec::new() };
     let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
@@ -147,6 +149,7 @@ struct FnCompiler {
     finally_stack: Vec<(StmtId, usize)>,
     enclosing: Option<Box<FnCompiler>>,
     last_script_value_reg: Option<u8>,
+    depth: usize,
 }
 
 enum ResolvedVar {
@@ -333,7 +336,19 @@ impl FnCompiler {
             finally_stack: Vec::new(),
             enclosing: enclosing.map(Box::new),
             last_script_value_reg: None,
+            depth: 0,
         }
+    }
+
+    fn enter_compile_depth(&mut self, span: Span) -> Result<(), CompileError> {
+        if self.depth >= MAX_COMPILE_DEPTH {
+            return Err(CompileError {
+                message: "maximum compiler nesting depth exceeded".into(),
+                span,
+            });
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn alloc_reg(&mut self, span: Span) -> Result<u8, CompileError> {
@@ -2540,6 +2555,20 @@ impl FnCompiler {
         builder: &mut ChunkBuilder,
         is_script: bool,
     ) -> Result<(), CompileError> {
+        let span = arena.stmt(stmt_id).span;
+        self.enter_compile_depth(span)?;
+        let result = self.compile_stmt_inner(stmt_id, arena, builder, is_script);
+        self.depth -= 1;
+        result
+    }
+
+    fn compile_stmt_inner(
+        &mut self,
+        stmt_id: StmtId,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        is_script: bool,
+    ) -> Result<(), CompileError> {
         let stmt = arena.stmt(stmt_id);
         match &stmt.kind {
             StmtKind::Empty
@@ -3274,6 +3303,20 @@ impl FnCompiler {
     }
 
     fn compile_expr(
+        &mut self,
+        expr_id: ExprId,
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(expr_id).span;
+        self.enter_compile_depth(span)?;
+        let result = self.compile_expr_inner(expr_id, dst, arena, builder);
+        self.depth -= 1;
+        result
+    }
+
+    fn compile_expr_inner(
         &mut self,
         expr_id: ExprId,
         dst: u8,

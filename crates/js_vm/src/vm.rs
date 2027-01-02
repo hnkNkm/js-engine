@@ -38,6 +38,11 @@ use crate::value::JsValue;
 
 const DEFAULT_MAX_FUEL: u64 = 10_000_000;
 const DEFAULT_MAX_CALL_STACK_DEPTH: usize = 1024;
+const WORK_TICK_INTERVAL: usize = 1024;
+/// Hard cap for a single JS-originated allocation (Array elements, string
+/// output, ArrayBuffer/TypedArray bytes). This keeps absurd lengths from
+/// aborting the process while remaining well above normal large-ish workloads.
+pub(crate) const MAX_SINGLE_ALLOC_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct CallFrame {
@@ -384,6 +389,19 @@ impl Runtime {
         for id in self.heap.strings.iter_live_ids() {
             let s = self.heap.strings.get(id);
             total = total.saturating_add(s.len_utf16().saturating_mul(2).saturating_add(24));
+        }
+        for id in self.heap.prop_slots.iter_live_ids() {
+            total = total.saturating_add(
+                self.heap
+                    .prop_slots
+                    .get(id)
+                    .values
+                    .len()
+                    .saturating_mul(std::mem::size_of::<JsValue>()),
+            );
+        }
+        for id in self.heap.bigints.iter_live_ids() {
+            total = total.saturating_add(self.heap.bigints.get(id).heap_bytes());
         }
         total = total.saturating_add(self.heap.protos.len().saturating_mul(128));
         total = total.saturating_add(self.heap.shapes.shape_count().saturating_mul(64));
@@ -966,8 +984,18 @@ impl Runtime {
         if !self.is_realm_alive(realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
+        if self.frames.is_empty() {
+            self.fuel = self.max_fuel;
+        }
         let mut count = 0usize;
-        while let Some(queued) = self.microtasks.pop_for_realm(realm) {
+        loop {
+            if !self.microtasks.has_pending_for(realm) {
+                break;
+            }
+            self.tick_work()?;
+            let Some(queued) = self.microtasks.pop_for_realm(realm) else {
+                break;
+            };
             if queued.realm != realm || !self.is_realm_alive(queued.realm) {
                 continue;
             }
@@ -1187,6 +1215,14 @@ impl Runtime {
             _ => return Err(VmError::TypeError("not a Generator object".into())),
         };
 
+        if self.frames.len() >= self.max_call_stack_depth {
+            if let ExoticData::Generator(gs) = self.heap.exotics.get_mut(ex) {
+                gs.status = status;
+            }
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
         let max_regs = snap.regs.len();
         let reg_base = self.regs.len();
         self.regs.extend_from_slice(&snap.regs);
@@ -1288,6 +1324,11 @@ impl Runtime {
                 .push((canonical_id, namespace, import_meta));
         }
         let result = (|| -> Result<(), VmError> {
+            if self.frames.len() >= self.max_call_stack_depth {
+                return Err(VmError::RangeError(
+                    "Maximum call stack size exceeded".into(),
+                ));
+            }
             let max_regs = snap.regs.len();
             let reg_base = self.regs.len();
             self.regs.extend_from_slice(&snap.regs);
@@ -3553,6 +3594,63 @@ impl Runtime {
         Ok(())
     }
 
+    /// Single work checkpoint for long native/builtin loops and walks.
+    /// Consumes one fuel unit (unless fuel is disabled) and checks both the
+    /// atomic interrupt flag and the host interrupt hook.
+    #[inline]
+    pub(crate) fn tick_work(&mut self) -> Result<(), VmError> {
+        if self.max_fuel > 0 {
+            if self.fuel == 0 {
+                return Err(VmError::Interrupted);
+            }
+            self.fuel -= 1;
+        }
+        if self.interrupt.is_interrupted() {
+            return Err(VmError::Interrupted);
+        }
+        if self.hooks.check_interrupt() {
+            return Err(VmError::Interrupted);
+        }
+        Ok(())
+    }
+
+    /// Throttled work check: ticks once every `WORK_TICK_INTERVAL` iterations.
+    #[inline]
+    pub(crate) fn work_step(&mut self, counter: &mut usize) -> Result<(), VmError> {
+        *counter = counter.wrapping_add(1);
+        if (*counter & (WORK_TICK_INTERVAL - 1)) == 0 {
+            self.tick_work()?;
+        }
+        Ok(())
+    }
+
+    /// Throttled work check for allocation loops: also runs a GC safepoint.
+    #[inline]
+    pub(crate) fn alloc_work_step(&mut self, counter: &mut usize) -> Result<(), VmError> {
+        *counter = counter.wrapping_add(1);
+        if (*counter & (WORK_TICK_INTERVAL - 1)) == 0 {
+            self.tick_work()?;
+            self.gc_safepoint()?;
+        }
+        Ok(())
+    }
+
+    /// Checks the configured byte budget for an upcoming allocation of
+    /// `extra` bytes, collecting garbage once before failing.
+    pub(crate) fn ensure_heap_bytes(&mut self, extra: usize) -> Result<(), VmError> {
+        let Some(limit) = self.heap.max_heap_bytes else {
+            return Ok(());
+        };
+        if self.approx_heap_bytes().saturating_add(extra) < limit {
+            return Ok(());
+        }
+        self.collect_garbage();
+        if self.approx_heap_bytes().saturating_add(extra) >= limit {
+            return Err(VmError::OutOfMemory);
+        }
+        Ok(())
+    }
+
     fn vm_error_to_thrown(&mut self, realm: RealmId, err: VmError) -> Result<JsValue, VmError> {
         match err {
             VmError::Throw(v) => Ok(v),
@@ -5290,6 +5388,9 @@ impl Runtime {
                     let cond = self.regs[reg_base + a];
                     if cond.is_nullish() {
                         let offset = inst.sbx() as isize;
+                        if offset < 0 {
+                            self.tick_fuel()?;
+                        }
                         self.frames[frame_idx].pc =
                             (self.frames[frame_idx].pc as isize + offset) as usize;
                     }
@@ -5298,6 +5399,9 @@ impl Runtime {
                     let cond = self.regs[reg_base + a];
                     if !cond.is_nullish() {
                         let offset = inst.sbx() as isize;
+                        if offset < 0 {
+                            self.tick_fuel()?;
+                        }
                         self.frames[frame_idx].pc =
                             (self.frames[frame_idx].pc as isize + offset) as usize;
                     }
@@ -5306,6 +5410,9 @@ impl Runtime {
                     let cond = self.regs[reg_base + a];
                     if !cond.is_undefined() {
                         let offset = inst.sbx() as isize;
+                        if offset < 0 {
+                            self.tick_fuel()?;
+                        }
                         self.frames[frame_idx].pc =
                             (self.frames[frame_idx].pc as isize + offset) as usize;
                     }
@@ -5902,7 +6009,19 @@ impl Runtime {
         let iter = self.create_iterator(realm, iterable)?;
         let root_mark = self.push_root(iter);
         let mut out = Vec::new();
+        let mut work = 0usize;
         loop {
+            if let Err(e) = self.alloc_work_step(&mut work) {
+                self.pop_roots(root_mark);
+                return Err(e);
+            }
+            if (work & (WORK_TICK_INTERVAL - 1)) == 0 {
+                let extra = out.len().saturating_mul(std::mem::size_of::<JsValue>());
+                if let Err(e) = self.ensure_heap_bytes(extra) {
+                    self.pop_roots(root_mark);
+                    return Err(e);
+                }
+            }
             match self.iterator_next(realm, iter) {
                 Ok((val, true)) => {
                     let _ = val;

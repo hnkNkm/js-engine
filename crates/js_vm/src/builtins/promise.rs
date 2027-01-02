@@ -413,8 +413,20 @@ fn static_all(
             resolve_promise(rt, out_promise, JsValue::from_array(arr))?;
             return Ok(out_val);
         }
-        for &item in &items {
-            rt.push_root(item);
+        let result_bytes = items
+            .len()
+            .checked_mul(std::mem::size_of::<JsValue>())
+            .ok_or_else(|| VmError::RangeError("Invalid array length".into()))?;
+        if result_bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid array length".into()));
+        }
+        rt.ensure_heap_bytes(result_bytes)?;
+        {
+            let mut root_work = 0usize;
+            for &item in &items {
+                rt.work_step(&mut root_work)?;
+                rt.push_root(item);
+            }
         }
         let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
         let obj_proto = rt.realms[realm.0 as usize].object_proto;
@@ -430,7 +442,9 @@ fn static_all(
         let guard = rt.alloc_promise_guard(realm);
         let reject_fn = rt.alloc_promise_settler_guarded(out_promise, true, guard);
         rt.push_root(reject_fn);
+        let mut work = 0usize;
         for (i, item) in items.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
             let p = promise_resolve_value(rt, realm, item)?;
             let on_fulfill = rt.alloc_promise_all_step(results, remaining_obj, out_promise, i);
             attach_reaction(
@@ -473,8 +487,20 @@ fn static_all_settled(
             resolve_promise(rt, out_promise, JsValue::from_array(arr))?;
             return Ok(out_val);
         }
-        for &item in &items {
-            rt.push_root(item);
+        let result_bytes = items
+            .len()
+            .checked_mul(std::mem::size_of::<JsValue>())
+            .ok_or_else(|| VmError::RangeError("Invalid array length".into()))?;
+        if result_bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid array length".into()));
+        }
+        rt.ensure_heap_bytes(result_bytes)?;
+        {
+            let mut root_work = 0usize;
+            for &item in &items {
+                rt.work_step(&mut root_work)?;
+                rt.push_root(item);
+            }
         }
         let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
         let obj_proto = rt.realms[realm.0 as usize].object_proto;
@@ -487,7 +513,9 @@ fn static_all_settled(
         rt.push_root(JsValue::from_array(results));
         rt.push_root(JsValue::from_object(remaining_obj));
 
+        let mut work = 0usize;
         for (i, item) in items.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
             let p = promise_resolve_value(rt, realm, item)?;
             let on_fulfill =
                 rt.alloc_promise_all_settled_step(results, remaining_obj, out_promise, i, false);
@@ -538,8 +566,20 @@ fn static_any(
             reject_promise(rt, out_promise, agg);
             return Ok(out_val);
         }
-        for &item in &items {
-            rt.push_root(item);
+        let result_bytes = items
+            .len()
+            .checked_mul(std::mem::size_of::<JsValue>())
+            .ok_or_else(|| VmError::RangeError("Invalid array length".into()))?;
+        if result_bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid array length".into()));
+        }
+        rt.ensure_heap_bytes(result_bytes)?;
+        {
+            let mut root_work = 0usize;
+            for &item in &items {
+                rt.work_step(&mut root_work)?;
+                rt.push_root(item);
+            }
         }
         let errors = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
         let obj_proto = rt.realms[realm.0 as usize].object_proto;
@@ -555,7 +595,9 @@ fn static_any(
         let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, out_promise);
         rt.push_root(resolve_fn);
         rt.push_root(reject_fn);
+        let mut work = 0usize;
         for (i, item) in items.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
             let p = promise_resolve_value(rt, realm, item)?;
             let on_reject = rt.alloc_promise_any_reject_step(errors, remaining_obj, i, reject_fn);
             attach_reaction(
@@ -593,13 +635,19 @@ fn static_race(
                 return Ok(out_val);
             }
         };
-        for &item in &items {
-            rt.push_root(item);
+        {
+            let mut root_work = 0usize;
+            for &item in &items {
+                rt.work_step(&mut root_work)?;
+                rt.push_root(item);
+            }
         }
         let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, out_promise);
         rt.push_root(resolve_fn);
         rt.push_root(reject_fn);
+        let mut work = 0usize;
         for item in items {
+            rt.work_step(&mut work)?;
             let p = promise_resolve_value(rt, realm, item)?;
             attach_reaction(
                 rt,

@@ -107,10 +107,41 @@ enum RegNode {
 const MAX_QUANTIFIER: usize = 1024;
 const MAX_PIKE_STEPS: usize = 50_000_000;
 const MAX_BACKTRACK_STEPS: usize = 500_000;
+const TICK_STEP_INTERVAL: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegExpExecError {
     StepLimit,
+    Interrupted,
+}
+
+struct StepLimiter<'a> {
+    steps: usize,
+    limit: usize,
+    tick: &'a mut dyn FnMut() -> bool,
+}
+
+impl StepLimiter<'_> {
+    #[inline]
+    fn step(&mut self) -> Result<(), RegExpExecError> {
+        self.steps += 1;
+        if self.steps > self.limit {
+            return Err(RegExpExecError::StepLimit);
+        }
+        if self.steps & (TICK_STEP_INTERVAL - 1) == 0 && (self.tick)() {
+            return Err(RegExpExecError::Interrupted);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_limit(&self) -> Result<(), RegExpExecError> {
+        if self.steps > self.limit {
+            Err(RegExpExecError::StepLimit)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 pub type CaptureGroups = Vec<Option<(usize, usize)>>;
@@ -261,14 +292,26 @@ impl CompiledRegExp {
         input: &str,
         start_u16: usize,
     ) -> Result<Option<CaptureGroups>, RegExpExecError> {
+        let mut never_interrupt = || false;
+        self.exec_with_tick(input, start_u16, &mut never_interrupt)
+    }
+
+    /// Like `exec`, but polls `tick` periodically (roughly every 4096 VM
+    /// steps); returning `true` from `tick` aborts with `Interrupted`.
+    pub(crate) fn exec_with_tick(
+        &self,
+        input: &str,
+        start_u16: usize,
+        tick: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<CaptureGroups>, RegExpExecError> {
         let chars: Vec<(usize, char)> = input.char_indices().collect();
         let Some(start_idx) = u16_to_char_index(&chars, start_u16, self.unicode) else {
             return Ok(None);
         };
         let saves = if self.needs_backtrack {
-            self.exec_backtrack(input, &chars, start_idx)?
+            self.exec_backtrack(input, &chars, start_idx, tick)?
         } else {
-            self.exec_pike(&chars, start_idx)?
+            self.exec_pike(&chars, start_idx, tick)?
         };
         Ok(saves.map(|saves| self.saves_to_groups(&saves)))
     }
@@ -286,14 +329,23 @@ impl CompiledRegExp {
         groups
     }
 
-    fn exec_pike(&self, chars: &[(usize, char)], start_idx: usize) -> SavesResult {
+    fn exec_pike(
+        &self,
+        chars: &[(usize, char)],
+        start_idx: usize,
+        tick: &mut dyn FnMut() -> bool,
+    ) -> SavesResult {
         let num_slots = self.num_groups * 2;
         let mut current: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut next: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut best: Option<Vec<Option<usize>>> = None;
         let mut seen = vec![usize::MAX; self.code.len()];
         let end_start = if self.sticky { start_idx } else { chars.len() };
-        let mut steps = 0usize;
+        let mut steps = StepLimiter {
+            steps: 0,
+            limit: MAX_PIKE_STEPS,
+            tick,
+        };
 
         for idx in start_idx..=chars.len() {
             let gen = idx - start_idx;
@@ -318,10 +370,7 @@ impl CompiledRegExp {
             let ch_opt = chars.get(idx).map(|&(_, c)| c);
             let next_gen = gen + 1;
             for (pc, saves) in current.drain(..) {
-                steps += 1;
-                if steps > MAX_PIKE_STEPS {
-                    return Err(RegExpExecError::StepLimit);
-                }
+                steps.step()?;
                 match &self.code[pc] {
                     RegInst::Match => {
                         best = Some(saves);
@@ -406,7 +455,7 @@ impl CompiledRegExp {
         chars: &[(usize, char)],
         start_idx: usize,
         initial_saves: SaveSlots,
-        steps: &mut usize,
+        steps: &mut StepLimiter<'_>,
     ) -> SavesResult {
         let mut current: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
         let mut next: Vec<(usize, Vec<Option<usize>>)> = Vec::new();
@@ -430,10 +479,7 @@ impl CompiledRegExp {
             let ch_opt = chars.get(idx).map(|&(_, c)| c);
             let next_gen = (idx - start_idx) + 1;
             for (pc, saves) in current.drain(..) {
-                *steps += 1;
-                if *steps > MAX_PIKE_STEPS {
-                    return Err(RegExpExecError::StepLimit);
-                }
+                steps.step()?;
                 match &self.code[pc] {
                     RegInst::Match => {
                         best = Some(saves);
@@ -520,12 +566,9 @@ impl CompiledRegExp {
         idx: usize,
         seen: &mut [usize],
         gen: usize,
-        steps: &mut usize,
+        steps: &mut StepLimiter<'_>,
     ) -> Result<(), RegExpExecError> {
-        *steps += 1;
-        if *steps > MAX_PIKE_STEPS {
-            return Err(RegExpExecError::StepLimit);
-        }
+        steps.step()?;
         if pc >= self.code.len() || seen[pc] == gen {
             return Ok(());
         }
@@ -608,10 +651,15 @@ impl CompiledRegExp {
         input: &str,
         chars: &[(usize, char)],
         start_idx: usize,
+        tick: &mut dyn FnMut() -> bool,
     ) -> SavesResult {
         let num_slots = self.num_groups * 2;
         let end_start = if self.sticky { start_idx } else { chars.len() };
-        let mut steps = 0usize;
+        let mut steps = StepLimiter {
+            steps: 0,
+            limit: MAX_BACKTRACK_STEPS,
+            tick,
+        };
         for start in start_idx..=end_start {
             let saves = vec![None; num_slots];
             if let Some((found, _end)) =
@@ -632,7 +680,7 @@ impl CompiledRegExp {
         initial_saves: SaveSlots,
         required_end: Option<usize>,
         max_end: Option<usize>,
-        steps: &mut usize,
+        steps: &mut StepLimiter<'_>,
     ) -> BtMatchResult {
         struct BtFrame {
             pc: usize,
@@ -658,10 +706,7 @@ impl CompiledRegExp {
         }
 
         loop {
-            *steps += 1;
-            if *steps > MAX_BACKTRACK_STEPS {
-                return Err(RegExpExecError::StepLimit);
-            }
+            steps.step()?;
             match &self.code[pc] {
                 RegInst::Match => {
                     if required_end.is_none() || required_end == Some(idx) {
@@ -854,9 +899,7 @@ impl CompiledRegExp {
                         };
                         if lo <= hi {
                             for candidate in lo..=hi {
-                                if *steps > MAX_BACKTRACK_STEPS {
-                                    return Err(RegExpExecError::StepLimit);
-                                }
+                                steps.check_limit()?;
                                 let mut sub_saves = saves.clone();
                                 for slot in groups_slot_range(*group_start, *group_end) {
                                     if slot < sub_saves.len() {

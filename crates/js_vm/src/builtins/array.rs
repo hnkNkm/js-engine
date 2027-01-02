@@ -85,6 +85,16 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, AtomId::ARRAY, ctor_val);
 }
 
+fn check_array_len(len: usize, message: &str) -> Result<usize, VmError> {
+    let bytes = len
+        .checked_mul(std::mem::size_of::<JsValue>())
+        .ok_or_else(|| VmError::RangeError(message.into()))?;
+    if bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError(message.into()));
+    }
+    Ok(bytes)
+}
+
 fn ctor_array(
     rt: &mut Runtime,
     _realm: RealmId,
@@ -97,8 +107,18 @@ fn ctor_array(
         if !len.is_finite() || len < 0.0 || len.fract() != 0.0 {
             return Err(VmError::RangeError("invalid array length".into()));
         }
+        if len > usize::MAX as f64 {
+            return Err(VmError::RangeError("invalid array length".into()));
+        }
         let n = len as usize;
-        let arr = rt.heap.alloc_array(vec![JsValue::UNDEFINED; n]);
+        let bytes = check_array_len(n, "invalid array length")?;
+        rt.ensure_heap_bytes(bytes.saturating_add(32))?;
+        let mut elements = Vec::new();
+        elements
+            .try_reserve_exact(n)
+            .map_err(|_| VmError::OutOfMemory)?;
+        elements.resize(n, JsValue::UNDEFINED);
+        let arr = rt.heap.alloc_array(elements);
         return Ok(JsValue::from_array(arr));
     }
     let arr = rt.heap.alloc_array(args.to_vec());
@@ -144,12 +164,32 @@ fn static_from(
         rt.push_root(cb);
     }
     rt.push_root(this_arg);
+    let mut work = 0usize;
     let mut items = if let Some(arr_id) = src.as_array() {
-        rt.heap.arrays.get(arr_id.0).elements.clone()
+        let elems = rt.heap.arrays.get(arr_id.0).elements.clone();
+        for &v in &elems {
+            if let Err(err) = rt.work_step(&mut work) {
+                rt.pop_roots(root_start);
+                return Err(err);
+            }
+            rt.push_root(v);
+        }
+        elems
     } else if src.is_string() {
         let s = rt.format_value(src);
         let mut out = Vec::new();
         for ch in s.chars() {
+            if let Err(err) = rt.alloc_work_step(&mut work) {
+                rt.pop_roots(root_start);
+                return Err(err);
+            }
+            if (work & 1023) == 0 {
+                let extra = out.len().saturating_mul(std::mem::size_of::<JsValue>());
+                if let Err(err) = rt.ensure_heap_bytes(extra) {
+                    rt.pop_roots(root_start);
+                    return Err(err);
+                }
+            }
             let mut buf = [0u8; 4];
             let part = ch.encode_utf8(&mut buf);
             let v = rt.alloc_string_value(part);
@@ -157,38 +197,160 @@ fn static_from(
             out.push(v);
         }
         out
-    } else if let Ok(collected) = rt.collect_iterable(realm, src) {
-        collected
-    } else if let Some(obj_id) = src.as_object() {
-        let len_val = rt.get_object_prop_with_getter(realm, obj_id, AtomId::LENGTH.into())?;
-        let len = len_val.to_number_lossy().max(0.0) as usize;
-        let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            let k_atom = rt.atoms.intern(&i.to_string());
-            let v = rt.get_object_prop_with_getter(realm, obj_id, k_atom.into())?;
-            rt.push_root(v);
-            out.push(v);
-        }
-        out
     } else {
-        Vec::new()
+        match rt.collect_iterable(realm, src) {
+            Ok(collected) => {
+                for &it in &collected {
+                    if let Err(err) = rt.work_step(&mut work) {
+                        rt.pop_roots(root_start);
+                        return Err(err);
+                    }
+                    rt.push_root(it);
+                }
+                collected
+            }
+            Err(err @ (VmError::Interrupted | VmError::OutOfMemory)) => {
+                rt.pop_roots(root_start);
+                return Err(err);
+            }
+            Err(_) => {
+                if let Some(obj_id) = src.as_object() {
+                    let len_val = match rt.get_object_prop_with_getter(
+                        realm,
+                        obj_id,
+                        AtomId::LENGTH.into(),
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            rt.pop_roots(root_start);
+                            return Err(err);
+                        }
+                    };
+                    let len_f = len_val.to_number_lossy();
+                    if len_f.is_nan() || len_f <= 0.0 {
+                        Vec::new()
+                    } else {
+                        if !len_f.is_finite() {
+                            rt.pop_roots(root_start);
+                            return Err(VmError::RangeError("Invalid array length".into()));
+                        }
+                        let len_trunc = len_f.trunc();
+                        let max_len = (crate::vm::MAX_SINGLE_ALLOC_BYTES
+                            / std::mem::size_of::<JsValue>())
+                            as f64;
+                        if len_trunc > max_len {
+                            rt.pop_roots(root_start);
+                            return Err(VmError::RangeError("Invalid array length".into()));
+                        }
+                        let len = len_trunc as usize;
+                        let bytes = match check_array_len(len, "Invalid array length") {
+                            Ok(b) => b,
+                            Err(err) => {
+                                rt.pop_roots(root_start);
+                                return Err(err);
+                            }
+                        };
+                        if let Err(err) = rt.ensure_heap_bytes(bytes) {
+                            rt.pop_roots(root_start);
+                            return Err(err);
+                        }
+                        let mut out = Vec::new();
+                        if out.try_reserve_exact(len).is_err() {
+                            rt.pop_roots(root_start);
+                            return Err(VmError::OutOfMemory);
+                        }
+                        for i in 0..len {
+                            if let Err(err) = rt.alloc_work_step(&mut work) {
+                                rt.pop_roots(root_start);
+                                return Err(err);
+                            }
+                            if (work & 1023) == 0 {
+                                let extra =
+                                    out.len().saturating_mul(std::mem::size_of::<JsValue>());
+                                if let Err(err) = rt.ensure_heap_bytes(extra) {
+                                    rt.pop_roots(root_start);
+                                    return Err(err);
+                                }
+                            }
+                            let k_atom = rt.atoms.intern(&i.to_string());
+                            let v = match rt.get_object_prop_with_getter(
+                                realm,
+                                obj_id,
+                                k_atom.into(),
+                            ) {
+                                Ok(v) => v,
+                                Err(err) => {
+                                    rt.pop_roots(root_start);
+                                    return Err(err);
+                                }
+                            };
+                            rt.push_root(v);
+                            out.push(v);
+                        }
+                        out
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
+        }
     };
-    for &it in &items {
-        rt.push_root(it);
-    }
     if let Some(cb) = map_fn {
-        let mut mapped = Vec::with_capacity(items.len());
+        let mapped_bytes = match check_array_len(items.len(), "Invalid array length") {
+            Ok(b) => b,
+            Err(err) => {
+                rt.pop_roots(root_start);
+                return Err(err);
+            }
+        };
+        if let Err(err) = rt.ensure_heap_bytes(mapped_bytes) {
+            rt.pop_roots(root_start);
+            return Err(err);
+        }
+        let mut mapped = Vec::new();
+        if mapped.try_reserve_exact(items.len()).is_err() {
+            rt.pop_roots(root_start);
+            return Err(VmError::OutOfMemory);
+        }
         for (i, item) in items.drain(..).enumerate() {
-            let res = rt.call_value(realm, cb, this_arg, &[item, JsValue::from_int32(i as i32)])?;
+            if let Err(err) = rt.work_step(&mut work) {
+                rt.pop_roots(root_start);
+                return Err(err);
+            }
+            let res =
+                match rt.call_value(realm, cb, this_arg, &[item, JsValue::from_int32(i as i32)]) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        rt.pop_roots(root_start);
+                        return Err(err);
+                    }
+                };
             rt.push_root(res);
             mapped.push(res);
         }
-        rt.gc_safepoint()?;
+        if let Err(err) = rt.gc_safepoint() {
+            rt.pop_roots(root_start);
+            return Err(err);
+        }
         let out_arr = JsValue::from_array(rt.heap.alloc_array(mapped));
         rt.pop_roots(root_start);
         return Ok(out_arr);
     }
-    rt.gc_safepoint()?;
+    let out_bytes = match check_array_len(items.len(), "Invalid array length") {
+        Ok(b) => b,
+        Err(err) => {
+            rt.pop_roots(root_start);
+            return Err(err);
+        }
+    };
+    if let Err(err) = rt.ensure_heap_bytes(out_bytes) {
+        rt.pop_roots(root_start);
+        return Err(err);
+    }
+    if let Err(err) = rt.gc_safepoint() {
+        rt.pop_roots(root_start);
+        return Err(err);
+    }
     let out_arr = JsValue::from_array(rt.heap.alloc_array(items));
     rt.pop_roots(root_start);
     Ok(out_arr)
@@ -257,17 +419,25 @@ fn host_prop_set(
     Ok(())
 }
 
+fn check_array_like_length(len: usize) -> Result<usize, VmError> {
+    let max_len = crate::vm::MAX_SINGLE_ALLOC_BYTES / std::mem::size_of::<JsValue>();
+    if len > max_len {
+        return Err(VmError::RangeError("Invalid array length".into()));
+    }
+    Ok(len)
+}
+
 fn array_like_len(rt: &mut Runtime, realm: RealmId, this: JsValue) -> Result<usize, VmError> {
     if let Some(arr) = this.as_array() {
         return Ok(rt.heap.arrays.get(arr.0).elements.len());
     }
     if let Some(obj) = this.as_object() {
         let v = rt.get_object_prop_with_getter(realm, obj, AtomId::LENGTH.into())?;
-        return Ok(to_length(v.to_number_lossy()));
+        return check_array_like_length(to_length(v.to_number_lossy()));
     }
     if this.is_host_object() {
         let v = host_prop_get(rt, realm, this, AtomId::LENGTH)?.unwrap_or(JsValue::UNDEFINED);
-        return Ok(to_length(v.to_number_lossy()));
+        return check_array_like_length(to_length(v.to_number_lossy()));
     }
     Err(VmError::TypeError(
         "Array method called on non-object".into(),
@@ -384,7 +554,9 @@ fn array_like_values(
 ) -> Result<Vec<JsValue>, VmError> {
     let len = array_like_len(rt, realm, this)?;
     let mut out = Vec::with_capacity(len.min(4096));
+    let mut work = 0usize;
     for i in 0..len {
+        rt.work_step(&mut work)?;
         let v = array_like_get(rt, realm, this, i)?;
         rt.push_root(v);
         out.push(v);
@@ -488,7 +660,12 @@ fn proto_shift(
             }
         };
         rt.push_root(first);
+        let mut work = 0usize;
         for i in 1..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let v = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -528,8 +705,28 @@ fn proto_unshift(
         let len = array_like_len(rt, realm, this)?;
         let root = rt.push_root(this);
         let n = args.len();
-        let mut vals = Vec::with_capacity(len);
+        let bytes = match check_array_len(len, "Invalid array length") {
+            Ok(b) => b,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        if let Err(e) = rt.ensure_heap_bytes(bytes) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        let mut vals = Vec::new();
+        if vals.try_reserve_exact(len).is_err() {
+            rt.pop_roots(root);
+            return Err(VmError::OutOfMemory);
+        }
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let v = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -596,8 +793,29 @@ fn proto_slice(
             .filter(|v| !v.is_undefined())
             .map(|v| normalize_index(v.to_number_lossy() as i64, len))
             .unwrap_or(len);
+        let count = end.saturating_sub(start);
+        let bytes = match check_array_len(count, "Invalid array length") {
+            Ok(b) => b,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        if let Err(e) = rt.ensure_heap_bytes(bytes) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         let mut sliced = Vec::new();
+        if sliced.try_reserve_exact(count).is_err() {
+            rt.pop_roots(root);
+            return Err(VmError::OutOfMemory);
+        }
+        let mut work = 0usize;
         for i in start..end {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let v = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -608,14 +826,16 @@ fn proto_slice(
             rt.push_root(v);
             sliced.push(v);
         }
-        rt.gc_safepoint()?;
+        if let Err(e) = rt.gc_safepoint() {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         let arr = JsValue::from_array(rt.heap.alloc_array(sliced));
         rt.pop_roots(root);
         return Ok(arr);
     }
     let id = require_array(this)?;
-    let els = &rt.heap.arrays.get(id.0).elements;
-    let len = els.len();
+    let len = rt.heap.arrays.get(id.0).elements.len();
     let start = args
         .first()
         .map(|v| normalize_index(v.to_number_lossy() as i64, len))
@@ -626,7 +846,9 @@ fn proto_slice(
         .map(|v| normalize_index(v.to_number_lossy() as i64, len))
         .unwrap_or(len);
     let sliced = if start < end {
-        els[start..end].to_vec()
+        let bytes = check_array_len(end - start, "Invalid array length")?;
+        rt.ensure_heap_bytes(bytes)?;
+        rt.heap.arrays.get(id.0).elements[start..end].to_vec()
     } else {
         Vec::new()
     };
@@ -691,11 +913,16 @@ fn proto_concat(
             rt.push_root(this);
             out.push(this);
         }
+        let mut work = 0usize;
         for &arg in args {
             rt.push_root(arg);
             if let Some(other) = arg.as_array() {
                 let els = rt.heap.arrays.get(other.0).elements.clone();
                 for el in els {
+                    if let Err(e) = rt.work_step(&mut work) {
+                        rt.pop_roots(root);
+                        return Err(e);
+                    }
                     rt.push_root(el);
                     out.push(el);
                 }
@@ -703,16 +930,45 @@ fn proto_concat(
                 out.push(arg);
             }
         }
-        rt.gc_safepoint()?;
+        let bytes = match check_array_len(out.len(), "Invalid array length") {
+            Ok(b) => b,
+            Err(e) => {
+                rt.pop_roots(root);
+                return Err(e);
+            }
+        };
+        if let Err(e) = rt.ensure_heap_bytes(bytes) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        if let Err(e) = rt.gc_safepoint() {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         let arr = JsValue::from_array(rt.heap.alloc_array(out));
         rt.pop_roots(root);
         return Ok(arr);
     }
     let id = require_array(this)?;
-    let mut out = rt.heap.arrays.get(id.0).elements.clone();
+    let mut total_len = rt.heap.arrays.get(id.0).elements.len();
     for &arg in args {
         if let Some(other) = arg.as_array() {
-            out.extend_from_slice(&rt.heap.arrays.get(other.0).elements);
+            total_len = total_len.saturating_add(rt.heap.arrays.get(other.0).elements.len());
+        } else {
+            total_len = total_len.saturating_add(1);
+        }
+    }
+    let bytes = check_array_len(total_len, "Invalid array length")?;
+    rt.ensure_heap_bytes(bytes)?;
+    let mut out = rt.heap.arrays.get(id.0).elements.clone();
+    let mut work = 0usize;
+    for &arg in args {
+        if let Some(other) = arg.as_array() {
+            let els = rt.heap.arrays.get(other.0).elements.clone();
+            for el in els {
+                rt.work_step(&mut work)?;
+                out.push(el);
+            }
         } else {
             out.push(arg);
         }
@@ -742,7 +998,12 @@ fn proto_index_of(
             .get(1)
             .map(|v| normalize_index(v.to_number_lossy() as i64, len))
             .unwrap_or(0);
+        let mut work = 0usize;
         for i in from..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -765,7 +1026,9 @@ fn proto_index_of(
         .get(1)
         .map(|v| normalize_index(v.to_number_lossy() as i64, els.len()))
         .unwrap_or(0);
+    let mut work = 0usize;
     for (i, &el) in els.iter().enumerate().skip(from) {
+        rt.work_step(&mut work)?;
         if rt.strict_eq(el, needle) {
             return Ok(JsValue::from_int32(i as i32));
         }
@@ -791,7 +1054,12 @@ fn proto_last_index_of(
         let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
         rt.push_root(needle);
         let mut i = len;
+        let mut work = 0usize;
         while i > 0 {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             i -= 1;
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
@@ -811,7 +1079,9 @@ fn proto_last_index_of(
     let id = require_array(this)?;
     let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let els = rt.heap.arrays.get(id.0).elements.clone();
+    let mut work = 0usize;
     for (i, &el) in els.iter().enumerate().rev() {
+        rt.work_step(&mut work)?;
         if rt.strict_eq(el, needle) {
             return Ok(JsValue::from_int32(i as i32));
         }
@@ -840,7 +1110,12 @@ fn proto_includes(
             .get(1)
             .map(|v| normalize_index(v.to_number_lossy() as i64, len))
             .unwrap_or(0);
+        let mut work = 0usize;
         for i in from..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -859,7 +1134,9 @@ fn proto_includes(
     let id = require_array(this)?;
     let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let els = rt.heap.arrays.get(id.0).elements.clone();
+    let mut work = 0usize;
     for &el in &els {
+        rt.work_step(&mut work)?;
         if same_value_zero(rt, el, needle) {
             return Ok(JsValue::TRUE);
         }
@@ -905,7 +1182,13 @@ fn proto_join(
             }
         };
         let mut parts = Vec::with_capacity(len.min(4096));
+        let mut work = 0usize;
+        let mut est_len = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -913,11 +1196,27 @@ fn proto_join(
                     return Err(e);
                 }
             };
-            if el.is_nullish() {
-                parts.push(String::new());
+            let part = if el.is_nullish() {
+                String::new()
             } else {
-                parts.push(rt.format_value(el));
+                rt.format_value(el)
+            };
+            est_len = est_len.saturating_add(part.len()).saturating_add(sep.len());
+            if est_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+                rt.pop_roots(root);
+                return Err(VmError::RangeError("Invalid string length".into()));
             }
+            parts.push(part);
+            if (work & 1023) == 0 {
+                if let Err(e) = rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24)) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
+            }
+        }
+        if let Err(e) = rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24)) {
+            rt.pop_roots(root);
+            return Err(e);
         }
         let joined = parts.join(&sep);
         let out = rt.alloc_string_value(&joined);
@@ -932,13 +1231,25 @@ fn proto_join(
     };
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let mut parts = Vec::with_capacity(els.len());
+    let mut work = 0usize;
+    let mut est_len = 0usize;
     for el in els {
-        if el.is_nullish() {
-            parts.push(String::new());
+        rt.work_step(&mut work)?;
+        let part = if el.is_nullish() {
+            String::new()
         } else {
-            parts.push(rt.format_value(el));
+            rt.format_value(el)
+        };
+        est_len = est_len.saturating_add(part.len()).saturating_add(sep.len());
+        if est_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid string length".into()));
+        }
+        parts.push(part);
+        if (work & 1023) == 0 {
+            rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
         }
     }
+    rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
     let joined = parts.join(&sep);
     Ok(rt.alloc_string_value(&joined))
 }
@@ -973,8 +1284,12 @@ fn proto_sort(
     let id = require_array(this)?;
     ensure_mutable_array(rt, id)?;
     let cmp = args.first().copied().filter(|v| !v.is_undefined());
+    let els_len = rt.heap.arrays.get(id.0).elements.len();
+    let bytes = check_array_len(els_len, "Invalid array length")?;
+    rt.ensure_heap_bytes(bytes)?;
     let mut els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
+    let mut work = 0usize;
     if let Some(cb) = cmp {
         if !cb.is_function() {
             rt.pop_roots(root_mark);
@@ -988,6 +1303,10 @@ fn proto_sort(
             let key = els[i];
             let mut j = i;
             while j > 0 {
+                if let Err(e) = rt.work_step(&mut work) {
+                    rt.pop_roots(root_mark);
+                    return Err(e);
+                }
                 let res = rt.call_value(realm, cb, JsValue::UNDEFINED, &[els[j - 1], key]);
                 let ord = match res {
                     Ok(v) => v.to_number_lossy(),
@@ -1006,13 +1325,23 @@ fn proto_sort(
             els[j] = key;
         }
     } else {
+        let mut aborted = false;
         els.sort_by(|&a, &b| {
+            if !aborted && rt.work_step(&mut work).is_err() {
+                aborted = true;
+            }
+            if aborted {
+                return Ordering::Equal;
+            }
             let sa = rt.format_value(a);
             let sb = rt.format_value(b);
             sa.cmp(&sb)
         });
+        if aborted {
+            rt.pop_roots(root_mark);
+            return Err(VmError::Interrupted);
+        }
     }
-    let _ = Ordering::Equal;
     rt.pop_roots(root_mark);
     rt.heap.arrays.get_mut(id.0).elements = els;
     Ok(this)
@@ -1028,8 +1357,7 @@ fn proto_fill(
     ensure_mutable_array(rt, id)?;
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     rt.heap.write_barrier(val);
-    let els = &mut rt.heap.arrays.get_mut(id.0).elements;
-    let len = els.len();
+    let len = rt.heap.arrays.get(id.0).elements.len();
     let start = args
         .get(1)
         .map(|v| normalize_index(v.to_number_lossy() as i64, len))
@@ -1039,23 +1367,33 @@ fn proto_fill(
         .filter(|v| !v.is_undefined())
         .map(|v| normalize_index(v.to_number_lossy() as i64, len))
         .unwrap_or(len);
-    for slot in els.iter_mut().take(end).skip(start) {
-        *slot = val;
+    let mut work = 0usize;
+    for i in start..end {
+        rt.work_step(&mut work)?;
+        rt.heap.arrays.get_mut(id.0).elements[i] = val;
     }
     Ok(this)
 }
 
-fn flatten_into(rt: &Runtime, els: &[JsValue], depth: i32, out: &mut Vec<JsValue>) {
+fn flatten_into(
+    rt: &mut Runtime,
+    els: &[JsValue],
+    depth: i32,
+    out: &mut Vec<JsValue>,
+    work: &mut usize,
+) -> Result<(), VmError> {
     for &el in els {
+        rt.work_step(work)?;
         if depth > 0 {
             if let Some(sub_id) = el.as_array() {
                 let sub = rt.heap.arrays.get(sub_id.0).elements.clone();
-                flatten_into(rt, &sub, depth - 1, out);
+                flatten_into(rt, &sub, depth - 1, out, work)?;
                 continue;
             }
         }
         out.push(el);
     }
+    Ok(())
 }
 
 fn proto_flat(
@@ -1072,7 +1410,10 @@ fn proto_flat(
         .unwrap_or(1);
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let mut out = Vec::new();
-    flatten_into(rt, &els, depth, &mut out);
+    let mut work = 0usize;
+    flatten_into(rt, &els, depth, &mut out, &mut work)?;
+    let bytes = check_array_len(out.len(), "Invalid array length")?;
+    rt.ensure_heap_bytes(bytes)?;
     rt.gc_safepoint()?;
     Ok(JsValue::from_array(rt.heap.alloc_array(out)))
 }
@@ -1099,7 +1440,12 @@ fn proto_for_each(
                 return Err(e);
             }
         };
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1131,7 +1477,12 @@ fn proto_for_each(
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         if let Err(e) = rt.call_value(
             realm,
             cb,
@@ -1167,7 +1518,12 @@ fn proto_map(
             }
         };
         let mut out = Vec::with_capacity(len.min(4096));
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1205,10 +1561,20 @@ fn proto_map(
         return Err(VmError::TypeError("map callback must be a function".into()));
     }
     let els = rt.heap.arrays.get(id.0).elements.clone();
-    let mut out = Vec::with_capacity(els.len());
+    let out_bytes = check_array_len(els.len(), "Invalid array length")?;
+    rt.ensure_heap_bytes(out_bytes)?;
+    let mut out = Vec::new();
+    if out.try_reserve_exact(els.len()).is_err() {
+        return Err(VmError::OutOfMemory);
+    }
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let mapped = match rt.call_value(
             realm,
             cb,
@@ -1253,7 +1619,12 @@ fn proto_filter(
             }
         };
         let mut out = Vec::new();
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1297,7 +1668,12 @@ fn proto_filter(
     let mut out = Vec::new();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let keep = match rt.call_value(
             realm,
             cb,
@@ -1411,7 +1787,12 @@ fn proto_reduce(
     };
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, &el) in els.iter().enumerate().skip(start_idx) {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let acc_root = rt.push_root(acc);
         let res = rt.call_value(
             realm,
@@ -1473,7 +1854,12 @@ fn proto_reduce_right(
         };
         let mut acc_mark = rt.push_root(acc);
         let mut i = end;
+        let mut work = 0usize;
         while i > 0 {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             i -= 1;
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
@@ -1525,7 +1911,12 @@ fn proto_reduce_right(
     };
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for i in (0..start).rev() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let acc_root = rt.push_root(acc);
         let res = rt.call_value(
             realm,
@@ -1568,7 +1959,12 @@ fn proto_find(
                 return Err(e);
             }
         };
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1607,7 +2003,12 @@ fn proto_find(
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let found = match rt.call_value(
             realm,
             cb,
@@ -1651,7 +2052,12 @@ fn proto_find_index(
                 return Err(e);
             }
         };
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1690,7 +2096,12 @@ fn proto_find_index(
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let found = match rt.call_value(
             realm,
             cb,
@@ -1731,7 +2142,12 @@ fn proto_flat_map(
     rt.push_root(cb);
     rt.push_root(this_arg);
     let mut out = Vec::new();
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let mapped = match rt.call_value(
             realm,
             cb,
@@ -1786,7 +2202,12 @@ fn proto_find_last(
             }
         };
         let mut i = len;
+        let mut work = 0usize;
         while i > 0 {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             i -= 1;
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
@@ -1828,7 +2249,12 @@ fn proto_find_last(
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate().rev() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let found = match rt.call_value(
             realm,
             cb,
@@ -1875,7 +2301,12 @@ fn proto_find_last_index(
             }
         };
         let mut i = len;
+        let mut work = 0usize;
         while i > 0 {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             i -= 1;
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
@@ -1917,7 +2348,12 @@ fn proto_find_last_index(
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate().rev() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let found = match rt.call_value(
             realm,
             cb,
@@ -1949,7 +2385,9 @@ fn proto_to_reversed(
     let mut els = rt.heap.arrays.get(id.0).elements.clone();
     els.reverse();
     let root = rt.push_root(this);
+    let mut work = 0usize;
     for &v in &els {
+        rt.work_step(&mut work)?;
         rt.push_root(v);
     }
     rt.gc_safepoint()?;
@@ -1994,7 +2432,9 @@ fn proto_to_spliced(
     let insert = if args.len() > 2 { &args[2..] } else { &[] };
     els.splice(start..start + delete_count, insert.iter().copied());
     let root = rt.push_root(this);
+    let mut work = 0usize;
     for &v in &els {
+        rt.work_step(&mut work)?;
         rt.push_root(v);
     }
     rt.gc_safepoint()?;
@@ -2025,7 +2465,9 @@ fn proto_with(
     let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     els[idx as usize] = val;
     let root = rt.push_root(this);
+    let mut work = 0usize;
     for &v in &els {
+        rt.work_step(&mut work)?;
         rt.push_root(v);
     }
     rt.gc_safepoint()?;
@@ -2056,7 +2498,12 @@ fn proto_every(
                 return Err(e);
             }
         };
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2095,7 +2542,12 @@ fn proto_every(
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let ok = match rt.call_value(
             realm,
             cb,
@@ -2139,7 +2591,12 @@ fn proto_some(
                 return Err(e);
             }
         };
+        let mut work = 0usize;
         for i in 0..len {
+            if let Err(e) = rt.work_step(&mut work) {
+                rt.pop_roots(root);
+                return Err(e);
+            }
             let el = match array_like_get(rt, realm, this, i) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2178,7 +2635,12 @@ fn proto_some(
     let els = rt.heap.arrays.get(id.0).elements.clone();
     let root_mark = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (i, el) in els.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root_mark);
+            return Err(e);
+        }
         let ok = match rt.call_value(
             realm,
             cb,
@@ -2271,12 +2733,14 @@ fn proto_copy_within(
             return Ok(this);
         }
         let tmp = els[start..start + count].to_vec();
+        let mut work = 0usize;
         for &v in &tmp {
+            rt.work_step(&mut work)?;
             rt.heap.write_barrier(v);
         }
-        let els = &mut rt.heap.arrays.get_mut(id.0).elements;
         for (j, v) in tmp.into_iter().enumerate() {
-            els[target + j] = v;
+            rt.work_step(&mut work)?;
+            rt.heap.arrays.get_mut(id.0).elements[target + j] = v;
         }
         return Ok(this);
     }
@@ -2293,8 +2757,28 @@ fn proto_copy_within(
     let start = normalize_index(start_arg, len);
     let end = end_arg.map(|v| normalize_index(v, len)).unwrap_or(len);
     let count = end.saturating_sub(start).min(len.saturating_sub(target));
-    let mut tmp = Vec::with_capacity(count);
+    let bytes = match check_array_len(count, "Invalid array length") {
+        Ok(b) => b,
+        Err(e) => {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+    };
+    if let Err(e) = rt.ensure_heap_bytes(bytes) {
+        rt.pop_roots(root);
+        return Err(e);
+    }
+    let mut tmp = Vec::new();
+    if tmp.try_reserve_exact(count).is_err() {
+        rt.pop_roots(root);
+        return Err(VmError::OutOfMemory);
+    }
+    let mut work = 0usize;
     for i in 0..count {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         let v = match array_like_get(rt, realm, this, start + i) {
             Ok(v) => v,
             Err(e) => {
@@ -2306,6 +2790,10 @@ fn proto_copy_within(
         tmp.push(v);
     }
     for (j, &v) in tmp.iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         if let Err(e) = array_like_set(rt, realm, this, target + j, v) {
             rt.pop_roots(root);
             return Err(e);

@@ -1,5 +1,11 @@
 use std::cmp::Ordering;
 
+/// Maximum number of bits accepted by BigInt shift/bit-width operations.
+pub const MAX_BIGINT_BITS: usize = 1_000_000;
+const MAX_BIGINT_PARSE_DIGITS: usize = 10_000;
+const MAX_BIGINT_POW_BITS: usize = 100_000;
+const MAX_BIGINT_STRING_BITS: usize = 65_536;
+
 /// Zero-dependency arbitrary-precision signed integer (`BigInt`).
 ///
 /// Representation:
@@ -34,6 +40,22 @@ impl JsBigInt {
     #[inline]
     pub const fn is_negative(&self) -> bool {
         self.sign < 0
+    }
+
+    /// Heap bytes used by this value's limb vector (excluding the fixed
+    /// arena-slot overhead counted separately).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.limbs.len().saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    fn bit_len(&self) -> usize {
+        match self.limbs.last() {
+            Some(&top) if top != 0 => {
+                (self.limbs.len() - 1) * 32 + (32 - top.leading_zeros() as usize)
+            }
+            _ => 0,
+        }
     }
 
     fn normalize(mut sign: i8, mut limbs: Vec<u32>) -> Self {
@@ -127,6 +149,9 @@ impl JsBigInt {
         if digits.is_empty() {
             return Err(format!("Cannot convert {input} to a BigInt"));
         }
+        if digits.len() > MAX_BIGINT_PARSE_DIGITS {
+            return Err("Maximum BigInt size exceeded".into());
+        }
         let mut acc = Self::zero();
         for ch in digits.chars() {
             let Some(d) = ch.to_digit(radix) else {
@@ -149,6 +174,9 @@ impl JsBigInt {
         }
         if self.is_zero() {
             return Ok("0".into());
+        }
+        if self.bit_len() > MAX_BIGINT_STRING_BITS {
+            return Err("Maximum BigInt size exceeded".into());
         }
         const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
         let mut rem_limbs = self.limbs.clone();
@@ -308,6 +336,9 @@ impl JsBigInt {
         let Some(mut e) = exp.to_usize_checked() else {
             return Err("BigInt exponent too large".into());
         };
+        if self.bit_len().saturating_mul(e) > MAX_BIGINT_POW_BITS {
+            return Err("Maximum BigInt size exceeded".into());
+        }
         let mut base = self.clone();
         let mut result = Self::from_u64(1);
         while e > 0 {
@@ -460,7 +491,7 @@ impl JsBigInt {
             let Some(n) = shift.to_usize_checked() else {
                 return Err("Maximum BigInt size exceeded".into());
             };
-            if n > 1_000_000 {
+            if n > MAX_BIGINT_BITS {
                 return Err("Maximum BigInt size exceeded".into());
             }
             Ok(self.shl_u32(n))
@@ -471,9 +502,12 @@ impl JsBigInt {
         self.shl(&shift.neg())
     }
 
-    pub fn as_uint_n(&self, bits: usize) -> Self {
+    pub fn try_as_uint_n(&self, bits: usize) -> Result<Self, String> {
+        if bits > MAX_BIGINT_BITS {
+            return Err("Maximum BigInt size exceeded".into());
+        }
         if bits == 0 {
-            return Self::zero();
+            return Ok(Self::zero());
         }
         let words = bits.div_ceil(32);
         let mut v = self.to_twos_complement(words);
@@ -482,23 +516,34 @@ impl JsBigInt {
             let mask = (1u32 << rem_bits) - 1;
             v[words - 1] &= mask;
         }
-        Self::normalize(1, v)
+        Ok(Self::normalize(1, v))
     }
 
-    pub fn as_int_n(&self, bits: usize) -> Self {
-        if bits == 0 {
-            return Self::zero();
+    pub fn as_uint_n(&self, bits: usize) -> Self {
+        self.try_as_uint_n(bits).unwrap_or_else(|_| Self::zero())
+    }
+
+    pub fn try_as_int_n(&self, bits: usize) -> Result<Self, String> {
+        if bits > MAX_BIGINT_BITS {
+            return Err("Maximum BigInt size exceeded".into());
         }
-        let u = self.as_uint_n(bits);
+        if bits == 0 {
+            return Ok(Self::zero());
+        }
+        let u = self.try_as_uint_n(bits)?;
         let high_word = (bits - 1) / 32;
         let high_bit = (bits - 1) % 32;
         let is_neg = (u.limbs.get(high_word).copied().unwrap_or(0) & (1u32 << high_bit)) != 0;
         if is_neg {
             let modulus = Self::from_u64(1).shl_u32(bits);
-            u.sub(&modulus)
+            Ok(u.sub(&modulus))
         } else {
-            u
+            Ok(u)
         }
+    }
+
+    pub fn as_int_n(&self, bits: usize) -> Self {
+        self.try_as_int_n(bits).unwrap_or_else(|_| Self::zero())
     }
 }
 

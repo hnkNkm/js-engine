@@ -125,7 +125,12 @@ fn ctor_weak_map(
             for &it in &items {
                 rt.push_root(it);
             }
+            let mut work = 0usize;
             for item in items {
+                if let Err(e) = rt.work_step(&mut work) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
                 if let Some(pair) = item.as_array() {
                     let els = rt.heap.arrays.get(pair.0).elements.clone();
                     let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -247,7 +252,12 @@ fn ctor_weak_set(
             for &it in &items {
                 rt.push_root(it);
             }
+            let mut work = 0usize;
             for item in items {
+                if let Err(e) = rt.work_step(&mut work) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
                 if let Err(e) = ws_add(rt, realm, ws_val, &[item]) {
                     rt.pop_roots(root);
                     return Err(e);

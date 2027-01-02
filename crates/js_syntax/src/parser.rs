@@ -9,6 +9,8 @@ use crate::ast::{
 use crate::lexer::Lexer;
 use crate::token::{Token, TokenKind};
 
+const MAX_PARSER_DEPTH: usize = 128;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     pub message: String,
@@ -69,6 +71,7 @@ pub struct Parser<'a> {
     new_target_allowed: bool,
     top_level: bool,
     legacy_octal: Vec<Span>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -97,7 +100,19 @@ impl<'a> Parser<'a> {
             new_target_allowed: false,
             top_level: false,
             legacy_octal: Vec::new(),
+            depth: 0,
         }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), ParseError> {
+        if self.depth >= MAX_PARSER_DEPTH {
+            return Err(ParseError {
+                message: "maximum parser nesting depth exceeded".into(),
+                span: self.cur().span,
+            });
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     #[inline]
@@ -288,6 +303,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<StmtId, ParseError> {
+        self.enter_depth()?;
+        let result = self.parse_statement_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_statement_inner(&mut self) -> Result<StmtId, ParseError> {
         let at_top_level = self.top_level;
         self.top_level = false;
         if self.is_ident_text(self.cur(), "async")
@@ -412,6 +434,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binding_pattern(&mut self) -> Result<BindingPattern, ParseError> {
+        self.enter_depth()?;
+        let result = self.parse_binding_pattern_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_binding_pattern_inner(&mut self) -> Result<BindingPattern, ParseError> {
         match self.cur().kind {
             TokenKind::Ident(atom) => {
                 self.advance();
@@ -1579,6 +1608,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment(&mut self) -> Result<ExprId, ParseError> {
+        self.enter_depth()?;
+        let result = self.parse_assignment_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_assignment_inner(&mut self) -> Result<ExprId, ParseError> {
         if self.check(TokenKind::Yield) {
             if !self.in_generator {
                 return Err(ParseError {
@@ -1696,7 +1732,7 @@ impl<'a> Parser<'a> {
             }
             self.advance();
             let next_min = if right_assoc { prec } else { prec + 1 };
-            let right = self.parse_binary_precedence(next_min)?;
+            let right = self.parse_binary_precedence_nested(next_min)?;
             let span = self
                 .arena
                 .expr(left)
@@ -1714,7 +1750,25 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    fn parse_binary_precedence_nested(&mut self, min_prec: u8) -> Result<ExprId, ParseError> {
+        self.enter_depth()?;
+        let result = self.parse_binary_precedence(min_prec);
+        self.depth -= 1;
+        result
+    }
+
     fn parse_unary(&mut self) -> Result<ExprId, ParseError> {
+        self.parse_unary_inner()
+    }
+
+    fn parse_unary_nested(&mut self) -> Result<ExprId, ParseError> {
+        self.enter_depth()?;
+        let result = self.parse_unary_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_unary_inner(&mut self) -> Result<ExprId, ParseError> {
         let start = self.cur().span;
         if self.check(TokenKind::Await) {
             let top_level_await = self.is_module && !self.in_function && !self.in_class_initializer;
@@ -1727,7 +1781,7 @@ impl<'a> Parser<'a> {
                 });
             }
             self.advance();
-            let expr = self.parse_unary()?;
+            let expr = self.parse_unary_nested()?;
             let span = start.merge(self.arena.expr(expr).span);
             return Ok(self.arena.alloc_expr(ExprKind::Await(expr), span));
         }
@@ -1743,14 +1797,14 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = unary_op {
             self.advance();
-            let expr = self.parse_unary()?;
+            let expr = self.parse_unary_nested()?;
             let span = start.merge(self.arena.expr(expr).span);
             return Ok(self.arena.alloc_expr(ExprKind::Unary { op, expr }, span));
         }
         match self.cur().kind {
             TokenKind::PlusPlus => {
                 self.advance();
-                let target = self.parse_unary()?;
+                let target = self.parse_unary_nested()?;
                 let span = start.merge(self.arena.expr(target).span);
                 Ok(self.arena.alloc_expr(
                     ExprKind::Update {
@@ -1763,7 +1817,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::MinusMinus => {
                 self.advance();
-                let target = self.parse_unary()?;
+                let target = self.parse_unary_nested()?;
                 let span = start.merge(self.arena.expr(target).span);
                 Ok(self.arena.alloc_expr(
                     ExprKind::Update {

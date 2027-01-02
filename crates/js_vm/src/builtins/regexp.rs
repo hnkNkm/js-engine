@@ -4,7 +4,7 @@ use crate::arena::{ObjectId, RealmId};
 use crate::builtins::{define_method, define_method_atom};
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, ObjectRecord};
-use crate::regexp::CompiledRegExp;
+use crate::regexp::{CompiledRegExp, RegExpExecError};
 use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -100,12 +100,19 @@ pub fn get_compiled_regexp(rt: &Runtime, val: JsValue) -> Option<(ObjectId, Comp
 }
 
 pub fn exec_compiled(
+    rt: &mut Runtime,
     re: &CompiledRegExp,
     input: &str,
     start_u16: usize,
 ) -> Result<Option<crate::regexp::CaptureGroups>, VmError> {
-    re.exec(input, start_u16)
-        .map_err(|_| VmError::RangeError("RegExp execution step limit exceeded".into()))
+    let mut tick = || rt.tick_work().is_err();
+    match re.exec_with_tick(input, start_u16, &mut tick) {
+        Ok(groups) => Ok(groups),
+        Err(RegExpExecError::StepLimit) => Err(VmError::RangeError(
+            "RegExp execution step limit exceeded".into(),
+        )),
+        Err(RegExpExecError::Interrupted) => Err(VmError::Interrupted),
+    }
 }
 
 pub fn build_match_result(
@@ -288,7 +295,7 @@ fn proto_test(
     } else {
         0
     };
-    match exec_compiled(&re, &input, start)? {
+    match exec_compiled(rt, &re, &input, start)? {
         Some(groups) => {
             if re.global || re.sticky {
                 if let Some(Some((_, end_b))) = groups.first() {
@@ -327,7 +334,7 @@ fn proto_exec(
     } else {
         0
     };
-    match exec_compiled(&re, &input, start)? {
+    match exec_compiled(rt, &re, &input, start)? {
         Some(groups) => {
             if re.global || re.sticky {
                 if let Some(Some((_, end_b))) = groups.first() {

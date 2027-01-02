@@ -164,7 +164,12 @@ fn ctor_map(
             for &p in &pairs {
                 rt.push_root(p);
             }
+            let mut work = 0usize;
             for p in pairs {
+                if let Err(e) = rt.work_step(&mut work) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
                 if let Some(pair_arr) = p.as_array() {
                     let els = rt.heap.arrays.get(pair_arr.0).elements.clone();
                     let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -413,7 +418,9 @@ fn map_entries(
         _ => Vec::new(),
     };
     let mut pairs = Vec::with_capacity(raw.len());
+    let mut work = 0usize;
     for (k, v) in raw {
+        rt.work_step(&mut work)?;
         pairs.push(JsValue::from_array(rt.heap.alloc_array(vec![k, v])));
     }
     Ok(JsValue::from_object(make_array_iter(rt, realm, pairs)))
@@ -439,8 +446,16 @@ fn map_for_each(
     };
     let root = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for (k, v) in raw {
-        rt.call_value(realm, cb, JsValue::UNDEFINED, &[v, k, this])?;
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        if let Err(e) = rt.call_value(realm, cb, JsValue::UNDEFINED, &[v, k, this]) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
     }
     rt.pop_roots(root);
     Ok(JsValue::UNDEFINED)
@@ -477,7 +492,12 @@ fn map_group_by(
     let map_val = JsValue::from_object(map_obj);
     rt.push_root(map_val);
     let ex = rt.heap.objects.get(map_obj.0).exotic;
+    let mut work = 0usize;
     for (i, item) in items.into_iter().enumerate() {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         let key = match rt.call_value(
             realm,
             cb,
@@ -560,7 +580,12 @@ fn set_union(
             return Err(e);
         }
     };
+    let mut work = 0usize;
     for v in other_vals {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         if !out.iter().any(|ev| same_value_zero(rt, *ev, v)) {
             rt.push_root(v);
             out.push(v);
@@ -592,10 +617,17 @@ fn set_intersection(
             return Err(e);
         }
     };
-    let out: Vec<JsValue> = self_vals
-        .into_iter()
-        .filter(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)))
-        .collect();
+    let mut out = Vec::new();
+    let mut work = 0usize;
+    for v in self_vals {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        if other_vals.iter().any(|ov| same_value_zero(rt, *ov, v)) {
+            out.push(v);
+        }
+    }
     let res = alloc_set_with_values(rt, realm, out);
     rt.pop_roots(root);
     Ok(res)
@@ -622,10 +654,17 @@ fn set_difference(
             return Err(e);
         }
     };
-    let out: Vec<JsValue> = self_vals
-        .into_iter()
-        .filter(|v| !other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)))
-        .collect();
+    let mut out = Vec::new();
+    let mut work = 0usize;
+    for v in self_vals {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        if !other_vals.iter().any(|ov| same_value_zero(rt, *ov, v)) {
+            out.push(v);
+        }
+    }
     let res = alloc_set_with_values(rt, realm, out);
     rt.pop_roots(root);
     Ok(res)
@@ -653,12 +692,21 @@ fn set_symmetric_difference(
         }
     };
     let mut out = Vec::new();
+    let mut work = 0usize;
     for v in &self_vals {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         if !other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)) {
             out.push(*v);
         }
     }
     for ov in &other_vals {
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
         if !self_vals.iter().any(|v| same_value_zero(rt, *v, *ov))
             && !out.iter().any(|ev| same_value_zero(rt, *ev, *ov))
         {
@@ -684,9 +732,15 @@ fn set_is_subset_of(
     };
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let other_vals = read_other_set_values(rt, realm, other)?;
-    let ok = self_vals
-        .iter()
-        .all(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)));
+    let mut work = 0usize;
+    let mut ok = true;
+    for v in &self_vals {
+        rt.work_step(&mut work)?;
+        if !other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)) {
+            ok = false;
+            break;
+        }
+    }
     Ok(JsValue::from_bool(ok))
 }
 
@@ -704,9 +758,15 @@ fn set_is_superset_of(
     };
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let other_vals = read_other_set_values(rt, realm, other)?;
-    let ok = other_vals
-        .iter()
-        .all(|ov| self_vals.iter().any(|v| same_value_zero(rt, *v, *ov)));
+    let mut work = 0usize;
+    let mut ok = true;
+    for ov in &other_vals {
+        rt.work_step(&mut work)?;
+        if !self_vals.iter().any(|v| same_value_zero(rt, *v, *ov)) {
+            ok = false;
+            break;
+        }
+    }
     Ok(JsValue::from_bool(ok))
 }
 
@@ -724,9 +784,15 @@ fn set_is_disjoint_from(
     };
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let other_vals = read_other_set_values(rt, realm, other)?;
-    let ok = !self_vals
-        .iter()
-        .any(|v| other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)));
+    let mut work = 0usize;
+    let mut ok = true;
+    for v in &self_vals {
+        rt.work_step(&mut work)?;
+        if other_vals.iter().any(|ov| same_value_zero(rt, *ov, *v)) {
+            ok = false;
+            break;
+        }
+    }
     Ok(JsValue::from_bool(ok))
 }
 
@@ -754,7 +820,12 @@ fn ctor_set(
             for &v in &vals {
                 rt.push_root(v);
             }
+            let mut work = 0usize;
             for v in vals {
+                if let Err(e) = rt.work_step(&mut work) {
+                    rt.pop_roots(root);
+                    return Err(e);
+                }
                 if let Err(e) = set_add(rt, realm, set_val, &[v]) {
                     rt.pop_roots(root);
                     return Err(e);
@@ -886,7 +957,9 @@ fn set_entries(
         _ => Vec::new(),
     };
     let mut pairs = Vec::with_capacity(raw.len());
+    let mut work = 0usize;
     for v in raw {
+        rt.work_step(&mut work)?;
         pairs.push(JsValue::from_array(rt.heap.alloc_array(vec![v, v])));
     }
     Ok(JsValue::from_object(make_array_iter(rt, realm, pairs)))
@@ -912,8 +985,16 @@ fn set_for_each(
     };
     let root = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for v in raw {
-        rt.call_value(realm, cb, JsValue::UNDEFINED, &[v, v, this])?;
+        if let Err(e) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
+        if let Err(e) = rt.call_value(realm, cb, JsValue::UNDEFINED, &[v, v, this]) {
+            rt.pop_roots(root);
+            return Err(e);
+        }
     }
     rt.pop_roots(root);
     Ok(JsValue::UNDEFINED)

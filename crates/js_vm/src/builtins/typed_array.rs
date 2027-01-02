@@ -450,8 +450,18 @@ pub(crate) fn alloc_buffer_obj(
     rt: &mut Runtime,
     realm: RealmId,
     byte_len: usize,
-) -> (ObjectId, BufferId) {
-    let buf_id = rt.heap.alloc_buffer(vec![0u8; byte_len]);
+) -> Result<(ObjectId, BufferId), VmError> {
+    if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError("Invalid ArrayBuffer length".into()));
+    }
+    rt.ensure_heap_bytes(byte_len.saturating_add(32))?;
+    rt.gc_safepoint()?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(byte_len)
+        .map_err(|_| VmError::OutOfMemory)?;
+    bytes.resize(byte_len, 0);
+    let buf_id = rt.heap.alloc_buffer(bytes);
     let proto = rt.realms[realm.0 as usize].array_buffer_proto;
     let obj = rt
         .heap
@@ -462,7 +472,7 @@ pub(crate) fn alloc_buffer_obj(
         JsValue::from_int32(byte_len as i32),
         PropertyFlags::NON_ENUM_CONST,
     );
-    (obj, buf_id)
+    Ok((obj, buf_id))
 }
 
 pub(crate) fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
@@ -534,17 +544,12 @@ fn ctor_array_buffer(
     if !len.is_finite() || len < 0.0 {
         return Err(VmError::RangeError("invalid ArrayBuffer length".into()));
     }
-    let byte_len = len as usize;
-    if let Some(byte_limit) = rt.heap.max_heap_bytes {
-        if rt.approx_heap_bytes().saturating_add(byte_len) >= byte_limit {
-            rt.collect_garbage();
-            if rt.approx_heap_bytes().saturating_add(byte_len) >= byte_limit {
-                return Err(VmError::OutOfMemory);
-            }
-        }
+    let len = len.trunc();
+    if len > crate::vm::MAX_SINGLE_ALLOC_BYTES as f64 {
+        return Err(VmError::RangeError("Invalid ArrayBuffer length".into()));
     }
-    rt.gc_safepoint()?;
-    let (obj, _) = alloc_buffer_obj(rt, realm, byte_len);
+    let byte_len = len as usize;
+    let (obj, _) = alloc_buffer_obj(rt, realm, byte_len)?;
     Ok(JsValue::from_object(obj))
 }
 
@@ -568,8 +573,7 @@ fn buf_slice(
     } else {
         return Err(VmError::TypeError("not an ArrayBuffer".into()));
     };
-    let src = rt.heap.buffers.get(buf_id.0).clone();
-    let len = src.len();
+    let len = rt.heap.buffers.get(buf_id.0).len();
     let start = args
         .first()
         .map(|v| (v.to_number_lossy().max(0.0) as usize).min(len))
@@ -579,13 +583,20 @@ fn buf_slice(
         .filter(|v| !v.is_undefined())
         .map(|v| (v.to_number_lossy().max(0.0) as usize).min(len))
         .unwrap_or(len);
-    let slice = if start < end {
-        src[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, slice.len());
-    *rt.heap.buffers.get_mut(new_buf.0) = slice;
+    let slice_len = end.saturating_sub(start);
+    if slice_len > 0 {
+        rt.ensure_heap_bytes(slice_len)?;
+    }
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, slice_len)?;
+    let mut copied = 0usize;
+    while copied < slice_len {
+        rt.tick_work()?;
+        let chunk = (slice_len - copied).min(1024);
+        let src_start = start + copied;
+        let chunk_bytes = rt.heap.buffers.get(buf_id.0)[src_start..src_start + chunk].to_vec();
+        rt.heap.buffers.get_mut(new_buf.0)[copied..copied + chunk].copy_from_slice(&chunk_bytes);
+        copied += chunk;
+    }
     Ok(JsValue::from_object(new_obj))
 }
 
@@ -596,32 +607,49 @@ fn make_ta(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let elem_size = kind.elem_size();
     let (buffer_obj, buffer_id, byte_offset, length) = if let Some(obj_id) = first.as_object() {
         let ex = rt.heap.objects.get(obj_id.0).exotic;
         if ex != ObjectRecord::NO_EXOTIC {
             if let ExoticData::ArrayBuffer(bid) = *rt.heap.exotics.get(ex) {
                 let total_bytes = rt.heap.buffers.get(bid.0).len();
-                let off = args
-                    .get(1)
-                    .map(|v| v.to_number_lossy().max(0.0) as usize)
-                    .unwrap_or(0);
-                let len = args
-                    .get(2)
-                    .filter(|v| !v.is_undefined())
-                    .map(|v| v.to_number_lossy().max(0.0) as usize)
-                    .unwrap_or_else(|| total_bytes.saturating_sub(off) / kind.elem_size());
+                let off_f = args.get(1).map(|v| v.to_number_lossy()).unwrap_or(0.0);
+                let off = to_ta_index(off_f, "Start offset is outside the bounds of the buffer")?;
+                if off > total_bytes {
+                    return Err(VmError::RangeError(
+                        "Start offset is outside the bounds of the buffer".into(),
+                    ));
+                }
+                let len = match args.get(2) {
+                    Some(v) if !v.is_undefined() => {
+                        let len_f = v.to_number_lossy();
+                        let len = to_ta_index(len_f, "Invalid typed array length")?;
+                        let bytes = len.checked_mul(elem_size).ok_or_else(|| {
+                            VmError::RangeError("Invalid typed array length".into())
+                        })?;
+                        if off.checked_add(bytes).is_none_or(|end| end > total_bytes) {
+                            return Err(VmError::RangeError("Invalid typed array length".into()));
+                        }
+                        len
+                    }
+                    _ => (total_bytes - off) / elem_size,
+                };
                 (obj_id, bid, off, len)
             } else {
-                let (o, b) = alloc_buffer_obj(rt, realm, 0);
+                let (o, b) = alloc_buffer_obj(rt, realm, 0)?;
                 (o, b, 0, 0)
             }
         } else {
-            let (o, b) = alloc_buffer_obj(rt, realm, 0);
+            let (o, b) = alloc_buffer_obj(rt, realm, 0)?;
             (o, b, 0, 0)
         }
     } else if let Some(arr_id) = first.as_array() {
         let els = rt.heap.arrays.get(arr_id.0).elements.clone();
-        let (o, b) = alloc_buffer_obj(rt, realm, els.len() * kind.elem_size());
+        let byte_len = els
+            .len()
+            .checked_mul(elem_size)
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
         let rec = TypedArrayRecord {
             kind,
             buffer_obj: o,
@@ -629,13 +657,19 @@ fn make_ta(
             byte_offset: 0,
             length: els.len(),
         };
+        let mut work = 0usize;
         for (i, el) in els.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
             write_ta_elem(rt, rec, i, el);
         }
         (o, b, 0, rec.length)
     } else {
-        let n = first.to_number_lossy().max(0.0) as usize;
-        let (o, b) = alloc_buffer_obj(rt, realm, n * kind.elem_size());
+        let n_f = first.to_number_lossy();
+        let n = to_ta_index(n_f, "Invalid typed array length")?;
+        let byte_len = n
+            .checked_mul(elem_size)
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
         (o, b, 0, n)
     };
 
@@ -647,6 +681,24 @@ fn make_ta(
         length,
     };
     Ok(JsValue::from_object(wrap_ta(rt, realm, rec)))
+}
+
+fn to_ta_index(value: f64, message: &str) -> Result<usize, VmError> {
+    if value.is_nan() {
+        return Ok(0);
+    }
+    if !value.is_finite() || value < 0.0 {
+        return Err(VmError::RangeError(message.into()));
+    }
+    let truncated = value.trunc();
+    if truncated > usize::MAX as f64 {
+        return Err(VmError::RangeError(message.into()));
+    }
+    let n = truncated as usize;
+    if n.checked_mul(8).is_none() {
+        return Err(VmError::RangeError(message.into()));
+    }
+    Ok(n)
 }
 
 fn ctor_int8(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
@@ -758,7 +810,9 @@ fn ta_set(
         if offset.saturating_add(els.len()) > rec.length {
             return Err(VmError::RangeError("offset is out of bounds".into()));
         }
+        let mut work = 0usize;
         for (i, el) in els.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
             write_ta_elem(rt, rec, offset + i, el);
         }
     } else if let Some(src_obj) = src.as_object() {
@@ -772,15 +826,24 @@ fn ta_set(
                 let src_end = src_start + src_rec.length * es;
                 let bytes = rt.heap.buffers.get(src_rec.buffer_id.0)[src_start..src_end].to_vec();
                 let dst_start = rec.byte_offset + offset * es;
-                let dst_end = dst_start + bytes.len();
-                rt.heap.buffers.get_mut(rec.buffer_id.0)[dst_start..dst_end]
-                    .copy_from_slice(&bytes);
+                let mut copied = 0usize;
+                while copied < bytes.len() {
+                    rt.tick_work()?;
+                    let chunk = (bytes.len() - copied).min(1024);
+                    rt.heap.buffers.get_mut(rec.buffer_id.0)
+                        [dst_start + copied..dst_start + copied + chunk]
+                        .copy_from_slice(&bytes[copied..copied + chunk]);
+                    copied += chunk;
+                }
             } else {
                 let mut els = Vec::with_capacity(src_rec.length);
+                let mut work = 0usize;
                 for i in 0..src_rec.length {
+                    rt.work_step(&mut work)?;
                     els.push(read_ta_elem_mut(rt, src_rec, i));
                 }
                 for (i, el) in els.into_iter().enumerate() {
+                    rt.work_step(&mut work)?;
                     write_ta_elem(rt, rec, offset + i, el);
                 }
             }
@@ -834,7 +897,9 @@ fn ta_fill(
         .filter(|v| !v.is_undefined())
         .map(|v| relative_index(v.to_number_lossy(), rec.length))
         .unwrap_or(rec.length);
+    let mut work = 0usize;
     for i in start..end {
+        rt.work_step(&mut work)?;
         write_ta_elem(rt, rec, i, val);
     }
     Ok(this)
@@ -858,11 +923,20 @@ fn ta_slice(
         .unwrap_or(rec.length);
     let new_len = end.saturating_sub(start);
     let es = rec.kind.elem_size();
-    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, new_len * es);
-    let bytes = rt.heap.buffers.get(rec.buffer_id.0)
-        [rec.byte_offset + start * es..rec.byte_offset + (start + new_len) * es]
-        .to_vec();
-    *rt.heap.buffers.get_mut(new_buf.0) = bytes;
+    let byte_len = new_len
+        .checked_mul(es)
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, byte_len)?;
+    let mut copied = 0usize;
+    while copied < byte_len {
+        rt.tick_work()?;
+        let chunk = (byte_len - copied).min(1024);
+        let src_start = rec.byte_offset + start * es + copied;
+        let chunk_bytes =
+            rt.heap.buffers.get(rec.buffer_id.0)[src_start..src_start + chunk].to_vec();
+        rt.heap.buffers.get_mut(new_buf.0)[copied..copied + chunk].copy_from_slice(&chunk_bytes);
+        copied += chunk;
+    }
     let new_rec = TypedArrayRecord {
         kind: rec.kind,
         buffer_obj: new_obj,
@@ -886,7 +960,11 @@ fn ta_map(
             "TypedArray.map callback must be a function".into(),
         ));
     }
-    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, rec.length * rec.kind.elem_size());
+    let byte_len = rec
+        .length
+        .checked_mul(rec.kind.elem_size())
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, byte_len)?;
     let new_rec = TypedArrayRecord {
         kind: rec.kind,
         buffer_obj: new_obj,
@@ -898,14 +976,25 @@ fn ta_map(
     let root = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(JsValue::from_object(out_obj));
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
-        let mapped = rt.call_value(
+        let mapped = match rt.call_value(
             realm,
             cb,
             JsValue::UNDEFINED,
             &[el, JsValue::from_int32(i as i32), this],
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                rt.pop_roots(root);
+                return Err(err);
+            }
+        };
         write_ta_elem(rt, new_rec, i, mapped);
     }
     rt.pop_roots(root);
@@ -927,14 +1016,22 @@ fn ta_for_each(
     }
     let root = rt.push_root(this);
     rt.push_root(cb);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
-        rt.call_value(
+        if let Err(err) = rt.call_value(
             realm,
             cb,
             JsValue::UNDEFINED,
             &[el, JsValue::from_int32(i as i32), this],
-        )?;
+        ) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
     }
     rt.pop_roots(root);
     Ok(JsValue::UNDEFINED)
@@ -948,7 +1045,9 @@ fn ta_index_of(
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "indexOf")?;
     let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        rt.work_step(&mut work)?;
         let el = read_ta_elem_mut(rt, rec, i);
         if rt.strict_eq(el, needle) {
             return Ok(JsValue::from_int32(i as i32));
@@ -965,7 +1064,9 @@ fn ta_includes(
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "includes")?;
     let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        rt.work_step(&mut work)?;
         let el = read_ta_elem_mut(rt, rec, i);
         if rt.strict_eq(el, needle)
             || (el.as_number().is_some_and(|n| n.is_nan())
@@ -989,11 +1090,23 @@ fn ta_join(
         .filter(|v| !v.is_undefined())
         .map(|&v| rt.format_value(v))
         .unwrap_or_else(|| ",".into());
-    let mut parts = Vec::with_capacity(rec.length);
+    let mut parts = Vec::with_capacity(rec.length.min(4096));
+    let mut work = 0usize;
+    let mut est_len = 0usize;
     for i in 0..rec.length {
+        rt.work_step(&mut work)?;
         let el = read_ta_elem_mut(rt, rec, i);
-        parts.push(rt.format_value(el));
+        let s = rt.format_value(el);
+        est_len = est_len.saturating_add(s.len()).saturating_add(sep.len());
+        if est_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid string length".into()));
+        }
+        parts.push(s);
+        if (work & 1023) == 0 {
+            rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
+        }
     }
+    rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
     Ok(rt.alloc_string_value(&parts.join(&sep)))
 }
 
@@ -1005,13 +1118,15 @@ fn ta_reverse(
 ) -> Result<JsValue, VmError> {
     let rec = require_ta(rt, this, "reverse")?;
     let es = rec.kind.elem_size();
-    let buf = rt.heap.buffers.get_mut(rec.buffer_id.0);
     let mut lo = 0usize;
     let mut hi = rec.length;
+    let mut work = 0usize;
     while lo + 1 < hi {
+        rt.work_step(&mut work)?;
         hi -= 1;
         let p_lo = rec.byte_offset + lo * es;
         let p_hi = rec.byte_offset + hi * es;
+        let buf = rt.heap.buffers.get_mut(rec.buffer_id.0);
         for b in 0..es {
             buf.swap(p_lo + b, p_hi + b);
         }
@@ -1055,7 +1170,12 @@ fn ta_reduce(
         ));
     };
     let mut acc_mark = rt.push_root(acc);
+    let mut work = 0usize;
     for i in start..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let res = rt.call_value(
@@ -1109,7 +1229,12 @@ fn ta_reduce_right(
     };
     let mut acc_mark = rt.push_root(acc);
     let mut i = end;
+    let mut work = 0usize;
     while i > 0 {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         i -= 1;
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
@@ -1155,7 +1280,17 @@ fn ta_filter(
     rt.push_root(cb);
     rt.push_root(this_arg);
     let es = rec.kind.elem_size();
-    let (tmp_obj, tmp_buf) = alloc_buffer_obj(rt, realm, rec.length * es);
+    let tmp_byte_len = rec
+        .length
+        .checked_mul(es)
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    let (tmp_obj, tmp_buf) = match alloc_buffer_obj(rt, realm, tmp_byte_len) {
+        Ok(v) => v,
+        Err(err) => {
+            rt.pop_roots(root);
+            return Err(err);
+        }
+    };
     rt.push_root(JsValue::from_object(tmp_obj));
     let tmp_rec = TypedArrayRecord {
         kind: rec.kind,
@@ -1165,7 +1300,12 @@ fn ta_filter(
         length: rec.length,
     };
     let mut count = 0usize;
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let keep = match rt.call_value(
@@ -1186,7 +1326,16 @@ fn ta_filter(
             count += 1;
         }
     }
-    let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, count * es);
+    let out_byte_len = count
+        .checked_mul(es)
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    let (new_obj, new_buf) = match alloc_buffer_obj(rt, realm, out_byte_len) {
+        Ok(v) => v,
+        Err(err) => {
+            rt.pop_roots(root);
+            return Err(err);
+        }
+    };
     let new_obj_val = JsValue::from_object(new_obj);
     rt.push_root(new_obj_val);
     let bytes = rt.heap.buffers.get(tmp_buf.0)[..count * es].to_vec();
@@ -1241,9 +1390,22 @@ fn ta_sort(
             ));
         }
     }
+    let vals_bytes = rec
+        .length
+        .checked_mul(std::mem::size_of::<JsValue>())
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    if vals_bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError("Invalid typed array length".into()));
+    }
+    rt.ensure_heap_bytes(vals_bytes)?;
     let root = rt.push_root(this);
     let mut vals = Vec::with_capacity(rec.length);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let v = read_ta_elem_mut(rt, rec, i);
         rt.push_root(v);
         vals.push(v);
@@ -1254,6 +1416,10 @@ fn ta_sort(
             let key = vals[i];
             let mut j = i;
             while j > 0 {
+                if let Err(err) = rt.work_step(&mut work) {
+                    rt.pop_roots(root);
+                    return Err(err);
+                }
                 let ord = match rt.call_value(realm, cb, JsValue::UNDEFINED, &[vals[j - 1], key]) {
                     Ok(v) => v.to_number_lossy(),
                     Err(e) => {
@@ -1271,9 +1437,27 @@ fn ta_sort(
             vals[j] = key;
         }
     } else {
-        vals.sort_by(|&a, &b| compare_ta_values(rt, a, b));
+        let mut aborted = false;
+        vals.sort_by(|&a, &b| {
+            if !aborted && rt.work_step(&mut work).is_err() {
+                aborted = true;
+            }
+            if aborted {
+                std::cmp::Ordering::Equal
+            } else {
+                compare_ta_values(rt, a, b)
+            }
+        });
+        if aborted {
+            rt.pop_roots(root);
+            return Err(VmError::Interrupted);
+        }
     }
     for (i, &v) in vals.iter().enumerate() {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         write_ta_elem(rt, rec, i, v);
     }
     rt.pop_roots(root);
@@ -1297,7 +1481,12 @@ fn ta_every(
     let root = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let ok = match rt.call_value(
@@ -1339,7 +1528,12 @@ fn ta_some(
     let root = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let ok = match rt.call_value(
@@ -1381,7 +1575,12 @@ fn ta_find(
     let root = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let found = match rt.call_value(
@@ -1423,7 +1622,12 @@ fn ta_find_index(
     let root = rt.push_root(this);
     rt.push_root(cb);
     rt.push_root(this_arg);
+    let mut work = 0usize;
     for i in 0..rec.length {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
         let found = match rt.call_value(
@@ -1466,7 +1670,12 @@ fn ta_find_last(
     rt.push_root(cb);
     rt.push_root(this_arg);
     let mut i = rec.length;
+    let mut work = 0usize;
     while i > 0 {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         i -= 1;
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
@@ -1510,7 +1719,12 @@ fn ta_find_last_index(
     rt.push_root(cb);
     rt.push_root(this_arg);
     let mut i = rec.length;
+    let mut work = 0usize;
     while i > 0 {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
         i -= 1;
         let el = read_ta_elem_mut(rt, rec, i);
         let el_mark = rt.push_root(el);
@@ -1556,6 +1770,7 @@ fn ta_copy_within(
         .unwrap_or(len);
     let count = end.saturating_sub(start).min(len.saturating_sub(target));
     if count > 0 {
+        rt.tick_work()?;
         let es = rec.kind.elem_size();
         let src = rec.byte_offset + start * es;
         let dst = rec.byte_offset + target * es;
@@ -1786,7 +2001,16 @@ fn ctor_data_view(
     let byte_offset = args
         .get(1)
         .filter(|v| !v.is_undefined())
-        .map(|v| v.to_number_lossy().max(0.0) as usize)
+        .map(|v| {
+            let f = v.to_number_lossy();
+            if f.is_nan() || f <= 0.0 {
+                0usize
+            } else if !f.is_finite() || f.trunc() > total as f64 {
+                total.saturating_add(1)
+            } else {
+                f.trunc() as usize
+            }
+        })
         .unwrap_or(0);
     if byte_offset > total {
         return Err(VmError::RangeError(
@@ -1794,10 +2018,19 @@ fn ctor_data_view(
         ));
     }
     let byte_length = match args.get(2).filter(|v| !v.is_undefined()) {
-        Some(v) => v.to_number_lossy().max(0.0) as usize,
+        Some(v) => {
+            let f = v.to_number_lossy();
+            if f.is_nan() || f <= 0.0 {
+                0usize
+            } else if !f.is_finite() || f.trunc() > total as f64 {
+                total.saturating_add(1)
+            } else {
+                f.trunc() as usize
+            }
+        }
         None => total - byte_offset,
     };
-    if byte_offset + byte_length > total {
+    if byte_length > total - byte_offset {
         return Err(VmError::RangeError("Invalid DataView length".into()));
     }
     let proto = rt.realms[realm.0 as usize].data_view_proto;
@@ -1869,7 +2102,7 @@ fn dv_view(
         ));
     }
     let rel = rel_f as usize;
-    if rel + width > len {
+    if rel > len || width > len - rel {
         return Err(VmError::RangeError(
             "Offset is outside the bounds of the DataView".into(),
         ));

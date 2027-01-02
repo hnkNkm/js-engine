@@ -61,7 +61,13 @@ fn fn_bigint(
         JsBigInt::from_i64(i64::from(b))
     } else if prim.is_string() {
         let s = rt.format_value(prim);
-        JsBigInt::parse_str(&s).map_err(VmError::SyntaxError)?
+        JsBigInt::parse_str(&s).map_err(|msg| {
+            if msg.contains("Maximum BigInt size") {
+                VmError::RangeError(msg)
+            } else {
+                VmError::SyntaxError(msg)
+            }
+        })?
     } else {
         return Err(VmError::TypeError(
             "Cannot convert value to a BigInt".into(),
@@ -85,7 +91,16 @@ fn static_as_int_n(
     let Some(bi_id) = args.get(1).copied().and_then(|v| v.as_bigint()) else {
         return Err(VmError::TypeError("BigInt.asIntN requires a BigInt".into()));
     };
-    let out = rt.heap.bigints.get(bi_id.0).as_int_n(bits_f as usize);
+    if bits_f.trunc() > crate::bigint::MAX_BIGINT_BITS as f64 {
+        return Err(VmError::RangeError("Maximum BigInt size exceeded".into()));
+    }
+    let bits = bits_f.trunc() as usize;
+    let out = rt
+        .heap
+        .bigints
+        .get(bi_id.0)
+        .try_as_int_n(bits)
+        .map_err(VmError::RangeError)?;
     Ok(rt.alloc_bigint_value(out))
 }
 
@@ -106,7 +121,16 @@ fn static_as_uint_n(
             "BigInt.asUintN requires a BigInt".into(),
         ));
     };
-    let out = rt.heap.bigints.get(bi_id.0).as_uint_n(bits_f as usize);
+    if bits_f.trunc() > crate::bigint::MAX_BIGINT_BITS as f64 {
+        return Err(VmError::RangeError("Maximum BigInt size exceeded".into()));
+    }
+    let bits = bits_f.trunc() as usize;
+    let out = rt
+        .heap
+        .bigints
+        .get(bi_id.0)
+        .try_as_uint_n(bits)
+        .map_err(VmError::RangeError)?;
     Ok(rt.alloc_bigint_value(out))
 }
 
