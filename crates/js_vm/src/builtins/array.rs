@@ -1159,6 +1159,18 @@ fn same_value_zero(rt: &Runtime, a: JsValue, b: JsValue) -> bool {
     rt.strict_eq(a, b)
 }
 
+thread_local! {
+    static JOIN_STACK: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+fn join_value_units(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<Vec<u16>, VmError> {
+    if val.as_array().is_some() {
+        let joined = proto_join(rt, realm, val, &[])?;
+        return Ok(rt.read_string_units(joined).unwrap_or_default());
+    }
+    rt.value_to_js_string_units(realm, val)
+}
+
 fn proto_join(
     rt: &mut Runtime,
     realm: RealmId,
@@ -1173,46 +1185,41 @@ fn proto_join(
             Some(v) if v.is_undefined() => vec![u16::from(b',')],
             Some(v) => join_value_units(rt, realm, v)?,
         };
-        let sep = match args.first().copied() {
-            None => ",".to_string(),
-            Some(v) if v.is_undefined() => ",".to_string(),
-            Some(v) => {
-                let s = rt.format_value(v);
-                let owned = rt.alloc_string_value(&s);
-                rt.push_root(owned);
-                s
-            }
-        };
-        let mut parts = Vec::with_capacity(len.min(4096));
-        let mut work = 0usize;
-        let mut est_len = 0usize;
-        for i in 0..len {
-            if let Err(e) = rt.work_step(&mut work) {
-                rt.pop_roots(root);
-                return Err(e);
-            }
-            let el = match array_like_get(rt, realm, this, i) {
-                Ok(v) => v,
-                Err(e) => {
-                    rt.pop_roots(root);
-                    return Err(e);
-                }
-            };
-            let part = if el.is_nullish() {
-                String::new()
+        let cycle_key =
+            if this.as_array().is_some() || this.as_object().is_some() || this.is_host_object() {
+                Some(this.raw_bits())
             } else {
-                rt.format_value(el)
+                None
             };
-            est_len = est_len.saturating_add(part.len()).saturating_add(sep.len());
-            if est_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
-                rt.pop_roots(root);
-                return Err(VmError::RangeError("Invalid string length".into()));
+        if let Some(key) = cycle_key {
+            if JOIN_STACK.with(|stack| stack.borrow().contains(&key)) {
+                return Ok(JsValue::EMPTY_STR);
             }
-            parts.push(part);
-            if (work & 1023) == 0 {
-                if let Err(e) = rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24)) {
-                    rt.pop_roots(root);
-                    return Err(e);
+            JOIN_STACK.with(|stack| stack.borrow_mut().push(key));
+        }
+        let inner = (|| -> Result<JsValue, VmError> {
+            let mut out: Vec<u16> = Vec::new();
+            let mut work = 0usize;
+            for i in 0..len {
+                rt.work_step(&mut work)?;
+                if i > 0 {
+                    if out.len().saturating_add(sep_units.len()) > crate::vm::MAX_SINGLE_ALLOC_BYTES
+                    {
+                        return Err(VmError::RangeError("Invalid string length".into()));
+                    }
+                    out.extend_from_slice(&sep_units);
+                }
+                let el = array_like_get(rt, realm, this, i)?;
+                if !el.is_nullish() {
+                    let mark = rt.roots.len();
+                    rt.push_root(el);
+                    let units = join_value_units(rt, realm, el);
+                    rt.pop_roots(mark);
+                    let units = units?;
+                    if out.len().saturating_add(units.len()) > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+                        return Err(VmError::RangeError("Invalid string length".into()));
+                    }
+                    out.extend_from_slice(&units);
                 }
                 if (work & 1023) == 0 {
                     rt.ensure_heap_bytes(out.len().saturating_mul(2).saturating_add(24))?;
