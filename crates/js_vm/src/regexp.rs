@@ -10,6 +10,8 @@ pub enum ClassSet {
     Empty,
     Single(char),
     Range(char, char),
+    CodeUnit(u16),
+    CodeUnitRange(u16, u16),
     Digit,
     NotDigit,
     Word,
@@ -275,29 +277,55 @@ impl CompiledRegExp {
 
     /// Executes the pattern from `start_u16` (UTF-16 code unit offset).
     /// Returns byte-offset `(start, end)` pairs for group 0 and each capture.
+    /// The byte offsets are valid for UTF-8 `input`; use
+    /// [`CompiledRegExp::exec_units`] for exact UTF-16 unit offsets.
     pub fn exec(
         &self,
         input: &str,
+        start_u16: usize,
+    ) -> Result<Option<CaptureGroups>, RegExpExecError> {
+        let units: Vec<u16> = input.encode_utf16().collect();
+        let groups = self.exec_units(&units, start_u16)?;
+        Ok(groups.map(|groups| {
+            groups
+                .into_iter()
+                .map(|group| {
+                    group.map(|(start, end)| {
+                        (
+                            unit_to_byte_offset(input, start),
+                            unit_to_byte_offset(input, end),
+                        )
+                    })
+                })
+                .collect()
+        }))
+    }
+
+    /// Executes the pattern on exact UTF-16 code units and returns UTF-16
+    /// unit-offset `(start, end)` pairs for group 0 and each capture.
+    pub(crate) fn exec_units(
+        &self,
+        input: &[u16],
         start_u16: usize,
     ) -> Result<Option<CaptureGroups>, RegExpExecError> {
         let mut never_interrupt = || false;
         self.exec_with_tick(input, start_u16, &mut never_interrupt)
     }
 
-    /// Like `exec`, but polls `tick` periodically (roughly every 4096 VM
+    /// Like `exec_units`, but polls `tick` periodically (roughly every 4096 VM
     /// steps); returning `true` from `tick` aborts with `Interrupted`.
     pub(crate) fn exec_with_tick(
         &self,
-        input: &str,
+        input: &[u16],
         start_u16: usize,
         tick: &mut dyn FnMut() -> bool,
     ) -> Result<Option<CaptureGroups>, RegExpExecError> {
-        let chars: Vec<(usize, char)> = input.char_indices().collect();
-        let Some(start_idx) = u16_to_char_index(&chars, start_u16, self.unicode) else {
+        let chars = tokenize_input(input, self.unicode);
+        let Some(start_idx) = u16_to_char_index(&chars, input.len(), start_u16) else {
             return Ok(None);
         };
         let saves = if self.needs_backtrack {
-            self.exec_backtrack(input, &chars, start_idx, tick)?
+            self.exec_backtrack(&chars, start_idx, tick)?
         } else {
             self.exec_pike(&chars, start_idx, tick)?
         };
@@ -319,7 +347,7 @@ impl CompiledRegExp {
 
     fn exec_pike(
         &self,
-        chars: &[(usize, char)],
+        chars: &[(usize, RegChar)],
         start_idx: usize,
         tick: &mut dyn FnMut() -> bool,
     ) -> SavesResult {
@@ -365,7 +393,7 @@ impl CompiledRegExp {
                         break;
                     }
                     RegInst::Char(c) => {
-                        if ch_opt == Some(*c) {
+                        if ch_opt.is_some_and(|ch| reg_char_matches_char(ch, *c, false)) {
                             self.add_thread(
                                 &mut next,
                                 pc + 1,
@@ -380,7 +408,7 @@ impl CompiledRegExp {
                     }
                     RegInst::CharCI(c) => {
                         if let Some(ch) = ch_opt {
-                            if chars_eq_ci(*c, ch, true) {
+                            if reg_char_matches_char(ch, *c, true) {
                                 self.add_thread(
                                     &mut next,
                                     pc + 1,
@@ -440,7 +468,7 @@ impl CompiledRegExp {
 
     fn match_at_pike_with_saves(
         &self,
-        chars: &[(usize, char)],
+        chars: &[(usize, RegChar)],
         start_idx: usize,
         initial_saves: SaveSlots,
         steps: &mut StepLimiter<'_>,
@@ -474,7 +502,7 @@ impl CompiledRegExp {
                         break;
                     }
                     RegInst::Char(c) => {
-                        if ch_opt == Some(*c) {
+                        if ch_opt.is_some_and(|ch| reg_char_matches_char(ch, *c, false)) {
                             self.add_thread(
                                 &mut next,
                                 pc + 1,
@@ -489,7 +517,7 @@ impl CompiledRegExp {
                     }
                     RegInst::CharCI(c) => {
                         if let Some(ch) = ch_opt {
-                            if chars_eq_ci(*c, ch, true) {
+                            if reg_char_matches_char(ch, *c, true) {
                                 self.add_thread(
                                     &mut next,
                                     pc + 1,
@@ -550,7 +578,7 @@ impl CompiledRegExp {
         list: &mut Vec<(usize, Vec<Option<usize>>)>,
         pc: usize,
         mut saves: Vec<Option<usize>>,
-        chars: &[(usize, char)],
+        chars: &[(usize, RegChar)],
         idx: usize,
         seen: &mut [usize],
         gen: usize,
@@ -561,7 +589,7 @@ impl CompiledRegExp {
             return Ok(());
         }
         seen[pc] = gen;
-        let byte_pos = byte_offset(chars, idx);
+        let byte_pos = unit_offset(chars, idx);
         match &self.code[pc] {
             RegInst::Jmp(target) => {
                 self.add_thread(list, *target, saves, chars, idx, seen, gen, steps)?;
@@ -636,8 +664,7 @@ impl CompiledRegExp {
 
     fn exec_backtrack(
         &self,
-        input: &str,
-        chars: &[(usize, char)],
+        chars: &[(usize, RegChar)],
         start_idx: usize,
         tick: &mut dyn FnMut() -> bool,
     ) -> SavesResult {
@@ -651,7 +678,7 @@ impl CompiledRegExp {
         for start in start_idx..=end_start {
             let saves = vec![None; num_slots];
             if let Some((found, _end)) =
-                self.bt_match(input, chars, start, saves, None, None, &mut steps)?
+                self.bt_match(chars, start, saves, None, None, &mut steps)?
             {
                 return Ok(Some(found));
             }
@@ -662,8 +689,7 @@ impl CompiledRegExp {
     #[allow(clippy::too_many_arguments)]
     fn bt_match(
         &self,
-        input: &str,
-        chars: &[(usize, char)],
+        chars: &[(usize, RegChar)],
         start_idx: usize,
         initial_saves: SaveSlots,
         required_end: Option<usize>,
@@ -704,7 +730,9 @@ impl CompiledRegExp {
                 }
                 RegInst::Char(c) => {
                     if max_end.is_none_or(|m| idx < m)
-                        && chars.get(idx).map(|&(_, ch)| ch) == Some(*c)
+                        && chars
+                            .get(idx)
+                            .is_some_and(|&(_, ch)| reg_char_matches_char(ch, *c, false))
                     {
                         idx += 1;
                         pc += 1;
@@ -717,7 +745,7 @@ impl CompiledRegExp {
                         backtrack!();
                     }
                     if let Some(&(_, ch)) = chars.get(idx) {
-                        if chars_eq_ci(*c, ch, true) {
+                        if reg_char_matches_char(ch, *c, true) {
                             idx += 1;
                             pc += 1;
                         } else {
@@ -801,7 +829,7 @@ impl CompiledRegExp {
                 }
                 RegInst::Save(slot) => {
                     if *slot < saves.len() {
-                        saves[*slot] = Some(byte_offset(chars, idx));
+                        saves[*slot] = Some(unit_offset(chars, idx));
                     }
                     pc += 1;
                 }
@@ -812,25 +840,24 @@ impl CompiledRegExp {
                     ) else {
                         backtrack!();
                     };
-                    if bs > be || be > input.len() {
+                    let total_units = unit_offset(chars, chars.len());
+                    if bs > be || be > total_units {
                         backtrack!();
                     }
-                    let Some(captured) = input.get(bs..be) else {
+                    let (Some(start_i), Some(end_i)) =
+                        (unit_to_char_index(chars, bs), unit_to_char_index(chars, be))
+                    else {
                         backtrack!();
                     };
-                    let count = captured.chars().count();
+                    let count = end_i - start_i;
                     let consume_limit = max_end.unwrap_or(chars.len());
                     if idx + count > consume_limit || idx + count > chars.len() {
                         backtrack!();
                     }
-                    let matches = if *ignore_case {
-                        captured
-                            .chars()
-                            .zip(chars[idx..idx + count].iter().map(|&(_, c)| c))
-                            .all(|(a, b)| chars_eq_ci(a, b, true))
-                    } else {
-                        input[byte_offset(chars, idx)..].starts_with(captured)
-                    };
+                    let matches = chars[idx..idx + count]
+                        .iter()
+                        .zip(chars[start_i..end_i].iter())
+                        .all(|(&(_, a), &(_, b))| input_chars_eq_ci(a, b, *ignore_case));
                     if matches {
                         idx += count;
                         pc += 1;
@@ -850,8 +877,7 @@ impl CompiledRegExp {
                             sub_saves[slot] = None;
                         }
                     }
-                    let sub_result =
-                        sub.bt_match(input, chars, idx, sub_saves, None, None, steps)?;
+                    let sub_result = sub.bt_match(chars, idx, sub_saves, None, None, steps)?;
                     let matched = sub_result.is_some();
                     if matched == *negated {
                         backtrack!();
@@ -895,7 +921,6 @@ impl CompiledRegExp {
                                     }
                                 }
                                 if let Some((new_saves, end)) = sub.bt_match(
-                                    input,
                                     chars,
                                     candidate,
                                     sub_saves,
@@ -1154,14 +1179,102 @@ fn groups_slot_range(group_start: usize, group_end: usize) -> std::ops::Range<us
     (group_start * 2)..(group_end * 2)
 }
 
-#[inline]
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegChar {
+    Scalar(char),
+    Surrogate(u16),
+}
+
+impl RegChar {
+    #[inline]
+    fn code_point(self) -> u32 {
+        match self {
+            RegChar::Scalar(c) => c as u32,
+            RegChar::Surrogate(u) => u as u32,
+        }
+    }
+
+    #[inline]
+    fn as_char(self) -> Option<char> {
+        match self {
+            RegChar::Scalar(c) => Some(c),
+            RegChar::Surrogate(_) => None,
+        }
+    }
+
+    #[inline]
+    fn len_utf16(self) -> usize {
+        match self {
+            RegChar::Scalar(c) => c.len_utf16(),
+            RegChar::Surrogate(_) => 1,
+        }
+    }
+}
+
+/// Converts exact UTF-16 pattern units into a valid UTF-8 pattern source by
+/// escaping lone surrogates as `\uXXXX`; valid surrogate pairs stay as scalar
+/// characters.
+pub(crate) fn escape_lone_surrogates(units: &[u16]) -> String {
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < units.len() {
+        let unit = units[i];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + (units[i + 1] - 0xDC00) as u32;
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+                i += 2;
+                continue;
+            }
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            out.push_str(&format!("\\u{unit:04X}"));
+        } else if let Some(ch) = char::from_u32(unit as u32) {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn tokenize_input(input: &[u16], unicode: bool) -> Vec<(usize, RegChar)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < input.len() {
+        let unit = input[i];
+        if unicode
+            && (0xD800..=0xDBFF).contains(&unit)
+            && i + 1 < input.len()
+            && (0xDC00..=0xDFFF).contains(&input[i + 1])
+        {
+            let cp = 0x10000 + (((unit - 0xD800) as u32) << 10) + (input[i + 1] - 0xDC00) as u32;
+            let ch = char::from_u32(cp).expect("valid surrogate pair");
+            out.push((i, RegChar::Scalar(ch)));
+            i += 2;
+        } else if (0xD800..=0xDFFF).contains(&unit) {
+            out.push((i, RegChar::Surrogate(unit)));
+            i += 1;
+        } else {
+            let ch = char::from_u32(unit as u32).expect("valid BMP scalar");
+            out.push((i, RegChar::Scalar(ch)));
+            i += 1;
+        }
+    }
+    out
 }
 
 #[inline]
-fn is_line_terminator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+fn is_word_char(c: RegChar) -> bool {
+    c.as_char()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+#[inline]
+fn is_line_terminator(c: RegChar) -> bool {
+    matches!(c.as_char(), Some('\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }
 
 fn chars_eq_ci(a: char, b: char, ignore_case: bool) -> bool {
@@ -1169,6 +1282,23 @@ fn chars_eq_ci(a: char, b: char, ignore_case: bool) -> bool {
         return a == b;
     }
     a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+#[inline]
+fn reg_char_matches_char(ch: RegChar, pattern: char, ignore_case: bool) -> bool {
+    match ch {
+        RegChar::Scalar(scalar) => chars_eq_ci(pattern, scalar, ignore_case),
+        RegChar::Surrogate(_) => false,
+    }
+}
+
+#[inline]
+fn input_chars_eq_ci(a: RegChar, b: RegChar, ignore_case: bool) -> bool {
+    match (a, b) {
+        (RegChar::Scalar(x), RegChar::Scalar(y)) => chars_eq_ci(x, y, ignore_case),
+        (RegChar::Surrogate(x), RegChar::Surrogate(y)) => x == y,
+        _ => false,
+    }
 }
 
 fn char_in_range(ch: char, start: char, end: char, ignore_case: bool) -> bool {
@@ -1184,19 +1314,32 @@ fn char_in_range(ch: char, start: char, end: char, ignore_case: bool) -> bool {
     ch_lower >= start_lower && ch_lower <= end_lower
 }
 
-fn class_matches(set: &ClassSet, ch: char, ignore_case: bool) -> bool {
+fn class_matches(set: &ClassSet, ch: RegChar, ignore_case: bool) -> bool {
     match set {
         ClassSet::Empty => false,
-        ClassSet::Single(c) => chars_eq_ci(*c, ch, ignore_case),
-        ClassSet::Range(a, b) => char_in_range(ch, *a, *b, ignore_case),
-        ClassSet::Digit => ch.is_ascii_digit(),
-        ClassSet::NotDigit => !ch.is_ascii_digit(),
+        ClassSet::Single(c) => reg_char_matches_char(ch, *c, ignore_case),
+        ClassSet::Range(a, b) => ch
+            .as_char()
+            .is_some_and(|scalar| char_in_range(scalar, *a, *b, ignore_case)),
+        ClassSet::CodeUnit(unit) => match ch {
+            RegChar::Surrogate(u) => u == *unit,
+            RegChar::Scalar(c) => c as u32 == *unit as u32,
+        },
+        ClassSet::CodeUnitRange(start, end) => match ch {
+            RegChar::Surrogate(u) => *start <= u && u <= *end,
+            RegChar::Scalar(c) => {
+                let unit = c as u32;
+                unit <= 0xFFFF && *start <= unit as u16 && unit as u16 <= *end
+            }
+        },
+        ClassSet::Digit => ch.as_char().is_some_and(|c| c.is_ascii_digit()),
+        ClassSet::NotDigit => !ch.as_char().is_some_and(|c| c.is_ascii_digit()),
         ClassSet::Word => is_word_char(ch),
         ClassSet::NotWord => !is_word_char(ch),
-        ClassSet::Space => ch.is_whitespace(),
-        ClassSet::NotSpace => !ch.is_whitespace(),
+        ClassSet::Space => ch.as_char().is_some_and(|c| c.is_whitespace()),
+        ClassSet::NotSpace => !ch.as_char().is_some_and(|c| c.is_whitespace()),
         ClassSet::Property { table, negated } => {
-            crate::unicode_props::table_contains(table, ch as u32) != *negated
+            crate::unicode_props::table_contains(table, ch.code_point()) != *negated
         }
         ClassSet::Union(sets) => sets.iter().any(|s| class_matches(s, ch, ignore_case)),
         ClassSet::Intersection(sets) => sets.iter().all(|s| class_matches(s, ch, ignore_case)),
@@ -1207,31 +1350,57 @@ fn class_matches(set: &ClassSet, ch: char, ignore_case: bool) -> bool {
     }
 }
 
-fn byte_offset(chars: &[(usize, char)], idx: usize) -> usize {
-    if let Some(&(b, _)) = chars.get(idx) {
-        b
+fn unit_offset(chars: &[(usize, RegChar)], idx: usize) -> usize {
+    if let Some(&(unit, _)) = chars.get(idx) {
+        unit
     } else {
-        chars.last().map_or(0, |&(b, c)| b + c.len_utf8())
+        chars.last().map_or(0, |&(unit, ch)| unit + ch.len_utf16())
     }
 }
 
-fn u16_to_char_index(chars: &[(usize, char)], start_u16: usize, unicode: bool) -> Option<usize> {
-    if start_u16 == 0 {
-        return Some(0);
+fn unit_to_char_index(chars: &[(usize, RegChar)], unit: usize) -> Option<usize> {
+    for (idx, &(start, _)) in chars.iter().enumerate() {
+        if start == unit {
+            return Some(idx);
+        }
+        if start > unit {
+            return None;
+        }
     }
-    let mut acc = 0usize;
-    let mut idx = 0usize;
-    while idx < chars.len() && acc < start_u16 {
-        acc += chars[idx].1.len_utf16();
-        idx += 1;
+    if unit == unit_offset(chars, chars.len()) {
+        Some(chars.len())
+    } else {
+        None
     }
-    if acc < start_u16 {
+}
+
+fn u16_to_char_index(
+    chars: &[(usize, RegChar)],
+    total_units: usize,
+    start_u16: usize,
+) -> Option<usize> {
+    if start_u16 > total_units {
         return None;
     }
-    if unicode && acc > start_u16 {
-        return None;
+    if start_u16 == total_units {
+        return Some(chars.len());
     }
-    Some(idx)
+    unit_to_char_index(chars, start_u16)
+}
+
+fn unit_to_byte_offset(input: &str, target_unit: usize) -> usize {
+    let mut units = 0usize;
+    for (byte, ch) in input.char_indices() {
+        if units == target_unit {
+            return byte;
+        }
+        let next = units + ch.len_utf16();
+        if target_unit < next {
+            return byte;
+        }
+        units = next;
+    }
+    input.len()
 }
 
 #[derive(Clone, Debug)]
@@ -1320,10 +1489,42 @@ fn string_eq_ci(a: &[char], b: &[char], ignore_case: bool) -> bool {
 }
 
 fn string_matches_class_expr(expr: &ClassExpr, s: &[char], ignore_case: bool) -> bool {
-    if s.len() == 1 && class_matches(&expr.set, s[0], ignore_case) {
+    if s.len() == 1 && class_matches(&expr.set, RegChar::Scalar(s[0]), ignore_case) {
         return true;
     }
     expr.strings.iter().any(|t| string_eq_ci(t, s, ignore_case))
+}
+
+fn normalize_class_set(set: ClassSet, unicode: bool) -> ClassSet {
+    if unicode {
+        return set;
+    }
+    match set {
+        ClassSet::Single(c) if c.len_utf16() == 2 => {
+            let mut units = [0u16; 2];
+            c.encode_utf16(&mut units);
+            ClassSet::Union(vec![
+                ClassSet::CodeUnit(units[0]),
+                ClassSet::CodeUnit(units[1]),
+            ])
+        }
+        ClassSet::Union(sets) => ClassSet::Union(
+            sets.into_iter()
+                .map(|s| normalize_class_set(s, false))
+                .collect(),
+        ),
+        ClassSet::Intersection(sets) => ClassSet::Intersection(
+            sets.into_iter()
+                .map(|s| normalize_class_set(s, false))
+                .collect(),
+        ),
+        ClassSet::Difference(a, b) => ClassSet::Difference(
+            Box::new(normalize_class_set(*a, false)),
+            Box::new(normalize_class_set(*b, false)),
+        ),
+        ClassSet::Negated(inner) => ClassSet::Negated(Box::new(normalize_class_set(*inner, false))),
+        other => other,
+    }
 }
 
 fn union_sets(a: ClassSet, b: ClassSet) -> ClassSet {
@@ -1343,8 +1544,50 @@ fn union_sets(a: ClassSet, b: ClassSet) -> ClassSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PatChar {
+    Scalar(char),
+    Unit(u16),
+}
+
+fn pat_char_set(ch: PatChar) -> ClassSet {
+    match ch {
+        PatChar::Scalar(c) => ClassSet::Single(c),
+        PatChar::Unit(unit) => ClassSet::CodeUnit(unit),
+    }
+}
+
+fn pat_char_unit(ch: PatChar) -> Option<u16> {
+    match ch {
+        PatChar::Unit(unit) => Some(unit),
+        PatChar::Scalar(c) if c.len_utf16() == 1 => Some(c as u32 as u16),
+        PatChar::Scalar(_) => None,
+    }
+}
+
+fn pat_range_set(start: PatChar, end: PatChar) -> Result<ClassSet, String> {
+    match (start, end) {
+        (PatChar::Scalar(a), PatChar::Scalar(b)) => {
+            if a > b {
+                return Err("range out of order in character class".into());
+            }
+            Ok(ClassSet::Range(a, b))
+        }
+        _ => {
+            let a = pat_char_unit(start)
+                .ok_or_else(|| "invalid range endpoint in character class".to_string())?;
+            let b = pat_char_unit(end)
+                .ok_or_else(|| "invalid range endpoint in character class".to_string())?;
+            if a > b {
+                return Err("range out of order in character class".into());
+            }
+            Ok(ClassSet::CodeUnitRange(a, b))
+        }
+    }
+}
+
 enum ClassAtom {
-    Char(char),
+    Char(PatChar),
     Set(ClassExpr),
 }
 
@@ -1572,7 +1815,7 @@ impl RegCompiler {
             },
             'u' => {
                 let ch = self.parse_unicode_escape(self.unicode || self.unicode_sets)?;
-                self.char_node(ch)
+                self.pat_char_node(ch)
             }
             'p' | 'P' if self.unicode || self.unicode_sets => {
                 let table = self.parse_property()?;
@@ -1627,7 +1870,22 @@ impl RegCompiler {
             .ok_or_else(|| format!("invalid Unicode property escape '{name}'"))
     }
 
+    fn pat_char_node(&self, ch: PatChar) -> RegNode {
+        match ch {
+            PatChar::Scalar(c) => self.char_node(c),
+            PatChar::Unit(unit) => class_inst(ClassSet::CodeUnit(unit)),
+        }
+    }
+
     fn char_node(&self, c: char) -> RegNode {
+        if !self.unicode && !self.unicode_sets && c.len_utf16() == 2 {
+            let mut units = [0u16; 2];
+            c.encode_utf16(&mut units);
+            return RegNode::Seq(vec![
+                class_inst(ClassSet::CodeUnit(units[0])),
+                class_inst(ClassSet::CodeUnit(units[1])),
+            ]);
+        }
         if self.ignore_case {
             RegNode::Inst(RegInst::CharCI(c))
         } else {
@@ -1665,8 +1923,9 @@ impl RegCompiler {
 
     fn class_expr_to_node(&self, expr: ClassExpr) -> RegNode {
         let mut branches = Vec::new();
-        if !matches!(expr.set, ClassSet::Empty) {
-            branches.push(RegNode::Inst(RegInst::Class { set: expr.set }));
+        let set = normalize_class_set(expr.set, self.unicode || self.unicode_sets);
+        if !matches!(set, ClassSet::Empty) {
+            branches.push(RegNode::Inst(RegInst::Class { set }));
         }
         for alt in expr.strings {
             let mut seq = Vec::with_capacity(alt.len());
@@ -1701,17 +1960,14 @@ impl RegCompiler {
                     self.pos += 1;
                     let mut dummy = Vec::new();
                     if let Some(b) = self.parse_class_atom_classic(&mut dummy)? {
-                        if a > b {
-                            return Err("range out of order in character class".into());
-                        }
-                        items.push(ClassSet::Range(a, b));
+                        items.push(pat_range_set(a, b)?);
                     } else {
-                        items.push(ClassSet::Single(a));
+                        items.push(pat_char_set(a));
                         items.push(ClassSet::Single('-'));
                         items.extend(dummy);
                     }
                 } else {
-                    items.push(ClassSet::Single(a));
+                    items.push(pat_char_set(a));
                 }
             }
         }
@@ -1729,7 +1985,7 @@ impl RegCompiler {
     fn parse_class_atom_classic(
         &mut self,
         items: &mut Vec<ClassSet>,
-    ) -> Result<Option<char>, String> {
+    ) -> Result<Option<PatChar>, String> {
         let c = self
             .peek()
             .ok_or_else(|| "unterminated character class".to_string())?;
@@ -1772,27 +2028,27 @@ impl RegCompiler {
                     });
                     Ok(None)
                 }
-                'b' => Ok(Some('\u{0008}')),
-                'n' => Ok(Some('\n')),
-                'r' => Ok(Some('\r')),
-                't' => Ok(Some('\t')),
-                'f' => Ok(Some('\u{000C}')),
-                'v' => Ok(Some('\u{000B}')),
+                'b' => Ok(Some(PatChar::Scalar('\u{0008}'))),
+                'n' => Ok(Some(PatChar::Scalar('\n'))),
+                'r' => Ok(Some(PatChar::Scalar('\r'))),
+                't' => Ok(Some(PatChar::Scalar('\t'))),
+                'f' => Ok(Some(PatChar::Scalar('\u{000C}'))),
+                'v' => Ok(Some(PatChar::Scalar('\u{000B}'))),
                 'x' => match self.parse_hex_escape(2) {
-                    Some(ch) => Ok(Some(ch)),
+                    Some(ch) => Ok(Some(PatChar::Scalar(ch))),
                     None if self.unicode || self.unicode_sets => {
                         Err("invalid hexadecimal escape".into())
                     }
-                    None => Ok(Some('x')),
+                    None => Ok(Some(PatChar::Scalar('x'))),
                 },
                 'u' => {
                     let ch = self.parse_unicode_escape(self.unicode || self.unicode_sets)?;
                     Ok(Some(ch))
                 }
-                other => Ok(Some(other)),
+                other => Ok(Some(PatChar::Scalar(other))),
             }
         } else {
-            Ok(Some(c))
+            Ok(Some(PatChar::Scalar(c)))
         }
     }
 
@@ -1858,18 +2114,13 @@ impl RegCompiler {
                 {
                     self.pos += 1;
                     match self.parse_v_class_atom()? {
-                        ClassAtom::Char(b) => {
-                            if a > b {
-                                return Err("range out of order in character class".into());
-                            }
-                            Ok((ClassExpr::from_set(ClassSet::Range(a, b)), true))
-                        }
+                        ClassAtom::Char(b) => Ok((ClassExpr::from_set(pat_range_set(a, b)?), true)),
                         ClassAtom::Set(_) => {
                             Err("invalid range endpoint in character class".into())
                         }
                     }
                 } else {
-                    Ok((ClassExpr::from_set(ClassSet::Single(a)), false))
+                    Ok((ClassExpr::from_set(pat_char_set(a)), false))
                 }
             }
         }
@@ -1910,21 +2161,21 @@ impl RegCompiler {
                 'W' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::NotWord))),
                 's' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::Space))),
                 'S' => Ok(ClassAtom::Set(ClassExpr::from_set(ClassSet::NotSpace))),
-                'b' => Ok(ClassAtom::Char('\u{0008}')),
-                'n' => Ok(ClassAtom::Char('\n')),
-                'r' => Ok(ClassAtom::Char('\r')),
-                't' => Ok(ClassAtom::Char('\t')),
-                'f' => Ok(ClassAtom::Char('\u{000C}')),
-                'v' => Ok(ClassAtom::Char('\u{000B}')),
+                'b' => Ok(ClassAtom::Char(PatChar::Scalar('\u{0008}'))),
+                'n' => Ok(ClassAtom::Char(PatChar::Scalar('\n'))),
+                'r' => Ok(ClassAtom::Char(PatChar::Scalar('\r'))),
+                't' => Ok(ClassAtom::Char(PatChar::Scalar('\t'))),
+                'f' => Ok(ClassAtom::Char(PatChar::Scalar('\u{000C}'))),
+                'v' => Ok(ClassAtom::Char(PatChar::Scalar('\u{000B}'))),
                 'x' => match self.parse_hex_escape(2) {
-                    Some(ch) => Ok(ClassAtom::Char(ch)),
+                    Some(ch) => Ok(ClassAtom::Char(PatChar::Scalar(ch))),
                     None => Err("invalid hexadecimal escape".into()),
                 },
                 'u' => {
                     let ch = self.parse_unicode_escape(true)?;
                     Ok(ClassAtom::Char(ch))
                 }
-                other => Ok(ClassAtom::Char(other)),
+                other => Ok(ClassAtom::Char(PatChar::Scalar(other))),
             }
         } else {
             if (c == '&' && self.chars.get(self.pos + 1) == Some(&'&'))
@@ -1956,7 +2207,7 @@ impl RegCompiler {
                 return Err("invalid character class set operation".into());
             }
             self.pos += 1;
-            Ok(ClassAtom::Char(c))
+            Ok(ClassAtom::Char(PatChar::Scalar(c)))
         }
     }
 
@@ -2005,7 +2256,10 @@ impl RegCompiler {
                 Some(ch) => Ok(ch),
                 None => Err("invalid hexadecimal escape".into()),
             },
-            'u' => self.parse_unicode_escape(true),
+            'u' => match self.parse_unicode_escape(true)? {
+                PatChar::Scalar(ch) => Ok(ch),
+                PatChar::Unit(_) => Err("invalid escape in string disjunction".into()),
+            },
             'q' | 'p' | 'P' | 'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                 Err("invalid escape in string disjunction".into())
             }
@@ -2033,11 +2287,11 @@ impl RegCompiler {
         }
     }
 
-    fn parse_unicode_escape(&mut self, unicode_mode: bool) -> Result<char, String> {
+    fn parse_unicode_escape(&mut self, unicode_mode: bool) -> Result<PatChar, String> {
         let saved = self.pos;
         if self.peek() == Some('{') {
             if !unicode_mode {
-                return Ok('u');
+                return Ok(PatChar::Scalar('u'));
             }
             self.pos += 1;
             let mut val = 0u64;
@@ -2066,7 +2320,9 @@ impl RegCompiler {
             if (0xD800..=0xDFFF).contains(&val) {
                 return Err("invalid Unicode escape".into());
             }
-            return char::from_u32(val as u32).ok_or_else(|| "invalid Unicode escape".into());
+            return char::from_u32(val as u32)
+                .map(PatChar::Scalar)
+                .ok_or_else(|| "invalid Unicode escape".into());
         }
         let mut val = 0u32;
         for _ in 0..4 {
@@ -2075,7 +2331,7 @@ impl RegCompiler {
                     return Err("invalid Unicode escape".into());
                 }
                 self.pos = saved;
-                return Ok('u');
+                return Ok(PatChar::Scalar('u'));
             };
             val = (val << 4) | d;
             self.pos += 1;
@@ -2103,18 +2359,17 @@ impl RegCompiler {
             if ok && (0xDC00..=0xDFFF).contains(&low) {
                 let cp = 0x10000 + ((val - 0xD800) << 10) + (low - 0xDC00);
                 if let Some(ch) = char::from_u32(cp) {
-                    return Ok(ch);
+                    return Ok(PatChar::Scalar(ch));
                 }
             }
             self.pos = saved_pair;
         }
         if (0xD800..=0xDFFF).contains(&val) {
-            if unicode_mode {
-                return Err("invalid Unicode escape".into());
-            }
-            return Ok('\u{FFFD}');
+            return Ok(PatChar::Unit(val as u16));
         }
-        char::from_u32(val).ok_or_else(|| "invalid Unicode escape".into())
+        char::from_u32(val)
+            .map(PatChar::Scalar)
+            .ok_or_else(|| "invalid Unicode escape".into())
     }
 
     fn apply_quantifier(&mut self, atom: RegNode) -> Result<RegNode, String> {

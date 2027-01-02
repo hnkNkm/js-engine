@@ -1037,7 +1037,9 @@ fn compile_pattern_regexp(
         String::new()
     } else {
         let v = crate::builtins::regexp::to_string_value(rt, realm, arg)?;
-        rt.format_value(v)
+        let units =
+            js_string_utf16(rt, v).unwrap_or_else(|| rt.format_value(v).encode_utf16().collect());
+        crate::regexp::escape_lone_surrogates(&units)
     };
     let obj = crate::builtins::regexp::alloc_regexp(rt, realm, &pattern, flags)?;
     Ok(JsValue::from_object(obj))

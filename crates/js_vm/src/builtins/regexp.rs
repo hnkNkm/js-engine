@@ -209,7 +209,7 @@ pub fn get_compiled_regexp(rt: &Runtime, val: JsValue) -> Option<(ObjectId, Comp
 pub fn exec_compiled(
     rt: &mut Runtime,
     re: &CompiledRegExp,
-    input: &str,
+    input: &[u16],
     start_u16: usize,
 ) -> Result<Option<crate::regexp::CaptureGroups>, VmError> {
     let mut tick = || rt.tick_work().is_err();
@@ -224,7 +224,7 @@ pub fn exec_compiled(
 
 pub fn build_match_result(
     rt: &mut Runtime,
-    input: &str,
+    input: &[u16],
     re: &CompiledRegExp,
     groups: &[Option<(usize, usize)>],
 ) -> JsValue {
@@ -233,7 +233,7 @@ pub fn build_match_result(
     for g in groups {
         match g {
             Some((sb, eb)) => {
-                let v = rt.alloc_string_value(&input[*sb..*eb]);
+                let v = alloc_js_string_utf16(rt, &input[*sb..*eb]);
                 rt.push_root(v);
                 vals.push(v);
             }
@@ -244,8 +244,8 @@ pub fn build_match_result(
     let arr_val = JsValue::from_array(arr_id);
     rt.push_root(arr_val);
     let backing = rt.heap.ensure_array_backing_object(arr_id);
-    let idx_u16 = groups[0].map_or(0, |(sb, _)| input[..sb].encode_utf16().count() as i32);
-    let input_val = rt.alloc_string_value(input);
+    let idx_u16 = groups[0].map_or(0, |(sb, _)| sb as i32);
+    let input_val = alloc_js_string_utf16(rt, input);
     rt.push_root(input_val);
     let index_atom = rt.atoms.intern("index");
     let input_atom = rt.atoms.intern("input");
@@ -260,7 +260,7 @@ pub fn build_match_result(
         rt.push_root(groups_val);
         for (name, group_idx) in re.named_groups() {
             let val = if let Some(Some((sb, eb))) = groups.get(*group_idx) {
-                let v = rt.alloc_string_value(&input[*sb..*eb]);
+                let v = alloc_js_string_utf16(rt, &input[*sb..*eb]);
                 rt.push_root(v);
                 v
             } else {
@@ -280,8 +280,8 @@ pub fn build_match_result(
         for g in groups {
             match g {
                 Some((sb, eb)) => {
-                    let start = input[..*sb].encode_utf16().count() as i32;
-                    let end = input[..*eb].encode_utf16().count() as i32;
+                    let start = *sb as i32;
+                    let end = *eb as i32;
                     let pair_id = rt
                         .heap
                         .alloc_array(vec![JsValue::from_int32(start), JsValue::from_int32(end)]);
@@ -332,6 +332,24 @@ fn to_regexp_string(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<St
     Ok(rt.format_value(prim))
 }
 
+fn to_regexp_pattern_string(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+) -> Result<String, VmError> {
+    if val.is_undefined() {
+        return Ok(String::new());
+    }
+    let prim = if val.is_object() {
+        rt.to_primitive(realm, val, "string")?
+    } else {
+        val
+    };
+    let units =
+        js_string_utf16(rt, prim).unwrap_or_else(|| rt.format_value(prim).encode_utf16().collect());
+    Ok(crate::regexp::escape_lone_surrogates(&units))
+}
+
 fn regexp_source_and_flags(
     rt: &mut Runtime,
     realm: RealmId,
@@ -346,7 +364,7 @@ fn regexp_source_and_flags(
         };
         return Ok((re.pattern, flags));
     }
-    let pattern = to_regexp_string(rt, realm, pattern_arg)?;
+    let pattern = to_regexp_pattern_string(rt, realm, pattern_arg)?;
     let flags = to_regexp_string(rt, realm, flags_arg)?;
     Ok((pattern, flags))
 }
@@ -365,26 +383,28 @@ fn ctor_regexp(
 }
 
 fn last_index_start(rt: &Runtime, obj_id: ObjectId) -> usize {
-    let n = rt
-        .heap
-        .get_property(obj_id, AtomId::LAST_INDEX)
-        .to_number_lossy();
+    let value = rt.heap.get_property(obj_id, AtomId::LAST_INDEX);
+    let n = crate::builtins::number_math::to_number_strict(rt, value);
     if n.is_nan() || n <= 0.0 {
         0
+    } else if n.is_infinite() {
+        usize::MAX
     } else {
-        n as usize
+        n.trunc() as usize
     }
 }
 
-fn set_last_index(rt: &mut Runtime, obj_id: ObjectId, input: &str, end_byte: usize) {
-    let end_u16 = input[..end_byte].encode_utf16().count() as i32;
-    rt.heap
-        .set_own_property(obj_id, AtomId::LAST_INDEX, JsValue::from_int32(end_u16));
+fn set_last_index(rt: &mut Runtime, obj_id: ObjectId, end_u16: usize) {
+    rt.heap.set_own_property(
+        obj_id,
+        AtomId::LAST_INDEX,
+        JsValue::from_int32(end_u16 as i32),
+    );
 }
 
 fn proto_test(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -393,10 +413,10 @@ fn proto_test(
             "RegExp.prototype.test called on non-RegExp".into(),
         ));
     };
-    let input = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
+    let input = match args.first() {
+        Some(&v) => to_string_units(rt, realm, v)?,
+        None => Vec::new(),
+    };
     let start = if re.global || re.sticky {
         last_index_start(rt, obj_id)
     } else {
@@ -406,7 +426,7 @@ fn proto_test(
         Some(groups) => {
             if re.global || re.sticky {
                 if let Some(Some((_, end_b))) = groups.first() {
-                    set_last_index(rt, obj_id, &input, *end_b);
+                    set_last_index(rt, obj_id, *end_b);
                 }
             }
             Ok(JsValue::TRUE)
@@ -423,7 +443,7 @@ fn proto_test(
 
 fn proto_exec(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -432,10 +452,10 @@ fn proto_exec(
             "RegExp.prototype.exec called on non-RegExp".into(),
         ));
     };
-    let input = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
+    let input = match args.first() {
+        Some(&v) => to_string_units(rt, realm, v)?,
+        None => Vec::new(),
+    };
     let start = if re.global || re.sticky {
         last_index_start(rt, obj_id)
     } else {
@@ -445,7 +465,7 @@ fn proto_exec(
         Some(groups) => {
             if re.global || re.sticky {
                 if let Some(Some((_, end_b))) = groups.first() {
-                    set_last_index(rt, obj_id, &input, *end_b);
+                    set_last_index(rt, obj_id, *end_b);
                 }
             }
             let root = rt.push_root(this);
@@ -499,7 +519,7 @@ fn to_number_value(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<f64
     } else {
         val
     };
-    Ok(prim.to_number_lossy())
+    Ok(crate::builtins::number_math::to_number_strict(rt, prim))
 }
 
 fn to_length_usize(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<usize, VmError> {
@@ -1235,8 +1255,7 @@ fn proto_symbol_match_all(
     let out = (|| -> Result<JsValue, VmError> {
         let mut results: Vec<JsValue> = Vec::new();
         if let Some((_, re)) = get_compiled_regexp(rt, this) {
-            let s = rt.format_value(input_val);
-            let s_units: Vec<u16> = s.encode_utf16().collect();
+            let s_units = value_string_units(rt, input_val);
             let mut cursor_u16 = if re.global || re.sticky {
                 last_index_start(rt, obj_id)
             } else {
@@ -1248,14 +1267,14 @@ fn proto_symbol_match_all(
                     break;
                 }
                 regex_match_step(rt, &mut match_count)?;
-                let Some(groups) = exec_compiled(rt, &re, &s, cursor_u16)? else {
+                let Some(groups) = exec_compiled(rt, &re, &s_units, cursor_u16)? else {
                     break;
                 };
-                let arr_val = build_match_result(rt, &s, &re, &groups);
+                let arr_val = build_match_result(rt, &s_units, &re, &groups);
                 rt.push_root(arr_val);
                 results.push(arr_val);
                 let (sb, eb) = groups[0].unwrap();
-                let end_u16 = s[..eb].encode_utf16().count();
+                let end_u16 = eb;
                 if sb == eb {
                     cursor_u16 =
                         advance_string_index(&s_units, end_u16, re.unicode || re.unicode_sets);

@@ -7254,7 +7254,8 @@ impl Runtime {
                             Constant::Atom(at) => at,
                             _ => unreachable!("NewRegExp flags expects atom constant"),
                         };
-                    let pat = self.atoms.get(pat_atom).to_string();
+                    let pat_units = self.atom_utf16_units(pat_atom);
+                    let pat = crate::regexp::escape_lone_surrogates(&pat_units);
                     let flg = self.atoms.get(flg_atom).to_string();
                     let obj = try_vm!(
                         realm,
