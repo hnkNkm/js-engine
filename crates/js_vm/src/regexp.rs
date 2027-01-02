@@ -1261,13 +1261,15 @@ impl ClassExpr {
         self
     }
 
-    fn intersect(self, other: Self) -> Result<Self, String> {
+    fn intersect(self, other: Self, ignore_case: bool) -> Result<Self, String> {
         let set = ClassSet::Intersection(vec![class_expr_chars(&self), class_expr_chars(&other)]);
         let mut strings: Vec<Vec<char>> = Vec::new();
         for candidate in self.strings.iter().chain(other.strings.iter()) {
-            if string_matches_class_expr(&self, candidate)
-                && string_matches_class_expr(&other, candidate)
-                && !strings.contains(candidate)
+            if string_matches_class_expr(&self, candidate, ignore_case)
+                && string_matches_class_expr(&other, candidate, ignore_case)
+                && !strings
+                    .iter()
+                    .any(|existing| string_eq_ci(existing, candidate, ignore_case))
             {
                 strings.push(candidate.clone());
             }
@@ -1275,7 +1277,7 @@ impl ClassExpr {
         Ok(Self { set, strings })
     }
 
-    fn difference(self, other: Self) -> Result<Self, String> {
+    fn difference(self, other: Self, ignore_case: bool) -> Result<Self, String> {
         let set = ClassSet::Difference(
             Box::new(class_expr_chars(&self)),
             Box::new(class_expr_chars(&other)),
@@ -1283,7 +1285,7 @@ impl ClassExpr {
         let strings = self
             .strings
             .into_iter()
-            .filter(|s| !string_matches_class_expr(&other, s))
+            .filter(|s| !string_matches_class_expr(&other, s, ignore_case))
             .collect();
         Ok(Self { set, strings })
     }
@@ -1310,11 +1312,18 @@ fn class_expr_chars(expr: &ClassExpr) -> ClassSet {
     }
 }
 
-fn string_matches_class_expr(expr: &ClassExpr, s: &[char]) -> bool {
-    if s.len() == 1 && class_matches(&expr.set, s[0], false) {
+fn string_eq_ci(a: &[char], b: &[char], ignore_case: bool) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| chars_eq_ci(x, y, ignore_case))
+}
+
+fn string_matches_class_expr(expr: &ClassExpr, s: &[char], ignore_case: bool) -> bool {
+    if s.len() == 1 && class_matches(&expr.set, s[0], ignore_case) {
         return true;
     }
-    expr.strings.iter().any(|t| t.as_slice() == s)
+    expr.strings.iter().any(|t| string_eq_ci(t, s, ignore_case))
 }
 
 fn union_sets(a: ClassSet, b: ClassSet) -> ClassSet {
@@ -1811,7 +1820,7 @@ impl RegCompiler {
                     if rhs_is_range {
                         return Err("invalid character class set operation".into());
                     }
-                    term = term.intersect(rhs)?;
+                    term = term.intersect(rhs, self.ignore_case)?;
                     is_range = false;
                 } else if self.peek() == Some('-') && self.chars.get(self.pos + 1) == Some(&'-') {
                     if is_range || op_kind == Some(1) {
@@ -1823,7 +1832,7 @@ impl RegCompiler {
                     if rhs_is_range {
                         return Err("invalid character class set operation".into());
                     }
-                    term = term.difference(rhs)?;
+                    term = term.difference(rhs, self.ignore_case)?;
                     is_range = false;
                 } else {
                     break;
@@ -1920,6 +1929,29 @@ impl RegCompiler {
         } else {
             if (c == '&' && self.chars.get(self.pos + 1) == Some(&'&'))
                 || (c == '-' && self.chars.get(self.pos + 1) == Some(&'-'))
+            {
+                return Err("invalid character class set operation".into());
+            }
+            if matches!(
+                c,
+                '!' | '#'
+                    | '$'
+                    | '%'
+                    | '*'
+                    | '+'
+                    | ','
+                    | '.'
+                    | ':'
+                    | ';'
+                    | '<'
+                    | '='
+                    | '>'
+                    | '?'
+                    | '@'
+                    | '^'
+                    | '`'
+                    | '~'
+            ) && self.chars.get(self.pos + 1) == Some(&c)
             {
                 return Err("invalid character class set operation".into());
             }

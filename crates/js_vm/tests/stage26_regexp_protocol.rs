@@ -355,11 +355,192 @@ fn v_mode_set_operations_nested_classes_and_string_disjunctions() {
             ["[[a]", "v"],
             ["[a&&b--c]", "v"],
             ["[^\\q{ab}]", "v"],
+            ["[!!]", "v"],
+            ["[$$]", "v"],
+            ["[**]", "v"],
+            ["[~~]", "v"],
         ].map(([p, f]) => {
             try { new RegExp(p, f); return false; }
             catch (e) { return e.name === "SyntaxError"; }
         });
         [ok.every(Boolean), invalid.every(Boolean)].join("|");
+    "#;
+    assert_eval(src, "true|true");
+}
+
+#[test]
+fn v_mode_string_disjunction_case_folding_in_set_operations() {
+    let src = r#"
+        const ok = [
+            /^[\q{ab}--\q{AB}]$/v.test("ab"),
+            !/^[\q{ab}--\q{AB}]$/v.test("AB"),
+            !/^[\q{ab}--\q{AB}]$/iv.test("ab"),
+            !/^[\q{ab}--\q{AB}]$/iv.test("AB"),
+            !/^[\q{ab}&&\q{AB}]$/v.test("ab"),
+            /^[\q{ab}&&\q{AB}]$/iv.test("ab"),
+            /^[\q{ab}&&\q{AB}]$/iv.test("AB"),
+            /^[\q{ab|cd}&&\q{AB|CD}]$/iv.test("ab"),
+            /^[\q{ab|cd}--\q{AB}]$/iv.test("cd"),
+            !/^[\q{ab|cd}--\q{AB}]$/iv.test("ab"),
+            /^[\q{Ab|cd}]$/iv.test("aB"),
+            /^[\q{Ab|cd}]$/v.test("Ab"),
+            !/^[\q{Ab|cd}]$/v.test("aB"),
+            /^[\q{αβ}&&\q{ΑΒ}]$/iv.test("αβ"),
+            /^[\q{αβ}--\q{ΑΒ}]$/iv.test("αβ") === false,
+            /^[[a-z]&&\q{A}]$/iv.test("a"),
+            /^[[a-z]&&\q{A}]$/iv.test("A"),
+            !/^[[a-z]--\q{A}]$/iv.test("a"),
+            !/^[[a-z]--\q{A}]$/iv.test("A"),
+            /^[[a-z]--\q{A}]$/iv.test("b"),
+            /[!]/v.test("!"),
+        ];
+        [ok.every(Boolean)].join("|");
+    "#;
+    assert_eval(src, "true");
+}
+
+#[test]
+fn bidi_mirrored_property_escape_works() {
+    let src = r#"
+        const ok = [
+            /^\p{Bidi_Mirrored}$/u.test("("),
+            /^\p{Bidi_Mirrored}$/u.test(")"),
+            /^\p{Bidi_Mirrored}$/u.test("["),
+            /^\p{Bidi_Mirrored}$/u.test("]"),
+            /^\p{Bidi_Mirrored}$/u.test("<"),
+            /^\p{Bidi_Mirrored}$/u.test("«"),
+            /^\p{Bidi_Mirrored}$/u.test("∑"),
+            /^\p{Bidi_Mirrored}$/u.test("{"),
+            /^\p{Bidi_M}$/u.test("}"),
+            /^\p{Bidi_Mirrored}$/v.test("("),
+            !/^\p{Bidi_Mirrored}$/u.test("a"),
+            !/^\p{Bidi_Mirrored}$/u.test("1"),
+            !/^\p{Bidi_Mirrored}$/u.test("±"),
+            /\P{Bidi_Mirrored}/u.test("a"),
+            !/\P{Bidi_Mirrored}/u.test("("),
+            /^[\p{Bidi_Mirrored}]+$/u.test("()[]{}"),
+            /^[^\p{Bidi_Mirrored}]+$/u.test("abc"),
+            !/^\p{Bidi_Mirrored}$/v.test("a"),
+        ];
+        const invalid = [
+            ["\\p{Bidi_Mirrored_Unknown}", "u"],
+        ].map(([p, f]) => {
+            try { new RegExp(p, f); return false; }
+            catch (e) { return e.name === "SyntaxError"; }
+        });
+        [ok.every(Boolean), invalid.every(Boolean)].join("|");
+    "#;
+    assert_eval(src, "true|true");
+}
+
+#[test]
+fn regexp_subclass_and_species_split_behave_per_spec() {
+    let src = r#"
+        class R extends RegExp {}
+        const r = new R("a", "g");
+        const expr = new (class extends RegExp {})("a", "i");
+        const base = [
+            Object.getPrototypeOf(r) === R.prototype,
+            r instanceof R,
+            r instanceof RegExp,
+            r.source === "a",
+            r.flags === "g",
+            r.global === true,
+            r.exec("a")[0] === "a",
+            (r.lastIndex = 0, r.test("a") === true),
+            r[Symbol.match]("a1a")[0] === "a",
+            RegExp.prototype.exec.call(r, "a")[0] === "a",
+            (r.lastIndex = 0, r.exec("a")[0] === "a"),
+            Object.getPrototypeOf(R) === RegExp,
+            Object.getPrototypeOf(R.prototype) === RegExp.prototype,
+            r.constructor === R,
+            RegExp[Symbol.species] === RegExp,
+            R[Symbol.species] === R,
+            Object.getOwnPropertyDescriptor(RegExp, Symbol.species).configurable === true,
+            typeof Object.getOwnPropertyDescriptor(RegExp, Symbol.species).get === "function",
+            expr.source === "a",
+            expr.flags === "i",
+            expr.ignoreCase === true,
+            expr.test("A") === true,
+            expr instanceof RegExp,
+        ];
+        let seen = null;
+        class S extends RegExp {
+            static get [Symbol.species]() {
+                return function (pattern, flags) {
+                    seen = [pattern === sp, flags];
+                    return new RegExp(pattern, flags);
+                };
+            }
+        }
+        const sp = new S(",");
+        const splitOut = "a,b,c".split(sp);
+        let seen2 = null;
+        class S2 extends RegExp {
+            static get [Symbol.species]() {
+                return function (pattern, flags) {
+                    seen2 = flags;
+                    return new RegExp(pattern, flags);
+                };
+            }
+        }
+        const sp2 = new S2(",", "g");
+        const out2 = "a,b".split(sp2);
+        let calls = 0;
+        class S3 extends RegExp {
+            static get [Symbol.species]() {
+                calls++;
+                return RegExp;
+            }
+        }
+        const sp3 = new S3(",");
+        const limit0 = "a,b".split(sp3, 0);
+        let customFlags = null;
+        class S4 extends RegExp {
+            static get [Symbol.species]() {
+                return function (pattern, flags) {
+                    customFlags = flags;
+                    return {
+                        lastIndex: 0,
+                        exec(s) {
+                            const i = this.lastIndex;
+                            if (s[i] !== ",") return null;
+                            const a = [","];
+                            a.index = i;
+                            a.input = s;
+                            return a;
+                        },
+                    };
+                };
+            }
+        }
+        const sp4 = new S4(",");
+        const out4 = "a,b".split(sp4);
+        const direct = RegExp.prototype[Symbol.split].call(sp, "x,y,z");
+        let badSpecies = false;
+        try {
+            const bad = /,/;
+            bad.constructor = { [Symbol.species]: 123 };
+            "a,b".split(bad);
+        } catch (e) {
+            badSpecies = e instanceof TypeError;
+        }
+        const speciesResults = [
+            splitOut.join("|") === "a|b|c",
+            seen[0],
+            seen[1] === "y",
+            sp.lastIndex === 0,
+            out2.join("|") === "a|b",
+            seen2 === "gy",
+            sp2.lastIndex === 0,
+            limit0.length === 0,
+            calls === 1,
+            out4.join("|") === "a|b",
+            customFlags === "y",
+            direct.join("|") === "x|y|z",
+            badSpecies,
+        ];
+        [base.every(Boolean), speciesResults.every(Boolean)].join("|");
     "#;
     assert_eval(src, "true|true");
 }

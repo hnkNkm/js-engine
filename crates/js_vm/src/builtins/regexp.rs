@@ -5,7 +5,7 @@ use crate::builtins::{define_method, define_method_atom};
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, NativeFn, ObjectRecord};
 use crate::regexp::{CompiledRegExp, RegExpExecError};
-use crate::shape::PropertyFlags;
+use crate::shape::{PropKey, PropertyFlags};
 use crate::string::{alloc_js_string_utf16, js_string_utf16};
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -72,7 +72,61 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         ctor_val,
         PropertyFlags::BUILTIN_METHOD,
     );
+    let species_getter = rt.heap.register_native_fn(AtomId::SPECIES, species_getter);
+    rt.heap.define_accessor_with_flags(
+        backing,
+        PropKey::Symbol(SymbolId::SPECIES),
+        Some(JsValue::from_native_fn(species_getter)),
+        None,
+        PropertyFlags(PropertyFlags::CONFIGURABLE | PropertyFlags::ACCESSOR),
+    );
     rt.set_global(realm, AtomId::REGEXP, ctor_val);
+}
+
+fn species_getter(
+    _rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(this)
+}
+
+fn regexp_species_constructor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    obj: JsValue,
+    default_ctor: JsValue,
+) -> Result<JsValue, VmError> {
+    let ctor = rt.get_value_prop_with_getter_key(realm, obj, AtomId::CONSTRUCTOR.into())?;
+    if ctor.is_undefined() {
+        return Ok(default_ctor);
+    }
+    if !(ctor.is_object()
+        || ctor.is_array()
+        || ctor.is_function()
+        || ctor.as_host_object().is_some())
+    {
+        return Err(VmError::TypeError(
+            "RegExp constructor property is not an object".into(),
+        ));
+    }
+    let root = rt.push_root(ctor);
+    let out = (|| -> Result<JsValue, VmError> {
+        let species =
+            rt.get_value_prop_with_getter_key(realm, ctor, PropKey::Symbol(SymbolId::SPECIES))?;
+        if species.is_nullish() {
+            return Ok(default_ctor);
+        }
+        if rt.is_constructor_value(species) {
+            return Ok(species);
+        }
+        Err(VmError::TypeError(
+            "RegExp species is not a constructor".into(),
+        ))
+    })();
+    rt.pop_roots(root);
+    out
 }
 
 fn define_symbol_method(
@@ -988,10 +1042,6 @@ fn proto_symbol_replace(
     out
 }
 
-fn next_char_len(s: &str, byte_idx: usize) -> usize {
-    s[byte_idx..].chars().next().map_or(1, |c| c.len_utf8())
-}
-
 fn proto_symbol_split(
     rt: &mut Runtime,
     realm: RealmId,
@@ -1004,78 +1054,104 @@ fn proto_symbol_split(
         ));
     };
     let limit = split_limit_value(rt, realm, args)?;
-    if limit == 0 {
-        return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
-    }
     let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let s_val = to_string_value(rt, realm, input_arg)?;
-    let s = rt.format_value(s_val);
-    if let Some((_, re)) = get_compiled_regexp(rt, this) {
-        let mut splitter = re.clone();
-        splitter.sticky = true;
+    let s_units = value_string_units(rt, s_val);
+
+    if get_compiled_regexp(rt, this).is_some() {
+        let default_ctor = rt.get_global(realm, AtomId::REGEXP);
+        let ctor = regexp_species_constructor(rt, realm, this, default_ctor)?;
+        let flags_val = rt.get_object_prop_str(realm, obj_id, "flags")?;
+        let flags_units = to_string_units(rt, realm, flags_val)?;
+        let unicode_matching =
+            flags_units.contains(&(b'u' as u16)) || flags_units.contains(&(b'v' as u16));
+        let flags_string = String::from_utf16_lossy(&flags_units);
+        let new_flags = if flags_units.contains(&(b'y' as u16)) {
+            flags_string
+        } else {
+            format!("{flags_string}y")
+        };
+        let new_flags_val = rt.alloc_string_value(&new_flags);
         let root = rt.roots.len();
+        rt.push_root(this);
+        rt.push_root(ctor);
         rt.push_root(s_val);
+        rt.push_root(new_flags_val);
         let out = (|| -> Result<JsValue, VmError> {
-            if s.is_empty() {
-                return if exec_compiled(rt, &splitter, &s, 0)?.is_some() {
-                    Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())))
-                } else {
+            let splitter = rt.construct_value(realm, ctor, &[this, new_flags_val])?;
+            rt.push_root(splitter);
+            if limit == 0 {
+                return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
+            }
+            let splitter_id = splitter
+                .as_object()
+                .ok_or_else(|| VmError::TypeError("RegExp splitter is not an object".into()))?;
+            if s_units.is_empty() {
+                let result = call_regexp_exec(rt, realm, splitter, s_val)?;
+                return if result.is_null() {
                     Ok(JsValue::from_array(rt.heap.alloc_array(vec![s_val])))
+                } else {
+                    Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())))
                 };
             }
             let mut parts: Vec<JsValue> = Vec::new();
             let mut p = 0usize;
             let mut q = 0usize;
-            while q < s.len() {
+            while q < s_units.len() {
                 rt.tick_work()?;
-                let q_u16 = s[..q].encode_utf16().count();
-                match exec_compiled(rt, &splitter, &s, q_u16)? {
-                    None => {
-                        q += next_char_len(&s, q);
+                set_last_index_num(rt, realm, splitter_id, q as f64)?;
+                let result = call_regexp_exec(rt, realm, splitter, s_val)?;
+                if result.is_null() {
+                    q = advance_string_index(&s_units, q, unicode_matching);
+                    continue;
+                }
+                let index_val = get_result_prop(rt, realm, result, "index")?;
+                let start_u16 = to_length_usize(rt, realm, index_val)?.min(s_units.len());
+                let vals = exec_result_values(rt, realm, result)?;
+                let matched = vals.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let matched_units = to_string_units(rt, realm, matched)?;
+                let end_u16 = start_u16
+                    .saturating_add(matched_units.len())
+                    .min(s_units.len());
+                if end_u16 == p {
+                    q = advance_string_index(&s_units, q, unicode_matching);
+                } else {
+                    let piece = alloc_js_string_utf16(rt, &s_units[p..q]);
+                    rt.push_root(piece);
+                    parts.push(piece);
+                    if parts.len() >= limit {
+                        return Ok(JsValue::from_array(rt.heap.alloc_array(parts)));
                     }
-                    Some(groups) => {
-                        let (_, eb) = groups[0].unwrap();
-                        if eb == p {
-                            q += next_char_len(&s, q);
+                    p = end_u16;
+                    for cap in vals.iter().skip(1) {
+                        if parts.len() >= limit {
+                            return Ok(JsValue::from_array(rt.heap.alloc_array(parts)));
+                        }
+                        if cap.is_undefined() {
+                            parts.push(JsValue::UNDEFINED);
                         } else {
-                            let piece = rt.alloc_string_value(&s[p..q]);
-                            rt.push_root(piece);
-                            parts.push(piece);
-                            if parts.len() >= limit {
-                                let arr = rt.heap.alloc_array(parts);
-                                return Ok(JsValue::from_array(arr));
-                            }
-                            p = eb;
-                            for g in &groups[1..] {
-                                if parts.len() >= limit {
-                                    let arr = rt.heap.alloc_array(parts);
-                                    return Ok(JsValue::from_array(arr));
-                                }
-                                match g {
-                                    Some((gs, ge)) => {
-                                        let v = rt.alloc_string_value(&s[*gs..*ge]);
-                                        rt.push_root(v);
-                                        parts.push(v);
-                                    }
-                                    None => parts.push(JsValue::UNDEFINED),
-                                }
-                            }
-                            q = p;
+                            let units = to_string_units(rt, realm, *cap)?;
+                            let v = alloc_js_string_utf16(rt, &units);
+                            rt.push_root(v);
+                            parts.push(v);
                         }
                     }
+                    q = p;
                 }
             }
-            let tail = rt.alloc_string_value(&s[p..]);
+            let tail = alloc_js_string_utf16(rt, &s_units[p..]);
             rt.push_root(tail);
             parts.push(tail);
-            let arr = rt.heap.alloc_array(parts);
-            Ok(JsValue::from_array(arr))
+            Ok(JsValue::from_array(rt.heap.alloc_array(parts)))
         })();
         rt.pop_roots(root);
         return out;
     }
+
+    if limit == 0 {
+        return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
+    }
     // Generic fallback for non-builtin regexp-like objects with an `exec` method.
-    let s_units = value_string_units(rt, s_val);
     let root = rt.roots.len();
     rt.push_root(s_val);
     let out = (|| -> Result<JsValue, VmError> {

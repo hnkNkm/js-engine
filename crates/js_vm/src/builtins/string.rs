@@ -1037,10 +1037,6 @@ fn proto_split(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let limit = split_limit(args);
-    if limit == 0 {
-        return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
-    }
     let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
     let sep_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(method) = crate::builtins::regexp::get_symbol_method(
@@ -1051,6 +1047,10 @@ fn proto_split(
     )? {
         let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
         return call_symbol_method_with_args(rt, realm, sep_val, method, &[string_val, limit_val]);
+    }
+    let limit = split_limit(args);
+    if limit == 0 {
+        return Ok(JsValue::from_array(rt.heap.alloc_array(Vec::new())));
     }
     if sep_val.is_undefined() {
         return Ok(JsValue::from_array(rt.heap.alloc_array(vec![string_val])));
