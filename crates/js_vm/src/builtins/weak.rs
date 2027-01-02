@@ -115,33 +115,61 @@ fn ctor_weak_map(
     if let Some(&init) = args.first() {
         if !init.is_nullish() {
             let root = rt.push_root(wm_val);
-            let items = match rt.collect_iterable(realm, init) {
-                Ok(v) => v,
-                Err(e) => {
-                    rt.pop_roots(root);
-                    return Err(e);
+            let outcome = (|| -> Result<(), VmError> {
+                let set_atom = rt.intern("set");
+                let adder = rt.get_value_prop_with_getter_key(realm, wm_val, set_atom.into())?;
+                if !rt.is_callable_value(adder) {
+                    return Err(VmError::TypeError(
+                        "WeakMap.prototype.set is not callable".into(),
+                    ));
                 }
-            };
-            for &it in &items {
-                rt.push_root(it);
-            }
-            let mut work = 0usize;
-            for item in items {
-                if let Err(e) = rt.work_step(&mut work) {
-                    rt.pop_roots(root);
-                    return Err(e);
-                }
-                if let Some(pair) = item.as_array() {
-                    let els = rt.heap.arrays.get(pair.0).elements.clone();
-                    let k = els.first().copied().unwrap_or(JsValue::UNDEFINED);
-                    let v = els.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-                    if let Err(e) = wm_set(rt, realm, wm_val, &[k, v]) {
-                        rt.pop_roots(root);
-                        return Err(e);
+                rt.push_root(adder);
+                let iter = rt.create_iterator(realm, init)?;
+                rt.push_root(iter);
+                let zero = rt.intern("0");
+                let one = rt.intern("1");
+                let mut work = 0usize;
+                loop {
+                    rt.work_step(&mut work)?;
+                    let (item, done) = rt.iterator_next(realm, iter)?;
+                    if done {
+                        return Ok(());
+                    }
+                    if !Runtime::is_object_like(item) {
+                        let _ = rt.close_iterator(realm, iter);
+                        return Err(VmError::TypeError(
+                            "WeakMap key/value pair must be an object".into(),
+                        ));
+                    }
+                    let item_root = rt.push_root(item);
+                    let key = match rt.get_value_prop_with_getter_key(realm, item, zero.into()) {
+                        Ok(key) => key,
+                        Err(err) => {
+                            rt.pop_roots(item_root);
+                            let _ = rt.close_iterator(realm, iter);
+                            return Err(err);
+                        }
+                    };
+                    rt.push_root(key);
+                    let value = match rt.get_value_prop_with_getter_key(realm, item, one.into()) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            rt.pop_roots(item_root);
+                            let _ = rt.close_iterator(realm, iter);
+                            return Err(err);
+                        }
+                    };
+                    rt.push_root(value);
+                    let call_result = rt.call_value(realm, adder, wm_val, &[key, value]);
+                    rt.pop_roots(item_root);
+                    if let Err(err) = call_result {
+                        let _ = rt.close_iterator(realm, iter);
+                        return Err(err);
                     }
                 }
-            }
+            })();
             rt.pop_roots(root);
+            outcome?;
         }
     }
     Ok(wm_val)
@@ -254,28 +282,35 @@ fn ctor_weak_set(
     if let Some(&init) = args.first() {
         if !init.is_nullish() {
             let root = rt.push_root(ws_val);
-            let items = match rt.collect_iterable(realm, init) {
-                Ok(v) => v,
-                Err(e) => {
-                    rt.pop_roots(root);
-                    return Err(e);
+            let outcome = (|| -> Result<(), VmError> {
+                let add_atom = rt.intern("add");
+                let adder = rt.get_value_prop_with_getter_key(realm, ws_val, add_atom.into())?;
+                if !rt.is_callable_value(adder) {
+                    return Err(VmError::TypeError(
+                        "WeakSet.prototype.add is not callable".into(),
+                    ));
                 }
-            };
-            for &it in &items {
-                rt.push_root(it);
-            }
-            let mut work = 0usize;
-            for item in items {
-                if let Err(e) = rt.work_step(&mut work) {
-                    rt.pop_roots(root);
-                    return Err(e);
+                rt.push_root(adder);
+                let iter = rt.create_iterator(realm, init)?;
+                rt.push_root(iter);
+                let mut work = 0usize;
+                loop {
+                    rt.work_step(&mut work)?;
+                    let (item, done) = rt.iterator_next(realm, iter)?;
+                    if done {
+                        return Ok(());
+                    }
+                    let item_root = rt.push_root(item);
+                    let call_result = rt.call_value(realm, adder, ws_val, &[item]);
+                    rt.pop_roots(item_root);
+                    if let Err(err) = call_result {
+                        let _ = rt.close_iterator(realm, iter);
+                        return Err(err);
+                    }
                 }
-                if let Err(e) = ws_add(rt, realm, ws_val, &[item]) {
-                    rt.pop_roots(root);
-                    return Err(e);
-                }
-            }
+            })();
             rt.pop_roots(root);
+            outcome?;
         }
     }
     Ok(ws_val)
