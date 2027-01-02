@@ -165,7 +165,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 ### 7.2 Native 関数・Symbol・Realm の GC ルート
 - `NativeFn(NativeFnId)` と `Symbol(SymbolId)` を `GcNode` / `TraceSink` / `Tracer` に追加し、`Tracer::mark_value` が native 関数値・symbol 値をマークする。
-- `NativeKind` の子（`PromiseSettler` の promise、`PromiseAllStep` / `PromiseAllSettledStep` / `PromiseAnyRejectStep` の配列・remaining・target、`PromiseFinally` の callback/target、`Bound` の target/this/args）と `backing_object` は native 関数エントリのマーク時にトレースされる。`call_native` は実行中の native 関数値を root する。
+- `NativeKind` の子（`PromiseSettler` の promise/guard、`PromiseAllStep` / `PromiseAllSettledStep` の配列・remaining・target、`PromiseAnyRejectStep` の配列・remaining・reject、`PromiseFinally` の callback/target、`PromiseFinallyPass` の target/value、`Bound` の target/this/args）と `backing_object` は native 関数エントリのマーク時にトレースされる。`call_native` は実行中の native 関数値を root する。
 - Native 関数エントリは未マークならスイープされ、dead スロットは不活性プレースホルダへクリアしたうえで free-list 再利用される。呼び出し・プロパティ参照・`format_value` は dead/freed ID を安全に扱う（`TypeError` / `undefined` / `[Function]`）。
 - 通常の symbol は値・microtask・オブジェクトのプロパティスロット・生存オブジェクトの `Shape` の symbol キーからマークされ、到達不能なら回収される。well-known symbol と `Symbol.for` レジストリは `scan_roots` で常にマークされる。
 - `RealmData.destroyed` が立った Realm は `scan_roots` から除外され、`global_lexicals` / `module_cache` / `promise_rejection_tracker` はクリアされる。`Runtime::destroy_realm(realm)` はデフォルト Realm (`RealmId(0)`)・不明・破棄済み Realm に対して `false` を返し、破棄済み Realm は `create_realm()` がスロット再利用する。既に `MicrotaskQueue` に積まれたジョブは Realm 情報を持たないため自動除去されない（必要なら呼び出し側でドレインしてから破棄する）。
@@ -212,3 +212,9 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `u` はコードポイント単位のマッチ、`\u{...}` とサロゲートペアエスケープ、限定 `\p{...}`/`\P{...}`（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`、`ASCII`、`White_Space`、`Script=Latin/Greek/Cyrillic`）を提供。`v` は `u` 相当の基本動作と `unicodeSets` プロパティを提供し、集合演算 (`--`/`&&`)、ネストクラス、`\q{...}` は未対応として SyntaxError を返す。未対応の Unicode プロパティも SyntaxError とする。
    - `String.prototype.{match,matchAll,replace,replaceAll,search,split}` は名前付きグループ・`indices`・キャプチャ付き `split`・置換パターン (`$1`/`$&`/`$<name>`) を処理する。`RegExp.prototype[Symbol.match/replace/search/split]` は未提供で、String 側メソッドが組み込み RegExp を直接処理する。文字列は UTF-8 内部表現のスカラー値単位で照合し、`index`/`indices`/`lastIndex` は UTF-16 コード単位へ変換する。
    - `stage15_regexp_advanced.rs` と Test262 ケース (`built-ins/RegExp/{lookbehind-backrefs,named-groups-indices,flags-unicode}.js`) で検証。
+10. **Promise 解決手順と finally / thenable 対応（完了）**:
+   - `resolve_promise` は ES の Promise Resolution Procedure を実装し、同一 promise への自己解決を `TypeError` で拒否、object/function の `then` を Get（getter の throw は reject に変換）、呼び出し可能な `then` は `MicrotaskJob::PromiseThenable` で非同期に 1 回だけ呼び出す。thenable 内の resolve/reject は共有 guard オブジェクトで冪等化し、Throw は reject に伝播する。
+   - `Promise.resolve` は同一 Realm の Promise をそのまま返しつつ thenable を解決手順で変換する。`Promise.reject` は解釈せず即時 reject。`new Promise` は `new` 必須（native コンストラクタ呼び出し種別を `Runtime` で追跡し、`extends Promise` の `super` は construct 扱い）、executor の throw は guard 経由で reject。
+   - `then`/`catch` は非 callable ハンドラを pass-through し、ハンドラの戻り値・throw を解決手順経由で派生 Promise に反映する。`finally` はコールバックを引数なしで呼び、戻り値の Promise/thenable を待って元の値/理由を透過し、コールバックの throw/戻り Promise の reject は派生 Promise を reject する (`PromiseFinally` / `PromiseFinallyPass`)。
+   - `all`/`allSettled`/`any`/`race` は `PromiseResolve` 相当で入力 thenable を吸収し、順序・空 iterable・最初の reject/resolve (`Promise.any` の AggregateError と guard 付き reject) を維持する。
+   - `stage15_promise_semantics.rs` と Test262 ケース (`built-ins/Promise/{thenable,finally,combinators-thenables}.js`) で thenable 解決、finally、コンビネータ、rejection tracker、stress GC を検証。

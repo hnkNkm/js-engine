@@ -49,7 +49,7 @@ UTF-8 source
 - `Heap` (`crates/js_vm/src/heap.rs`) uses typed generational arenas (`TypedArena<T>`) for objects, property slots, accessors, exotics, async frames, buffers, arrays, functions, upvalues, strings, bigints, host objects, and symbols; native function entries live in `NativeFnTable` (index-addressable `Vec` with liveness/color metadata and a free list). Both native function entries and symbols are GC-managed. Non-GC metadata (`shapes`, `protos`, `feedback`) and `Runtime::atoms` (`AtomTable`) still grow monotonically.
 - `ObjectRecord` is exactly 12 bytes (compile-time `assert!`): `shape`, `slots`, `exotic`. Cold metadata (`prototype`, `extensible`, property flags/names) lives on shared `Shape` (`crates/js_vm/src/shape.rs`), with persistent transitions and a 4-way polymorphic inline cache (`FeedbackSlot`). `ExoticData` holds Error/Date/Promise/Generator/RegExp/Map/Set/WeakMap/WeakSet/WeakRef/Proxy/ArrayBuffer/TypedArray/DataView payloads.
 - Arrays (`JsArray`), JS functions (`JsFunction`), native functions (`NativeFnId`), and host objects (`HostObjectId`) are separate `JsValue` tags, not `ObjectId`s. Arrays/functions lazily allocate a backing `ObjectId` for named properties.
-- `NativeFn` is `fn(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>`. Stateful native callbacks use `NativeKind` variants in `Heap::native_fns`; entries are created with `register_native_fn`/`register_native_ctor`/`register_native_kind`/`register_native_kind_with_ctor`. When a `NativeFn` entry is marked, `trace_one_node` traces its `backing_object` and `NativeKind` children (`PromiseSettler`, Promise combinator step arrays/objects, `PromiseFinally` callback/target, `Bound` target/this/args); `call_native` roots the active native function so its state survives GC triggered inside the call. Stale/freed native fn IDs return `TypeError` on call and `undefined`/inert placeholders on property lookup.
+- `NativeFn` is `fn(&mut Runtime, RealmId, JsValue, &[JsValue]) -> Result<JsValue, VmError>`. Stateful native callbacks use `NativeKind` variants in `Heap::native_fns`; entries are created with `register_native_fn`/`register_native_ctor`/`register_native_kind`/`register_native_kind_with_ctor`. When a `NativeFn` entry is marked, `trace_one_node` traces its `backing_object` and `NativeKind` children (`PromiseSettler` promise/guard, Promise combinator step arrays/objects/reject function, `PromiseFinally` callback/target, `PromiseFinallyPass` target/value, `Bound` target/this/args); `call_native` roots the active native function so its state survives GC triggered inside the call. Stale/freed native fn IDs return `TypeError` on call and `undefined`/inert placeholders on property lookup.
 
 ### Bytecode and VM
 - 32-bit fixed-width `Instruction` with `ABC`, `ABx`, `AsBx` encodings (`crates/js_bytecode/src/isa.rs`). `FunctionProto`/`BytecodeChunk` in `crates/js_bytecode/src/chunk.rs`. `FunctionProto::is_strict` records directive/module/class strictness, and the VM enforces strict `this` binding, undeclared-assignment, read-only assignment, and `delete` semantics from the active frame's prototype.
@@ -62,7 +62,7 @@ UTF-8 source
 ### GC and async
 - Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping(SweepState) → Idle` via `Runtime::gc_step(work_budget)`; both marking and sweeping consume the work budget (marking pops gray nodes; sweeping advances per-arena slot cursors). `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces `max_heap_objects` (`VmError::OutOfMemory`). Roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, non-destroyed realm prototypes/global object/global lexical bindings/rejection tracker, microtasks, async/generator frames, `HostObject::trace`, well-known symbols, `Symbol.for` registry entries, and symbol keys in live object shapes. `NativeFn` and `Symbol` are traced via `GcNode`/`TraceSink`; unreachable native entries and ordinary symbols are swept.
 - `Heap::write_barrier` buffers mutations during incremental marking (including native fn/symbol values and symbol property keys). Promise state/reaction mutations and microtask enqueues apply barriers. Ephemeron handling marks `WeakMap` values when keys are live; sweep prunes dead weak keys and clears `WeakRef`. Allocations made between incremental sweep steps are marked live according to per-arena sweep progress and are never collected in the in-flight cycle.
-- **No Rust async**: JS async is explicit `MicrotaskQueue` jobs (`Call`, `PromiseReaction`, `ResumeAsync`) + `SuspendedAsyncFrame` / `GeneratorState`. Embedders and tests must call `Runtime::drain_microtasks(realm)` to run Promise reactions and async continuations.
+- **No Rust async**: JS async is explicit `MicrotaskQueue` jobs (`Call`, `PromiseReaction`, `PromiseThenable`, `ResumeAsync`) + `SuspendedAsyncFrame` / `GeneratorState`. Embedders and tests must call `Runtime::drain_microtasks(realm)` to run Promise reactions and async continuations.
 - `HostHooks` (`console_log`, `now_millis`, `load_module`) is injected via `Runtime::new(Box<dyn HostHooks>)`. Built-in implementations: `StdoutHostHooks` (default), `BufferHostHooks` (deterministic tests), `CliHostHooks`, `Test262Hooks`.
 - `HostObject` (`crates/js_vm/src/embedder.rs`): `type_name`, optional `prototype`, `get_prop`, `set_prop`, and mandatory `trace(&self, &mut dyn TraceSink)` for stored JS references. Host objects are held as `Rc<RefCell<dyn HostObject>>`; use `alloc_shared_host_object`, `with_host_object`, `with_host_object_mut`.
 
@@ -85,7 +85,7 @@ UTF-8 source
 | `include/js_engine.h` | Public C header (`js_runtime_t`, ABI/version macros, `JS_ERR_*` codes, threading/ownership docs). |
 | `crates/js_ffi/tests/c_smoke.c` | C header syntax-check consumer compiled with `cc -fsyntax-only` in CI. |
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
-| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (75 `.js` files under `built-ins/` and `language/`). |
+| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (78 `.js` files under `built-ins/` and `language/`). |
 | `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
 | `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates, Nix devshell/package, direnv (`use flake`). |
 
@@ -192,7 +192,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 | `crates/js_ffi/src/lib.rs` | C ABI boundary and inline ABI tests (only `unsafe`). |
 | `crates/js_test262/src/lib.rs` | Test262 frontmatter parser, assertion prelude, `$262`/`$DONE`, harness resolution, runner/reporting. |
 | `crates/js_test262/src/main.rs` | Test262 CLI. |
-| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 72`). |
+| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 78`). |
 
 ## Runtime/Tooling Preferences
 
@@ -213,7 +213,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
   - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
   - `crates/js_ffi/src/lib.rs` — inline C ABI tests (ABI version, errors, limits, interrupts, module eval, null/invalid UTF-8 handling); `crates/js_ffi/tests/c_smoke.c` is header-checked via `cc`.
   - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
-  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (75 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 72`.
+  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (78 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 78`.
   - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.
   - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
 - **Test conventions**:

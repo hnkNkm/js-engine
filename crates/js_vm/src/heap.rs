@@ -117,6 +117,7 @@ pub enum NativeKind {
     PromiseSettler {
         promise: ObjectId,
         is_reject: bool,
+        guard: ObjectId,
     },
     PromiseAllStep {
         results: ArrayId,
@@ -134,12 +135,17 @@ pub enum NativeKind {
     PromiseAnyRejectStep {
         errors: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
         index: usize,
+        reject: JsValue,
     },
     PromiseFinally {
         callback: JsValue,
         target: ObjectId,
+        is_reject: bool,
+    },
+    PromiseFinallyPass {
+        target: ObjectId,
+        value: JsValue,
         is_reject: bool,
     },
     Bound {

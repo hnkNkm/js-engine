@@ -299,7 +299,7 @@ fn host_fetch(
     rt.define_method(resp, "text", resp_text);
 
     let p = alloc_promise(rt, realm);
-    resolve_promise(rt, p, JsValue::from_object(resp));
+    resolve_promise(rt, p, JsValue::from_object(resp))?;
     Ok(JsValue::from_object(p))
 }
 
@@ -316,7 +316,7 @@ fn resp_text(
         JsValue::UNDEFINED
     };
     let p = alloc_promise(rt, realm);
-    resolve_promise(rt, p, body);
+    resolve_promise(rt, p, body)?;
     Ok(JsValue::from_object(p))
 }
 

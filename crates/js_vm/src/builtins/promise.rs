@@ -32,6 +32,7 @@ pub struct PromiseRecord {
     pub state: PromiseState,
     pub reactions: Vec<PromiseReaction>,
     pub handled: bool,
+    pub realm: RealmId,
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
@@ -79,6 +80,7 @@ pub fn alloc_promise(rt: &mut Runtime, realm: RealmId) -> ObjectId {
             state: PromiseState::Pending,
             reactions: Vec::new(),
             handled: false,
+            realm,
         }),
     )
 }
@@ -96,7 +98,104 @@ pub fn is_promise(rt: &Runtime, val: JsValue) -> Option<ObjectId> {
     }
 }
 
-pub fn resolve_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
+pub(crate) fn promise_realm(rt: &Runtime, promise: ObjectId) -> RealmId {
+    let ex = rt.heap.objects.get(promise.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::Promise(rec) = rt.heap.exotics.get(ex) {
+            return rec.realm;
+        }
+    }
+    rt.default_realm()
+}
+
+fn promise_is_pending(rt: &Runtime, promise: ObjectId) -> bool {
+    let ex = rt.heap.objects.get(promise.0).exotic;
+    if ex == ObjectRecord::NO_EXOTIC {
+        return false;
+    }
+    match rt.heap.exotics.get(ex) {
+        ExoticData::Promise(rec) => matches!(rec.state, PromiseState::Pending),
+        _ => false,
+    }
+}
+
+fn is_object_or_function(value: JsValue) -> bool {
+    value.is_object() || value.is_array() || value.is_function() || value.is_host_object()
+}
+
+fn reject_with_error(
+    rt: &mut Runtime,
+    realm: RealmId,
+    promise: ObjectId,
+    err: VmError,
+) -> Result<(), VmError> {
+    match rt.vm_error_to_thrown_public(realm, err) {
+        Ok(reason) => {
+            reject_promise(rt, promise, reason);
+            Ok(())
+        }
+        Err(uncatchable) => Err(uncatchable),
+    }
+}
+
+/// Promise Resolve Functions (ES2024 27.2.1.3.2), without the
+/// `[[AlreadyResolved]]` guard (callers that expose resolving functions attach
+/// a shared guard to the resolve/reject pair).
+pub fn resolve_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) -> Result<(), VmError> {
+    if !promise_is_pending(rt, promise) {
+        return Ok(());
+    }
+    let realm = promise_realm(rt, promise);
+    let root_mark = rt.push_root(JsValue::from_object(promise));
+    rt.push_root(value);
+    let result = (|| -> Result<(), VmError> {
+        if value.as_object() == Some(promise) {
+            return reject_with_error(
+                rt,
+                realm,
+                promise,
+                VmError::TypeError("Chaining cycle detected for promise".into()),
+            );
+        }
+        if !is_object_or_function(value) {
+            fulfill_promise(rt, promise, value);
+            return Ok(());
+        }
+        let then_val = match rt.get_value_prop_with_getter(realm, value, AtomId::THEN) {
+            Ok(v) => v,
+            Err(err) => return reject_with_error(rt, realm, promise, err),
+        };
+        rt.push_root(then_val);
+        if rt.is_callable_value(then_val) {
+            rt.enqueue_promise_thenable(promise, value, then_val);
+        } else {
+            fulfill_promise(rt, promise, value);
+        }
+        Ok(())
+    })();
+    rt.pop_roots(root_mark);
+    result
+}
+
+/// PromiseResolve(C, x) for the intrinsic Promise constructor. Returns `x`
+/// unchanged when it is an engine promise from the same realm; otherwise
+/// wraps it in a new promise using the resolution procedure.
+pub(crate) fn promise_resolve_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    value: JsValue,
+) -> Result<ObjectId, VmError> {
+    if let Some(pid) = is_promise(rt, value) {
+        if promise_realm(rt, pid) == realm {
+            return Ok(pid);
+        }
+    }
+    let p = alloc_promise(rt, realm);
+    resolve_promise(rt, p, value)?;
+    Ok(p)
+}
+
+fn fulfill_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
     rt.heap.write_barrier(value);
     let ex = rt.heap.objects.get(promise.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {
@@ -209,87 +308,47 @@ pub fn attach_reaction(rt: &mut Runtime, promise: ObjectId, reaction: PromiseRea
     }
 }
 
-fn make_resolver_pair(rt: &mut Runtime, realm: RealmId, promise: ObjectId) -> (JsValue, JsValue) {
-    let proto = rt.realms[realm.0 as usize].object_proto;
-    let holder = rt.heap.alloc_object(Some(proto));
-    rt.heap
-        .set_own_property(holder, AtomId::VALUE, JsValue::from_object(promise));
-
-    let res_fn = rt
-        .heap
-        .register_native_fn(AtomId::RESOLVE, internal_resolve);
-    let rej_fn = rt.heap.register_native_fn(AtomId::REJECT, internal_reject);
-    let rb = rt.heap.ensure_native_backing_object(res_fn, proto);
-    let jb = rt.heap.ensure_native_backing_object(rej_fn, proto);
-    rt.heap
-        .set_own_property(rb, AtomId::VALUE, JsValue::from_object(holder));
-    rt.heap
-        .set_own_property(jb, AtomId::VALUE, JsValue::from_object(holder));
-    (
-        JsValue::from_native_fn(res_fn),
-        JsValue::from_native_fn(rej_fn),
-    )
-}
-
-// Note: Because each native resolver function needs distinct closure state, we store
-// promise resolvers as `ExoticData::Promise` bound via JS helper objects in `ctor_promise`
-// using a dedicated internal `MicrotaskJob` / `ResolveClosure` via `JsFunction` or native wrapper.
-fn internal_resolve(
-    _rt: &mut Runtime,
-    _realm: RealmId,
-    _this: JsValue,
-    _args: &[JsValue],
-) -> Result<JsValue, VmError> {
-    Ok(JsValue::UNDEFINED)
-}
-
-fn internal_reject(
-    _rt: &mut Runtime,
-    _realm: RealmId,
-    _this: JsValue,
-    _args: &[JsValue],
-) -> Result<JsValue, VmError> {
-    Ok(JsValue::UNDEFINED)
-}
-
 fn ctor_promise(
     rt: &mut Runtime,
     realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
+    if !rt.is_native_construct_call() {
+        return Err(VmError::TypeError(
+            "Promise constructor cannot be invoked without 'new'".into(),
+        ));
+    }
     let executor = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !executor.is_function() {
+    if !rt.is_callable_value(executor) {
         return Err(VmError::TypeError(
             "Promise resolver must be a function".into(),
         ));
     }
-    let _ = make_resolver_pair;
     let promise = alloc_promise(rt, realm);
     let p_val = JsValue::from_object(promise);
     let root_mark = rt.push_root(p_val);
-
-    // Create distinct per-promise resolver closures using `JsValue::from_native_bound`
-    // via our `Heap::alloc_bound_promise_fn` helper.
-    let resolve_fn = rt.alloc_promise_settler(promise, false);
-    let reject_fn = rt.alloc_promise_settler(promise, true);
+    let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, promise);
     rt.push_root(resolve_fn);
     rt.push_root(reject_fn);
 
-    let res = rt.call_value(
+    let outcome = match rt.call_value(
         realm,
         executor,
         JsValue::UNDEFINED,
         &[resolve_fn, reject_fn],
-    );
-    let outcome = match res {
+    ) {
         Ok(_) => Ok(()),
         Err(err) => match rt.vm_error_to_thrown_public(realm, err) {
             Ok(reason) => {
-                reject_promise(rt, promise, reason);
-                Ok(())
+                let reject_root = rt.push_root(reason);
+                // Route through the guarded reject function so an exception
+                // thrown after `resolve(thenable)` does not override resolution.
+                let res = rt.call_value(realm, reject_fn, JsValue::UNDEFINED, &[reason]);
+                rt.pop_roots(reject_root);
+                res.map(|_| ())
             }
-            Err(err) => Err(err),
+            Err(uncatchable) => Err(uncatchable),
         },
     };
     rt.pop_roots(root_mark);
@@ -304,11 +363,7 @@ fn static_resolve(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if is_promise(rt, val).is_some() {
-        return Ok(val);
-    }
-    let p = alloc_promise(rt, realm);
-    resolve_promise(rt, p, val);
+    let p = promise_resolve_value(rt, realm, val)?;
     Ok(JsValue::from_object(p))
 }
 
@@ -334,58 +389,54 @@ fn static_all(
     let out_promise = alloc_promise(rt, realm);
     let out_val = JsValue::from_object(out_promise);
     let root_mark = rt.push_root(out_val);
-    let items = match rt.collect_iterable(realm, iterable) {
-        Ok(v) => v,
-        Err(err) => {
-            let reason = rt.vm_error_to_thrown_public(realm, err)?;
-            reject_promise(rt, out_promise, reason);
-            rt.pop_roots(root_mark);
+    let result = (|| -> Result<JsValue, VmError> {
+        let items = match rt.collect_iterable(realm, iterable) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = rt.vm_error_to_thrown_public(realm, err)?;
+                reject_promise(rt, out_promise, reason);
+                return Ok(out_val);
+            }
+        };
+        if items.is_empty() {
+            let arr = rt.heap.alloc_array(Vec::new());
+            resolve_promise(rt, out_promise, JsValue::from_array(arr))?;
             return Ok(out_val);
         }
-    };
-    if items.is_empty() {
-        let arr = rt.heap.alloc_array(Vec::new());
-        resolve_promise(rt, out_promise, JsValue::from_array(arr));
-        rt.pop_roots(root_mark);
-        return Ok(out_val);
-    }
-    for &item in &items {
-        rt.push_root(item);
-    }
-    let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt
-        .heap
-        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
-    rt.heap.set_own_property(
-        remaining_obj,
-        AtomId::VALUE,
-        JsValue::from_int32(items.len() as i32),
-    );
-    rt.push_root(JsValue::from_array(results));
-    rt.push_root(JsValue::from_object(remaining_obj));
-
-    let reject_fn = rt.alloc_promise_settler(out_promise, true);
-    for (i, item) in items.into_iter().enumerate() {
-        let p = if let Some(pid) = is_promise(rt, item) {
-            pid
-        } else {
-            let np = alloc_promise(rt, realm);
-            resolve_promise(rt, np, item);
-            np
-        };
-        let on_fulfill = rt.alloc_promise_all_step(results, remaining_obj, out_promise, i);
-        attach_reaction(
-            rt,
-            p,
-            PromiseReaction::Callback {
-                on_fulfill,
-                on_reject: reject_fn,
-                target: None,
-            },
+        for &item in &items {
+            rt.push_root(item);
+        }
+        let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let obj_proto = rt.realms[realm.0 as usize].object_proto;
+        let remaining_obj = rt.heap.alloc_object(Some(obj_proto));
+        rt.heap.set_own_property(
+            remaining_obj,
+            AtomId::VALUE,
+            JsValue::from_int32(items.len() as i32),
         );
-    }
+        rt.push_root(JsValue::from_array(results));
+        rt.push_root(JsValue::from_object(remaining_obj));
+
+        let guard = rt.alloc_promise_guard(realm);
+        let reject_fn = rt.alloc_promise_settler_guarded(out_promise, true, guard);
+        rt.push_root(reject_fn);
+        for (i, item) in items.into_iter().enumerate() {
+            let p = promise_resolve_value(rt, realm, item)?;
+            let on_fulfill = rt.alloc_promise_all_step(results, remaining_obj, out_promise, i);
+            attach_reaction(
+                rt,
+                p,
+                PromiseReaction::Callback {
+                    on_fulfill,
+                    on_reject: reject_fn,
+                    target: None,
+                },
+            );
+        }
+        Ok(out_val)
+    })();
     rt.pop_roots(root_mark);
-    Ok(out_val)
+    result
 }
 
 fn static_all_settled(
@@ -398,60 +449,54 @@ fn static_all_settled(
     let out_promise = alloc_promise(rt, realm);
     let out_val = JsValue::from_object(out_promise);
     let root_mark = rt.push_root(out_val);
-    let items = match rt.collect_iterable(realm, iterable) {
-        Ok(v) => v,
-        Err(err) => {
-            let reason = rt.vm_error_to_thrown_public(realm, err)?;
-            reject_promise(rt, out_promise, reason);
-            rt.pop_roots(root_mark);
+    let result = (|| -> Result<JsValue, VmError> {
+        let items = match rt.collect_iterable(realm, iterable) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = rt.vm_error_to_thrown_public(realm, err)?;
+                reject_promise(rt, out_promise, reason);
+                return Ok(out_val);
+            }
+        };
+        if items.is_empty() {
+            let arr = rt.heap.alloc_array(Vec::new());
+            resolve_promise(rt, out_promise, JsValue::from_array(arr))?;
             return Ok(out_val);
         }
-    };
-    if items.is_empty() {
-        let arr = rt.heap.alloc_array(Vec::new());
-        resolve_promise(rt, out_promise, JsValue::from_array(arr));
-        rt.pop_roots(root_mark);
-        return Ok(out_val);
-    }
-    for &item in &items {
-        rt.push_root(item);
-    }
-    let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt
-        .heap
-        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
-    rt.heap.set_own_property(
-        remaining_obj,
-        AtomId::VALUE,
-        JsValue::from_int32(items.len() as i32),
-    );
-    rt.push_root(JsValue::from_array(results));
-    rt.push_root(JsValue::from_object(remaining_obj));
-
-    for (i, item) in items.into_iter().enumerate() {
-        let p = if let Some(pid) = is_promise(rt, item) {
-            pid
-        } else {
-            let np = alloc_promise(rt, realm);
-            resolve_promise(rt, np, item);
-            np
-        };
-        let on_fulfill =
-            rt.alloc_promise_all_settled_step(results, remaining_obj, out_promise, i, false);
-        let on_reject =
-            rt.alloc_promise_all_settled_step(results, remaining_obj, out_promise, i, true);
-        attach_reaction(
-            rt,
-            p,
-            PromiseReaction::Callback {
-                on_fulfill,
-                on_reject,
-                target: None,
-            },
+        for &item in &items {
+            rt.push_root(item);
+        }
+        let results = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let obj_proto = rt.realms[realm.0 as usize].object_proto;
+        let remaining_obj = rt.heap.alloc_object(Some(obj_proto));
+        rt.heap.set_own_property(
+            remaining_obj,
+            AtomId::VALUE,
+            JsValue::from_int32(items.len() as i32),
         );
-    }
+        rt.push_root(JsValue::from_array(results));
+        rt.push_root(JsValue::from_object(remaining_obj));
+
+        for (i, item) in items.into_iter().enumerate() {
+            let p = promise_resolve_value(rt, realm, item)?;
+            let on_fulfill =
+                rt.alloc_promise_all_settled_step(results, remaining_obj, out_promise, i, false);
+            let on_reject =
+                rt.alloc_promise_all_settled_step(results, remaining_obj, out_promise, i, true);
+            attach_reaction(
+                rt,
+                p,
+                PromiseReaction::Callback {
+                    on_fulfill,
+                    on_reject,
+                    target: None,
+                },
+            );
+        }
+        Ok(out_val)
+    })();
     rt.pop_roots(root_mark);
-    Ok(out_val)
+    result
 }
 
 fn static_any(
@@ -464,63 +509,59 @@ fn static_any(
     let out_promise = alloc_promise(rt, realm);
     let out_val = JsValue::from_object(out_promise);
     let root_mark = rt.push_root(out_val);
-    let items = match rt.collect_iterable(realm, iterable) {
-        Ok(v) => v,
-        Err(err) => {
-            let reason = rt.vm_error_to_thrown_public(realm, err)?;
-            reject_promise(rt, out_promise, reason);
-            rt.pop_roots(root_mark);
+    let result = (|| -> Result<JsValue, VmError> {
+        let items = match rt.collect_iterable(realm, iterable) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = rt.vm_error_to_thrown_public(realm, err)?;
+                reject_promise(rt, out_promise, reason);
+                return Ok(out_val);
+            }
+        };
+        if items.is_empty() {
+            let agg = crate::builtins::error::make_aggregate_error(
+                rt,
+                realm,
+                Vec::new(),
+                "All promises were rejected",
+            );
+            reject_promise(rt, out_promise, agg);
             return Ok(out_val);
         }
-    };
-    if items.is_empty() {
-        let agg = crate::builtins::error::make_aggregate_error(
-            rt,
-            realm,
-            Vec::new(),
-            "All promises were rejected",
+        for &item in &items {
+            rt.push_root(item);
+        }
+        let errors = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
+        let obj_proto = rt.realms[realm.0 as usize].object_proto;
+        let remaining_obj = rt.heap.alloc_object(Some(obj_proto));
+        rt.heap.set_own_property(
+            remaining_obj,
+            AtomId::VALUE,
+            JsValue::from_int32(items.len() as i32),
         );
-        reject_promise(rt, out_promise, agg);
-        rt.pop_roots(root_mark);
-        return Ok(out_val);
-    }
-    for &item in &items {
-        rt.push_root(item);
-    }
-    let errors = rt.heap.alloc_array(vec![JsValue::UNDEFINED; items.len()]);
-    let remaining_obj = rt
-        .heap
-        .alloc_object(Some(rt.realms[realm.0 as usize].object_proto));
-    rt.heap.set_own_property(
-        remaining_obj,
-        AtomId::VALUE,
-        JsValue::from_int32(items.len() as i32),
-    );
-    rt.push_root(JsValue::from_array(errors));
-    rt.push_root(JsValue::from_object(remaining_obj));
+        rt.push_root(JsValue::from_array(errors));
+        rt.push_root(JsValue::from_object(remaining_obj));
 
-    let resolve_fn = rt.alloc_promise_settler(out_promise, false);
-    for (i, item) in items.into_iter().enumerate() {
-        let p = if let Some(pid) = is_promise(rt, item) {
-            pid
-        } else {
-            let np = alloc_promise(rt, realm);
-            resolve_promise(rt, np, item);
-            np
-        };
-        let on_reject = rt.alloc_promise_any_reject_step(errors, remaining_obj, out_promise, i);
-        attach_reaction(
-            rt,
-            p,
-            PromiseReaction::Callback {
-                on_fulfill: resolve_fn,
-                on_reject,
-                target: None,
-            },
-        );
-    }
+        let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, out_promise);
+        rt.push_root(resolve_fn);
+        rt.push_root(reject_fn);
+        for (i, item) in items.into_iter().enumerate() {
+            let p = promise_resolve_value(rt, realm, item)?;
+            let on_reject = rt.alloc_promise_any_reject_step(errors, remaining_obj, i, reject_fn);
+            attach_reaction(
+                rt,
+                p,
+                PromiseReaction::Callback {
+                    on_fulfill: resolve_fn,
+                    on_reject,
+                    target: None,
+                },
+            );
+        }
+        Ok(out_val)
+    })();
     rt.pop_roots(root_mark);
-    Ok(out_val)
+    result
 }
 
 fn static_race(
@@ -533,40 +574,37 @@ fn static_race(
     let out_promise = alloc_promise(rt, realm);
     let out_val = JsValue::from_object(out_promise);
     let root_mark = rt.push_root(out_val);
-    let items = match rt.collect_iterable(realm, iterable) {
-        Ok(v) => v,
-        Err(err) => {
-            let reason = rt.vm_error_to_thrown_public(realm, err)?;
-            reject_promise(rt, out_promise, reason);
-            rt.pop_roots(root_mark);
-            return Ok(out_val);
-        }
-    };
-    for &item in &items {
-        rt.push_root(item);
-    }
-    let resolve_fn = rt.alloc_promise_settler(out_promise, false);
-    let reject_fn = rt.alloc_promise_settler(out_promise, true);
-    for item in items {
-        let p = if let Some(pid) = is_promise(rt, item) {
-            pid
-        } else {
-            let np = alloc_promise(rt, realm);
-            resolve_promise(rt, np, item);
-            np
+    let result = (|| -> Result<JsValue, VmError> {
+        let items = match rt.collect_iterable(realm, iterable) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = rt.vm_error_to_thrown_public(realm, err)?;
+                reject_promise(rt, out_promise, reason);
+                return Ok(out_val);
+            }
         };
-        attach_reaction(
-            rt,
-            p,
-            PromiseReaction::Callback {
-                on_fulfill: resolve_fn,
-                on_reject: reject_fn,
-                target: None,
-            },
-        );
-    }
+        for &item in &items {
+            rt.push_root(item);
+        }
+        let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, out_promise);
+        rt.push_root(resolve_fn);
+        rt.push_root(reject_fn);
+        for item in items {
+            let p = promise_resolve_value(rt, realm, item)?;
+            attach_reaction(
+                rt,
+                p,
+                PromiseReaction::Callback {
+                    on_fulfill: resolve_fn,
+                    on_reject: reject_fn,
+                    target: None,
+                },
+            );
+        }
+        Ok(out_val)
+    })();
     rt.pop_roots(root_mark);
-    Ok(out_val)
+    result
 }
 
 fn static_with_resolvers(
@@ -578,8 +616,9 @@ fn static_with_resolvers(
     let promise = alloc_promise(rt, realm);
     let p_val = JsValue::from_object(promise);
     let root = rt.push_root(p_val);
-    let resolve_fn = rt.alloc_promise_settler(promise, false);
-    let reject_fn = rt.alloc_promise_settler(promise, true);
+    let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, promise);
+    rt.push_root(resolve_fn);
+    rt.push_root(reject_fn);
     let proto = rt.realms[realm.0 as usize].object_proto;
     let obj = rt.heap.alloc_object(Some(proto));
     let prom_atom = rt.atoms.intern("promise");
@@ -601,30 +640,18 @@ fn static_try(
     let promise = alloc_promise(rt, realm);
     let p_val = JsValue::from_object(promise);
     let root = rt.push_root(p_val);
-    match rt.call_value(realm, cb, JsValue::UNDEFINED, cb_args) {
-        Ok(val) => {
-            if let Some(inner) = is_promise(rt, val) {
-                let res_fn = rt.alloc_promise_settler(promise, false);
-                let rej_fn = rt.alloc_promise_settler(promise, true);
-                attach_reaction(
-                    rt,
-                    inner,
-                    PromiseReaction::Callback {
-                        on_fulfill: res_fn,
-                        on_reject: rej_fn,
-                        target: None,
-                    },
-                );
-            } else {
-                resolve_promise(rt, promise, val);
+    let outcome = match rt.call_value(realm, cb, JsValue::UNDEFINED, cb_args) {
+        Ok(val) => resolve_promise(rt, promise, val),
+        Err(err) => match rt.vm_error_to_thrown_public(realm, err) {
+            Ok(reason) => {
+                reject_promise(rt, promise, reason);
+                Ok(())
             }
-        }
-        Err(err) => {
-            let reason = rt.vm_error_to_thrown_public(realm, err)?;
-            reject_promise(rt, promise, reason);
-        }
-    }
+            Err(uncatchable) => Err(uncatchable),
+        },
+    };
     rt.pop_roots(root);
+    outcome?;
     Ok(p_val)
 }
 
@@ -642,6 +669,10 @@ fn proto_then(
     let on_fulfill = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_reject = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let child = alloc_promise(rt, realm);
+    let child_val = JsValue::from_object(child);
+    let root_mark = rt.push_root(child_val);
+    rt.push_root(on_fulfill);
+    rt.push_root(on_reject);
     attach_reaction(
         rt,
         p_id,
@@ -651,7 +682,8 @@ fn proto_then(
             target: Some(child),
         },
     );
-    Ok(JsValue::from_object(child))
+    rt.pop_roots(root_mark);
+    Ok(child_val)
 }
 
 fn proto_catch(
@@ -661,7 +693,20 @@ fn proto_catch(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let on_reject = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    proto_then(rt, realm, this, &[JsValue::UNDEFINED, on_reject])
+    let root_mark = rt.push_root(this);
+    rt.push_root(on_reject);
+    let result = (|| -> Result<JsValue, VmError> {
+        let then_method = rt.get_value_prop_with_getter(realm, this, AtomId::THEN)?;
+        rt.push_root(then_method);
+        if !rt.is_callable_value(then_method) {
+            return Err(VmError::TypeError(
+                "Promise.prototype.catch requires a callable 'then'".into(),
+            ));
+        }
+        rt.call_value(realm, then_method, this, &[JsValue::UNDEFINED, on_reject])
+    })();
+    rt.pop_roots(root_mark);
+    result
 }
 
 fn proto_finally(
@@ -671,8 +716,8 @@ fn proto_finally(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let on_finally = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !on_finally.is_function() {
-        return proto_then(rt, realm, this, &[JsValue::UNDEFINED, JsValue::UNDEFINED]);
+    if !rt.is_callable_value(on_finally) {
+        return proto_then(rt, realm, this, &[on_finally, on_finally]);
     }
     let Some(p_id) = is_promise(rt, this) else {
         return Err(VmError::TypeError(
@@ -680,7 +725,12 @@ fn proto_finally(
         ));
     };
     let child = alloc_promise(rt, realm);
+    let child_val = JsValue::from_object(child);
+    let root_mark = rt.push_root(child_val);
+    rt.push_root(on_finally);
     let (fulfill_wrap, reject_wrap) = rt.alloc_promise_finally_wrappers(on_finally, child);
+    rt.push_root(fulfill_wrap);
+    rt.push_root(reject_wrap);
     attach_reaction(
         rt,
         p_id,
@@ -690,5 +740,6 @@ fn proto_finally(
             target: None,
         },
     );
-    Ok(JsValue::from_object(child))
+    rt.pop_roots(root_mark);
+    Ok(child_val)
 }

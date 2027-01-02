@@ -19,8 +19,8 @@ use crate::builtins::generator::{make_iter_result, set_generator_completed, Resu
 use crate::builtins::install_default_builtins;
 use crate::builtins::number_math::to_number_strict;
 use crate::builtins::promise::{
-    alloc_promise, attach_reaction, is_promise, reject_promise, resolve_promise, PromiseReaction,
-    PromiseState,
+    alloc_promise, attach_reaction, promise_realm, promise_resolve_value, reject_promise,
+    resolve_promise, PromiseReaction, PromiseState,
 };
 use crate::embedder::{
     GlobalLexicalBinding, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,
@@ -95,6 +95,7 @@ pub struct Runtime {
     interrupt_poll_counter: u32,
     rng_state: u64,
     in_rejection_tracker: bool,
+    native_call_is_construct: bool,
 }
 
 impl Default for Runtime {
@@ -125,6 +126,7 @@ impl Runtime {
             interrupt_poll_counter: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             in_rejection_tracker: false,
+            native_call_is_construct: false,
         };
         let _default_realm = rt.create_realm();
         rt
@@ -678,16 +680,48 @@ impl Runtime {
         JsValue::from_bigint(id)
     }
 
-    pub fn alloc_promise_settler(&mut self, promise: ObjectId, is_reject: bool) -> JsValue {
+    pub fn alloc_promise_guard(&mut self, realm: RealmId) -> ObjectId {
+        let proto = self.realms[realm.0 as usize].object_proto;
+        let guard = self.heap.alloc_object(Some(proto));
+        self.heap
+            .set_own_property(guard, AtomId::VALUE, JsValue::FALSE);
+        guard
+    }
+
+    pub fn alloc_promise_settler_guarded(
+        &mut self,
+        promise: ObjectId,
+        is_reject: bool,
+        guard: ObjectId,
+    ) -> JsValue {
         let name = if is_reject {
             AtomId::REJECT
         } else {
             AtomId::RESOLVE
         };
-        let id = self
-            .heap
-            .register_native_kind(name, NativeKind::PromiseSettler { promise, is_reject });
+        let id = self.heap.register_native_kind(
+            name,
+            NativeKind::PromiseSettler {
+                promise,
+                is_reject,
+                guard,
+            },
+        );
         JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_settler_pair(
+        &mut self,
+        realm: RealmId,
+        promise: ObjectId,
+    ) -> (JsValue, JsValue) {
+        let guard = self.alloc_promise_guard(realm);
+        let root = self.push_root(JsValue::from_object(guard));
+        let resolve_fn = self.alloc_promise_settler_guarded(promise, false, guard);
+        self.push_root(resolve_fn);
+        let reject_fn = self.alloc_promise_settler_guarded(promise, true, guard);
+        self.pop_roots(root);
+        (resolve_fn, reject_fn)
     }
 
     pub fn alloc_promise_all_step(
@@ -734,16 +768,33 @@ impl Runtime {
         &mut self,
         errors: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
         index: usize,
+        reject: JsValue,
     ) -> JsValue {
         let id = self.heap.register_native_kind(
             AtomId::CATCH,
             NativeKind::PromiseAnyRejectStep {
                 errors,
                 remaining,
-                target,
                 index,
+                reject,
+            },
+        );
+        JsValue::from_native_fn(id)
+    }
+
+    pub fn alloc_promise_finally_pass(
+        &mut self,
+        target: ObjectId,
+        value: JsValue,
+        is_reject: bool,
+    ) -> JsValue {
+        let id = self.heap.register_native_kind(
+            AtomId::FINALLY,
+            NativeKind::PromiseFinallyPass {
+                target,
+                value,
+                is_reject,
             },
         );
         JsValue::from_native_fn(id)
@@ -776,6 +827,22 @@ impl Runtime {
     pub fn enqueue_microtask(&mut self, job: JsValue) {
         self.heap.write_barrier(job);
         self.microtasks.enqueue(job);
+    }
+
+    pub fn enqueue_promise_thenable(
+        &mut self,
+        promise: ObjectId,
+        thenable: JsValue,
+        then_fn: JsValue,
+    ) {
+        self.heap.write_barrier(JsValue::from_object(promise));
+        self.heap.write_barrier(thenable);
+        self.heap.write_barrier(then_fn);
+        self.microtasks.enqueue_job(MicrotaskJob::PromiseThenable {
+            promise,
+            thenable,
+            then_fn,
+        });
     }
 
     pub fn enqueue_microtask_reaction(
@@ -834,61 +901,161 @@ impl Runtime {
                     settled_val,
                     is_reject,
                 } => {
-                    let handler = if is_reject { on_reject } else { on_fulfill };
-                    let root_mark = self.push_root(settled_val);
-                    if let Some(t) = target {
-                        self.push_root(JsValue::from_object(t));
-                    }
-                    if handler.is_function() {
-                        let res =
-                            self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
-                        match res {
-                            Ok(ret) => {
-                                if let Some(t) = target {
-                                    if let Some(inner_p) = is_promise(self, ret) {
-                                        let res_fn = self.alloc_promise_settler(t, false);
-                                        let rej_fn = self.alloc_promise_settler(t, true);
-                                        attach_reaction(
-                                            self,
-                                            inner_p,
-                                            PromiseReaction::Callback {
-                                                on_fulfill: res_fn,
-                                                on_reject: rej_fn,
-                                                target: None,
-                                            },
-                                        );
-                                    } else {
-                                        resolve_promise(self, t, ret);
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let reason = self.vm_error_to_thrown(realm, err)?;
-                                if let Some(t) = target {
-                                    reject_promise(self, t, reason);
-                                }
-                            }
-                        }
-                    } else if let Some(t) = target {
-                        if is_reject {
-                            reject_promise(self, t, settled_val);
-                        } else {
-                            resolve_promise(self, t, settled_val);
-                        }
-                    }
-                    self.pop_roots(root_mark);
+                    self.run_promise_reaction_job(
+                        realm,
+                        on_fulfill,
+                        on_reject,
+                        target,
+                        settled_val,
+                        is_reject,
+                    )?;
+                }
+                MicrotaskJob::PromiseThenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    self.run_promise_thenable_job(promise, thenable, then_fn)?;
                 }
                 MicrotaskJob::ResumeAsync {
                     frame_id,
                     settled_val,
                     is_reject,
                 } => {
-                    self.resume_async_frame(frame_id, settled_val, is_reject)?;
+                    let root = self.push_root(settled_val);
+                    let res = self.resume_async_frame(frame_id, settled_val, is_reject);
+                    self.pop_roots(root);
+                    res?;
                 }
             }
             count += 1;
         }
         Ok(count)
+    }
+
+    fn run_promise_reaction_job(
+        &mut self,
+        realm: RealmId,
+        on_fulfill: JsValue,
+        on_reject: JsValue,
+        target: Option<ObjectId>,
+        settled_val: JsValue,
+        is_reject: bool,
+    ) -> Result<(), VmError> {
+        let handler = if is_reject { on_reject } else { on_fulfill };
+        let root_mark = self.push_root(settled_val);
+        self.push_root(handler);
+        if let Some(t) = target {
+            self.push_root(JsValue::from_object(t));
+        }
+        let result = (|| -> Result<(), VmError> {
+            if self.is_callable_value(handler) {
+                let res = self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
+                match res {
+                    Ok(ret) => {
+                        if let Some(t) = target {
+                            let ret_root = self.push_root(ret);
+                            let outcome = resolve_promise(self, t, ret);
+                            self.pop_roots(ret_root);
+                            outcome?;
+                        }
+                    }
+                    Err(err) => {
+                        let reason = self.vm_error_to_thrown(realm, err)?;
+                        if let Some(t) = target {
+                            reject_promise(self, t, reason);
+                        }
+                    }
+                }
+            } else if let Some(t) = target {
+                if is_reject {
+                    reject_promise(self, t, settled_val);
+                } else {
+                    resolve_promise(self, t, settled_val)?;
+                }
+            }
+            Ok(())
+        })();
+        self.pop_roots(root_mark);
+        result
+    }
+
+    fn run_promise_thenable_job(
+        &mut self,
+        promise: ObjectId,
+        thenable: JsValue,
+        then_fn: JsValue,
+    ) -> Result<(), VmError> {
+        let realm = promise_realm(self, promise);
+        let root_mark = self.push_root(JsValue::from_object(promise));
+        self.push_root(thenable);
+        self.push_root(then_fn);
+        let (resolve_fn, reject_fn) = self.alloc_promise_settler_pair(realm, promise);
+        self.push_root(resolve_fn);
+        self.push_root(reject_fn);
+        let result = match self.call_value(realm, then_fn, thenable, &[resolve_fn, reject_fn]) {
+            Ok(_) => Ok(()),
+            Err(err) => match self.vm_error_to_thrown_public(realm, err) {
+                Ok(reason) => {
+                    let reason_root = self.push_root(reason);
+                    let call = self.call_value(realm, reject_fn, JsValue::UNDEFINED, &[reason]);
+                    self.pop_roots(reason_root);
+                    call.map(|_| ())
+                }
+                Err(uncatchable) => Err(uncatchable),
+            },
+        };
+        self.pop_roots(root_mark);
+        result
+    }
+
+    fn run_promise_finally_wrapper(
+        &mut self,
+        realm: RealmId,
+        callback: JsValue,
+        target: ObjectId,
+        is_reject: bool,
+        original: JsValue,
+    ) -> Result<JsValue, VmError> {
+        let root_mark = self.push_root(original);
+        let callback_result = match self.call_value(realm, callback, JsValue::UNDEFINED, &[]) {
+            Ok(v) => v,
+            Err(err) => {
+                let reason = match self.vm_error_to_thrown_public(realm, err) {
+                    Ok(reason) => reason,
+                    Err(uncatchable) => {
+                        self.pop_roots(root_mark);
+                        return Err(uncatchable);
+                    }
+                };
+                let reason_root = self.push_root(reason);
+                reject_promise(self, target, reason);
+                self.pop_roots(reason_root);
+                self.pop_roots(root_mark);
+                return Ok(JsValue::UNDEFINED);
+            }
+        };
+        self.push_root(callback_result);
+        let outcome = match promise_resolve_value(self, realm, callback_result) {
+            Ok(result_promise) => {
+                self.push_root(JsValue::from_object(result_promise));
+                let pass_fn = self.alloc_promise_finally_pass(target, original, is_reject);
+                self.push_root(pass_fn);
+                attach_reaction(
+                    self,
+                    result_promise,
+                    PromiseReaction::Callback {
+                        on_fulfill: pass_fn,
+                        on_reject: JsValue::UNDEFINED,
+                        target: Some(target),
+                    },
+                );
+                Ok(JsValue::UNDEFINED)
+            }
+            Err(err) => Err(err),
+        };
+        self.pop_roots(root_mark);
+        outcome
     }
 
     pub fn resume_generator(
@@ -1423,7 +1590,7 @@ impl Runtime {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
         if let Some(nf_id) = callee.as_native_fn() {
-            return self.call_native(nf_id, realm, this_val, args);
+            return self.call_native(nf_id, realm, this_val, args, false);
         }
         if let Some(obj_id) = callee.as_object() {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
@@ -1551,6 +1718,7 @@ impl Runtime {
         realm: RealmId,
         this_val: JsValue,
         args: &[JsValue],
+        is_construct: bool,
     ) -> Result<JsValue, VmError> {
         let Some(entry) = self.heap.native_fn(nf_id) else {
             return Err(VmError::TypeError(
@@ -1559,9 +1727,33 @@ impl Runtime {
         };
         let kind = entry.kind.clone();
         let root = self.push_root(JsValue::from_native_fn(nf_id));
+        let previous_construct = self.native_call_is_construct;
+        self.native_call_is_construct = is_construct;
         let result = self.call_native_kind(kind, realm, this_val, args);
+        self.native_call_is_construct = previous_construct;
         self.pop_roots(root);
         result
+    }
+
+    pub(crate) fn is_native_construct_call(&self) -> bool {
+        self.native_call_is_construct
+    }
+
+    pub fn is_callable_value(&self, val: JsValue) -> bool {
+        let mut current = val;
+        loop {
+            if current.is_function() {
+                return true;
+            }
+            let Some(obj_id) = current.as_object() else {
+                return false;
+            };
+            let Some((target, _, _)) = crate::builtins::proxy_reflect::get_proxy(self, obj_id)
+            else {
+                return false;
+            };
+            current = target;
+        }
     }
 
     fn call_native_kind(
@@ -1573,26 +1765,26 @@ impl Runtime {
     ) -> Result<JsValue, VmError> {
         match kind {
             NativeKind::Plain(func) => func(self, realm, this_val, args),
-            NativeKind::PromiseSettler { promise, is_reject } => {
+            NativeKind::PromiseSettler {
+                promise,
+                is_reject,
+                guard,
+            } => {
+                let guard_taken = self
+                    .heap
+                    .get_property(guard, AtomId::VALUE)
+                    .as_bool()
+                    .unwrap_or(false);
+                if guard_taken {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                self.heap
+                    .set_own_property(guard, AtomId::VALUE, JsValue::TRUE);
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 if is_reject {
                     reject_promise(self, promise, val);
-                } else if let Some(inner) = is_promise(self, val) {
-                    if inner != promise {
-                        let res_fn = self.alloc_promise_settler(promise, false);
-                        let rej_fn = self.alloc_promise_settler(promise, true);
-                        attach_reaction(
-                            self,
-                            inner,
-                            PromiseReaction::Callback {
-                                on_fulfill: res_fn,
-                                on_reject: rej_fn,
-                                target: None,
-                            },
-                        );
-                    }
                 } else {
-                    resolve_promise(self, promise, val);
+                    resolve_promise(self, promise, val)?;
                 }
                 Ok(JsValue::UNDEFINED)
             }
@@ -1614,7 +1806,7 @@ impl Runtime {
                 self.heap
                     .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
                 if left == 0 {
-                    resolve_promise(self, target, JsValue::from_array(results));
+                    resolve_promise(self, target, JsValue::from_array(results))?;
                 }
                 Ok(JsValue::UNDEFINED)
             }
@@ -1652,17 +1844,20 @@ impl Runtime {
                     - 1;
                 self.heap
                     .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
-                if left == 0 {
-                    resolve_promise(self, target, JsValue::from_array(results));
-                }
+                let outcome = if left == 0 {
+                    resolve_promise(self, target, JsValue::from_array(results))
+                } else {
+                    Ok(())
+                };
                 self.pop_roots(root);
+                outcome?;
                 Ok(JsValue::UNDEFINED)
             }
             NativeKind::PromiseAnyRejectStep {
                 errors,
                 remaining,
-                target,
                 index,
+                reject,
             } => {
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 self.heap.write_barrier(val);
@@ -1683,7 +1878,10 @@ impl Runtime {
                         errs,
                         "All promises were rejected",
                     );
-                    reject_promise(self, target, agg);
+                    let agg_root = self.push_root(agg);
+                    let outcome = self.call_value(realm, reject, JsValue::UNDEFINED, &[agg]);
+                    self.pop_roots(agg_root);
+                    outcome?;
                 }
                 Ok(JsValue::UNDEFINED)
             }
@@ -1692,14 +1890,20 @@ impl Runtime {
                 target,
                 is_reject,
             } => {
-                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-                let _ = self.call_value(realm, callback, JsValue::UNDEFINED, &[])?;
+                let original = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                self.run_promise_finally_wrapper(realm, callback, target, is_reject, original)
+            }
+            NativeKind::PromiseFinallyPass {
+                target,
+                value,
+                is_reject,
+            } => {
                 if is_reject {
-                    reject_promise(self, target, val);
+                    reject_promise(self, target, value);
+                    Ok(JsValue::UNDEFINED)
                 } else {
-                    resolve_promise(self, target, val);
+                    Ok(value)
                 }
-                Ok(JsValue::UNDEFINED)
             }
             NativeKind::Bound {
                 target,
@@ -1966,6 +2170,15 @@ impl Runtime {
                     }
                     tracer.mark_value(*settled_val);
                 }
+                MicrotaskJob::PromiseThenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    tracer.mark_object(*promise);
+                    tracer.mark_value(*thenable);
+                    tracer.mark_value(*then_fn);
+                }
                 MicrotaskJob::ResumeAsync {
                     frame_id,
                     settled_val,
@@ -2209,7 +2422,10 @@ impl Runtime {
                 }
                 match &entry.kind {
                     NativeKind::Plain(_) => {}
-                    NativeKind::PromiseSettler { promise, .. } => tracer.mark_object(*promise),
+                    NativeKind::PromiseSettler { promise, guard, .. } => {
+                        tracer.mark_object(*promise);
+                        tracer.mark_object(*guard);
+                    }
                     NativeKind::PromiseAllStep {
                         results,
                         remaining,
@@ -2229,18 +2445,22 @@ impl Runtime {
                     NativeKind::PromiseAnyRejectStep {
                         errors,
                         remaining,
-                        target,
+                        reject,
                         ..
                     } => {
                         tracer.mark_array(*errors);
                         tracer.mark_object(*remaining);
-                        tracer.mark_object(*target);
+                        tracer.mark_value(*reject);
                     }
                     NativeKind::PromiseFinally {
                         callback, target, ..
                     } => {
                         tracer.mark_value(*callback);
                         tracer.mark_object(*target);
+                    }
+                    NativeKind::PromiseFinallyPass { target, value, .. } => {
+                        tracer.mark_object(*target);
+                        tracer.mark_value(*value);
                     }
                     NativeKind::Bound {
                         target,
@@ -2763,7 +2983,7 @@ impl Runtime {
                     );
                 }
             }
-            let v = self.call_native(nf_id, realm, this_val, &args)?;
+            let v = self.call_native(nf_id, realm, this_val, &args, is_construct)?;
             return Ok(Some(v));
         }
         if let Some(obj_id) = callee.as_object() {
@@ -4217,9 +4437,20 @@ impl Runtime {
                         self.find_fn_by_backing(super_back)
                     });
                     if let Some(sc) = super_ctor {
+                        let super_is_native_ctor = sc
+                            .as_native_fn()
+                            .and_then(|id| self.heap.native_fn(id))
+                            .is_some_and(|entry| entry.is_constructor);
                         match try_vm!(
                             realm,
-                            self.invoke_dispatch(realm, reg_base + a, sc, this_val, args, false)
+                            self.invoke_dispatch(
+                                realm,
+                                reg_base + a,
+                                sc,
+                                this_val,
+                                args,
+                                super_is_native_ctor
+                            )
                         ) {
                             Some(ret) => {
                                 if let Some(ret_obj) = ret.as_object() {
@@ -4254,6 +4485,8 @@ impl Runtime {
                             VmError::SyntaxError("await outside async function".into())
                         })
                     );
+                    let target_p = promise_resolve_value(self, realm, awaited)?;
+                    let target_root = self.push_root(JsValue::from_object(target_p));
                     self.close_upvalues_from(reg_base);
                     let popped = self.frames.pop().unwrap();
                     let saved_regs =
@@ -4271,14 +4504,8 @@ impl Runtime {
                         upvalues: popped.upvalues,
                         promise: async_p,
                     });
-                    let target_p = if let Some(pid) = is_promise(self, awaited) {
-                        pid
-                    } else {
-                        let np = alloc_promise(self, realm);
-                        resolve_promise(self, np, awaited);
-                        np
-                    };
                     attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
+                    self.pop_roots(target_root);
 
                     if popped.is_top || self.frames.len() <= base_depth {
                         return Ok(JsValue::from_object(async_p));
@@ -4416,7 +4643,7 @@ impl Runtime {
                         set_generator_completed(self, gen_id);
                     }
                     if let Some(p) = popped.async_promise {
-                        resolve_promise(self, p, ret_val);
+                        resolve_promise(self, p, ret_val)?;
                         ret_val = JsValue::from_object(p);
                     } else if (popped.is_construct || popped.is_super_construct)
                         && !ret_val.is_object()
@@ -4480,21 +4707,30 @@ impl Runtime {
                     let spec_val = self.regs[reg_base + inst.b() as usize];
                     let spec = self.format_value(spec_val);
                     let promise_obj = alloc_promise(self, realm);
+                    let p_val = JsValue::from_object(promise_obj);
+                    let promise_root = self.push_root(p_val);
                     let referrer = self
                         .module_stack
                         .last()
                         .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
-                    match self.eval_module(realm, &referrer, &spec, None, false) {
+                    let outcome = match self.eval_module(realm, &referrer, &spec, None, false) {
                         Ok(ns_obj) => {
-                            resolve_promise(self, promise_obj, JsValue::from_object(ns_obj));
+                            resolve_promise(self, promise_obj, JsValue::from_object(ns_obj))
                         }
-                        Err(e) => {
-                            let reason = self.vm_error_to_thrown(realm, e)?;
-                            reject_promise(self, promise_obj, reason);
-                        }
-                    }
-                    self.regs[reg_base + a] = JsValue::from_object(promise_obj);
+                        Err(e) => match self.vm_error_to_thrown(realm, e) {
+                            Ok(reason) => {
+                                let reason_root = self.push_root(reason);
+                                reject_promise(self, promise_obj, reason);
+                                self.pop_roots(reason_root);
+                                Ok(())
+                            }
+                            Err(uncatchable) => Err(uncatchable),
+                        },
+                    };
+                    self.pop_roots(promise_root);
+                    outcome?;
+                    self.regs[reg_base + a] = p_val;
                 }
                 OpCode::InitTemplateObject => {
                     let tpl_val = self.regs[reg_base + a];
@@ -4691,6 +4927,111 @@ impl Runtime {
         Ok(out)
     }
 
+    pub fn get_value_prop_with_getter(
+        &mut self,
+        realm: RealmId,
+        obj_val: JsValue,
+        key: AtomId,
+    ) -> Result<JsValue, VmError> {
+        let pk: PropKey = key.into();
+        if let Some(obj_id) = obj_val.as_object() {
+            return self.get_object_prop_with_getter(realm, obj_id, pk);
+        }
+        if let Some(arr_id) = obj_val.as_array() {
+            if key == AtomId::LENGTH {
+                return Ok(JsValue::from_int32(
+                    self.heap.arrays.get(arr_id.0).elements.len() as i32,
+                ));
+            }
+            if let Some(p) = self.heap.arrays.get(arr_id.0).props {
+                if self.heap.has_property(p, pk) {
+                    return self.get_object_prop_with_receiver(realm, p, obj_val, pk);
+                }
+            }
+            let arr_proto = self.realms[realm.0 as usize].array_proto;
+            return self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk);
+        }
+        if obj_val.is_string() {
+            if key == AtomId::LENGTH {
+                return Ok(JsValue::from_int32(self.string_len_utf16(obj_val) as i32));
+            }
+            let str_proto = self.realms[realm.0 as usize].string_proto;
+            return self.get_object_prop_with_receiver(realm, str_proto, obj_val, pk);
+        }
+        if obj_val.is_number() {
+            let num_proto = self.realms[realm.0 as usize].number_proto;
+            return self.get_object_prop_with_receiver(realm, num_proto, obj_val, pk);
+        }
+        if obj_val.is_bool() {
+            let bool_proto = self.realms[realm.0 as usize].boolean_proto;
+            return self.get_object_prop_with_receiver(realm, bool_proto, obj_val, pk);
+        }
+        if obj_val.is_symbol() {
+            let sym_proto = self.realms[realm.0 as usize].symbol_proto;
+            return self.get_object_prop_with_receiver(realm, sym_proto, obj_val, pk);
+        }
+        if obj_val.is_bigint() {
+            let bi_proto = self.realms[realm.0 as usize].bigint_proto;
+            return self.get_object_prop_with_receiver(realm, bi_proto, obj_val, pk);
+        }
+        if let Some(fn_id) = obj_val.as_function() {
+            if key == AtomId::PROTOTYPE {
+                let obj_proto = self.realms[realm.0 as usize].object_proto;
+                let proto = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+                return Ok(JsValue::from_object(proto));
+            }
+            if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
+                if self.heap.has_property(backing, pk) {
+                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
+                }
+            }
+            if key == AtomId::NAME {
+                let pid = self.heap.functions.get(fn_id.0).proto_id;
+                let name = self.heap.protos[pid as usize]
+                    .name
+                    .map(|a| self.atoms.get(a).to_string())
+                    .unwrap_or_default();
+                return Ok(self.alloc_string_value(&name));
+            }
+            if key == AtomId::LENGTH {
+                let pid = self.heap.functions.get(fn_id.0).proto_id;
+                let count = self.heap.protos[pid as usize].param_count as i32;
+                return Ok(JsValue::from_int32(count));
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            return self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk);
+        }
+        if let Some(nf_id) = obj_val.as_native_fn() {
+            let Some(entry) = self.heap.native_fn(nf_id) else {
+                return Ok(JsValue::UNDEFINED);
+            };
+            if let Some(backing) = entry.backing_object {
+                if self.heap.has_property(backing, pk) {
+                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
+                }
+            }
+            if key == AtomId::NAME {
+                let name = self.atoms.get(entry.name).to_string();
+                return Ok(self.alloc_string_value(&name));
+            }
+            if key == AtomId::LENGTH {
+                return Ok(JsValue::from_int32(0));
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            return self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk);
+        }
+        if let Some(host_id) = obj_val.as_host_object() {
+            return self.host_get_prop(realm, host_id, pk);
+        }
+        if obj_val.is_nullish() {
+            return Err(VmError::TypeError(format!(
+                "cannot read property '{}' of null or undefined",
+                self.atoms.get(key)
+            )));
+        }
+        Ok(JsValue::UNDEFINED)
+    }
+
     fn eval_get_prop(
         &mut self,
         realm: RealmId,
@@ -4720,94 +5061,9 @@ impl Runtime {
                     return Ok(self.heap.prop_slots.get(rec.slots.0).values[entry.offset as usize]);
                 }
             }
-            self.get_object_prop_with_getter(realm, obj_id, pk)
-        } else if let Some(arr_id) = obj_val.as_array() {
-            if key == AtomId::LENGTH {
-                Ok(JsValue::from_int32(
-                    self.heap.arrays.get(arr_id.0).elements.len() as i32,
-                ))
-            } else {
-                if let Some(p) = self.heap.arrays.get(arr_id.0).props {
-                    if self.heap.has_property(p, pk) {
-                        return self.get_object_prop_with_receiver(realm, p, obj_val, pk);
-                    }
-                }
-                let arr_proto = self.realms[realm.0 as usize].array_proto;
-                self.get_object_prop_with_receiver(realm, arr_proto, obj_val, pk)
-            }
-        } else if obj_val.is_string() {
-            if key == AtomId::LENGTH {
-                Ok(JsValue::from_int32(self.string_len_utf16(obj_val) as i32))
-            } else {
-                let str_proto = self.realms[realm.0 as usize].string_proto;
-                self.get_object_prop_with_receiver(realm, str_proto, obj_val, pk)
-            }
-        } else if obj_val.is_number() {
-            let num_proto = self.realms[realm.0 as usize].number_proto;
-            self.get_object_prop_with_receiver(realm, num_proto, obj_val, pk)
-        } else if obj_val.is_bool() {
-            let bool_proto = self.realms[realm.0 as usize].boolean_proto;
-            self.get_object_prop_with_receiver(realm, bool_proto, obj_val, pk)
-        } else if obj_val.is_symbol() {
-            let sym_proto = self.realms[realm.0 as usize].symbol_proto;
-            self.get_object_prop_with_receiver(realm, sym_proto, obj_val, pk)
-        } else if obj_val.is_bigint() {
-            let bi_proto = self.realms[realm.0 as usize].bigint_proto;
-            self.get_object_prop_with_receiver(realm, bi_proto, obj_val, pk)
-        } else if let Some(fn_id) = obj_val.as_function() {
-            if key == AtomId::PROTOTYPE {
-                let obj_proto = self.realms[realm.0 as usize].object_proto;
-                let proto = self.heap.ensure_fn_prototype(fn_id, obj_proto);
-                return Ok(JsValue::from_object(proto));
-            }
-            if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
-                if self.heap.has_property(backing, pk) {
-                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
-                }
-            }
-            if key == AtomId::NAME {
-                let pid = self.heap.functions.get(fn_id.0).proto_id;
-                let name = self.heap.protos[pid as usize]
-                    .name
-                    .map(|a| self.atoms.get(a).to_string())
-                    .unwrap_or_default();
-                return Ok(self.alloc_string_value(&name));
-            }
-            if key == AtomId::LENGTH {
-                let pid = self.heap.functions.get(fn_id.0).proto_id;
-                let count = self.heap.protos[pid as usize].param_count as i32;
-                return Ok(JsValue::from_int32(count));
-            }
-            let fn_proto = self.realms[realm.0 as usize].function_proto;
-            self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk)
-        } else if let Some(nf_id) = obj_val.as_native_fn() {
-            let Some(entry) = self.heap.native_fn(nf_id) else {
-                return Ok(JsValue::UNDEFINED);
-            };
-            if let Some(backing) = entry.backing_object {
-                if self.heap.has_property(backing, pk) {
-                    return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
-                }
-            }
-            if key == AtomId::NAME {
-                let name = self.atoms.get(entry.name).to_string();
-                return Ok(self.alloc_string_value(&name));
-            }
-            if key == AtomId::LENGTH {
-                return Ok(JsValue::from_int32(0));
-            }
-            let fn_proto = self.realms[realm.0 as usize].function_proto;
-            self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk)
-        } else if let Some(host_id) = obj_val.as_host_object() {
-            self.host_get_prop(realm, host_id, pk)
-        } else if obj_val.is_nullish() {
-            Err(VmError::TypeError(format!(
-                "cannot read property '{}' of null or undefined",
-                self.atoms.get(key)
-            )))
-        } else {
-            Ok(JsValue::UNDEFINED)
+            return self.get_object_prop_with_getter(realm, obj_id, pk);
         }
+        self.get_value_prop_with_getter(realm, obj_val, key)
     }
 
     fn eval_set_prop(

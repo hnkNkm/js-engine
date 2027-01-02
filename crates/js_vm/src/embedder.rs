@@ -208,6 +208,11 @@ pub enum MicrotaskJob {
         settled_val: JsValue,
         is_reject: bool,
     },
+    PromiseThenable {
+        promise: ObjectId,
+        thenable: JsValue,
+        then_fn: JsValue,
+    },
     ResumeAsync {
         frame_id: AsyncFrameId,
         settled_val: JsValue,
