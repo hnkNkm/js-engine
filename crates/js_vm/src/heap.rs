@@ -84,6 +84,52 @@ pub struct GeneratorState {
     pub suspended_upvalues: Vec<(usize, UpvalueId)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeakKey {
+    Object(ObjectId),
+    Array(ArrayId),
+    Function(FunctionId),
+    NativeFn(NativeFnId),
+    HostObject(HostObjectId),
+    Symbol(SymbolId),
+}
+
+impl WeakKey {
+    pub fn from_value(heap: &Heap, val: JsValue) -> Option<Self> {
+        if let Some(id) = val.as_object() {
+            Some(WeakKey::Object(id))
+        } else if let Some(id) = val.as_array() {
+            Some(WeakKey::Array(id))
+        } else if let Some(id) = val.as_function() {
+            Some(WeakKey::Function(id))
+        } else if let Some(id) = val.as_native_fn() {
+            Some(WeakKey::NativeFn(id))
+        } else if let Some(id) = val.as_host_object() {
+            Some(WeakKey::HostObject(id))
+        } else if let Some(id) = val.as_symbol() {
+            let entry = heap.symbol_entry(id)?;
+            if entry.registry_key.is_none() {
+                Some(WeakKey::Symbol(id))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn to_value(self) -> JsValue {
+        match self {
+            WeakKey::Object(id) => JsValue::from_object(id),
+            WeakKey::Array(id) => JsValue::from_array(id),
+            WeakKey::Function(id) => JsValue::from_function(id),
+            WeakKey::NativeFn(id) => JsValue::from_native_fn(id),
+            WeakKey::HostObject(id) => JsValue::from_host_object(id),
+            WeakKey::Symbol(id) => JsValue::from_symbol(id),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum ExoticData {
     Error {
@@ -99,9 +145,9 @@ pub enum ExoticData {
     RegExp(Box<CompiledRegExp>),
     Map(MapRecord),
     Set(SetRecord),
-    WeakMap(Vec<(ObjectId, JsValue)>),
-    WeakSet(Vec<ObjectId>),
-    WeakRef(Option<ObjectId>),
+    WeakMap(Vec<(WeakKey, JsValue)>),
+    WeakSet(Vec<WeakKey>),
+    WeakRef(Option<WeakKey>),
     Proxy {
         target: JsValue,
         handler: JsValue,

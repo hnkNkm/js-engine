@@ -30,7 +30,7 @@ use crate::embedder::{
 use crate::gc::{GcNode, TraceSink, Tracer};
 use crate::heap::{
     AsyncGeneratorRequest, ExoticData, GeneratorState, GeneratorStatus, Heap, LexicalThis,
-    NativeKind, ObjectRecord, SuspendedAsyncFrame, SuspendedAsyncKind, UpvalueState,
+    NativeKind, ObjectRecord, SuspendedAsyncFrame, SuspendedAsyncKind, UpvalueState, WeakKey,
 };
 use crate::shape::{PropKey, PropertyFlags};
 use crate::string::JsHeapString;
@@ -75,6 +75,29 @@ struct SweepState {
 }
 
 const SWEEP_ARENA_COUNT: usize = 14;
+
+fn weak_key_is_black(heap: &Heap, key: WeakKey) -> bool {
+    match key {
+        WeakKey::Object(id) => {
+            heap.objects.is_live(id.0) && heap.objects.color(id.0) == MarkColor::Black
+        }
+        WeakKey::Array(id) => {
+            heap.arrays.is_live(id.0) && heap.arrays.color(id.0) == MarkColor::Black
+        }
+        WeakKey::Function(id) => {
+            heap.functions.is_live(id.0) && heap.functions.color(id.0) == MarkColor::Black
+        }
+        WeakKey::NativeFn(id) => heap
+            .native_fn(id)
+            .is_some_and(|entry| entry.color == MarkColor::Black),
+        WeakKey::HostObject(id) => {
+            heap.host_objects.is_live(id.0) && heap.host_objects.color(id.0) == MarkColor::Black
+        }
+        WeakKey::Symbol(id) => {
+            heap.symbols.is_live(id.0) && heap.symbols.color(id.0) == MarkColor::Black
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 enum GcPhase {
@@ -4655,9 +4678,7 @@ impl Runtime {
                     _ => continue,
                 };
                 for (k, v) in pairs {
-                    if self.heap.objects.is_live(k.0)
-                        && self.heap.objects.color(k.0) == MarkColor::Black
-                    {
+                    if weak_key_is_black(&self.heap, k) {
                         tracer.mark_value(v);
                         while let Some(node) = tracer.gray_stack.pop() {
                             if self.is_node_white(node) {
@@ -4675,12 +4696,9 @@ impl Runtime {
     }
 
     fn prune_weak_containers(&mut self) {
-        // Prune dead weak keys before sweeping objects so colors are still accurate.
+        // Prune dead weak keys before sweeping arenas so colors are still accurate.
         let live_exotics: Vec<u32> = self.heap.exotics.iter_live_ids().collect();
         for ex_id in live_exotics {
-            let dead_obj = |heap: &Heap, id: ObjectId| -> bool {
-                !heap.objects.is_live(id.0) || heap.objects.color(id.0) == MarkColor::White
-            };
             let is_weak = matches!(
                 self.heap.exotics.get(ex_id),
                 ExoticData::WeakMap(_) | ExoticData::WeakSet(_) | ExoticData::WeakRef(_)
@@ -4689,17 +4707,17 @@ impl Runtime {
                 continue;
             }
             if let ExoticData::WeakRef(Some(target)) = self.heap.exotics.get(ex_id) {
-                if dead_obj(&self.heap, *target) {
+                if !weak_key_is_black(&self.heap, *target) {
                     *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakRef(None);
                 }
                 continue;
             }
-            let alive_map: Option<Vec<(ObjectId, JsValue)>> = match self.heap.exotics.get(ex_id) {
+            let alive_map: Option<Vec<(WeakKey, JsValue)>> = match self.heap.exotics.get(ex_id) {
                 ExoticData::WeakMap(entries) => Some(
                     entries
                         .iter()
                         .copied()
-                        .filter(|&(k, _)| !dead_obj(&self.heap, k))
+                        .filter(|&(k, _)| weak_key_is_black(&self.heap, k))
                         .collect(),
                 ),
                 _ => None,
@@ -4708,11 +4726,11 @@ impl Runtime {
                 *self.heap.exotics.get_mut(ex_id) = ExoticData::WeakMap(filtered);
                 continue;
             }
-            let alive_set: Option<Vec<ObjectId>> = match self.heap.exotics.get(ex_id) {
+            let alive_set: Option<Vec<WeakKey>> = match self.heap.exotics.get(ex_id) {
                 ExoticData::WeakSet(keys) => Some(
                     keys.iter()
                         .copied()
-                        .filter(|&k| !dead_obj(&self.heap, k))
+                        .filter(|&k| weak_key_is_black(&self.heap, k))
                         .collect(),
                 ),
                 _ => None,

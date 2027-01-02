@@ -1,9 +1,9 @@
 use js_common::AtomId;
 
-use crate::arena::{ObjectId, RealmId};
+use crate::arena::RealmId;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
-use crate::heap::{ExoticData, ObjectRecord};
+use crate::heap::{ExoticData, ObjectRecord, WeakKey};
 use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -64,8 +64,8 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, wr_atom, JsValue::from_native_fn(wr_ctor));
 }
 
-fn require_object_key(val: JsValue) -> Result<ObjectId, VmError> {
-    val.as_object()
+fn require_weak_key(rt: &Runtime, val: JsValue) -> Result<WeakKey, VmError> {
+    WeakKey::from_value(&rt.heap, val)
         .ok_or_else(|| VmError::TypeError("Invalid value used as weak collection key".into()))
 }
 
@@ -154,7 +154,11 @@ fn wm_get(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
-    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+    let Some(key) = args
+        .first()
+        .copied()
+        .and_then(|v| WeakKey::from_value(&rt.heap, v))
+    else {
         return Ok(JsValue::UNDEFINED);
     };
     if let ExoticData::WeakMap(entries) = rt.heap.exotics.get(ex) {
@@ -174,7 +178,7 @@ fn wm_set(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
-    let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let key = require_weak_key(rt, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     rt.heap.write_barrier(val);
     if let ExoticData::WeakMap(entries) = rt.heap.exotics.get_mut(ex) {
@@ -194,7 +198,11 @@ fn wm_has(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
-    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+    let Some(key) = args
+        .first()
+        .copied()
+        .and_then(|v| WeakKey::from_value(&rt.heap, v))
+    else {
         return Ok(JsValue::FALSE);
     };
     let found = match rt.heap.exotics.get(ex) {
@@ -211,7 +219,11 @@ fn wm_delete(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = wm_exotic(rt, this)?;
-    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+    let Some(key) = args
+        .first()
+        .copied()
+        .and_then(|v| WeakKey::from_value(&rt.heap, v))
+    else {
         return Ok(JsValue::FALSE);
     };
     let removed = match rt.heap.exotics.get_mut(ex) {
@@ -276,7 +288,7 @@ fn ws_add(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
-    let key = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let key = require_weak_key(rt, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     if let ExoticData::WeakSet(keys) = rt.heap.exotics.get_mut(ex) {
         if !keys.contains(&key) {
             keys.push(key);
@@ -292,7 +304,11 @@ fn ws_has(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
-    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+    let Some(key) = args
+        .first()
+        .copied()
+        .and_then(|v| WeakKey::from_value(&rt.heap, v))
+    else {
         return Ok(JsValue::FALSE);
     };
     let found = match rt.heap.exotics.get(ex) {
@@ -309,7 +325,11 @@ fn ws_delete(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let ex = ws_exotic(rt, this)?;
-    let Some(key) = args.first().copied().and_then(|v| v.as_object()) else {
+    let Some(key) = args
+        .first()
+        .copied()
+        .and_then(|v| WeakKey::from_value(&rt.heap, v))
+    else {
         return Ok(JsValue::FALSE);
     };
     let removed = match rt.heap.exotics.get_mut(ex) {
@@ -332,7 +352,7 @@ fn ctor_weak_ref(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let target = require_object_key(args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
+    let target = require_weak_key(rt, args.first().copied().unwrap_or(JsValue::UNDEFINED))?;
     let proto = rt.realms[realm.0 as usize].weak_ref_proto;
     let obj = rt
         .heap
@@ -358,7 +378,7 @@ fn wr_deref(
         ));
     }
     match *rt.heap.exotics.get(ex) {
-        ExoticData::WeakRef(Some(target)) => Ok(JsValue::from_object(target)),
+        ExoticData::WeakRef(Some(target)) => Ok(target.to_value()),
         ExoticData::WeakRef(None) => Ok(JsValue::UNDEFINED),
         _ => Err(VmError::TypeError(
             "WeakRef.prototype.deref called on non-WeakRef".into(),
