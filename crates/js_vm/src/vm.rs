@@ -4982,6 +4982,9 @@ impl Runtime {
                 "value is not a function".into()
             }));
         };
+        if is_construct && !self.heap.functions.get(fn_id.0).is_constructor {
+            return Err(VmError::TypeError("value is not a constructor".into()));
+        }
         let (new_proto_id, new_upvalues, new_realm) = {
             let f = self.heap.functions.get(fn_id.0);
             (f.proto_id, f.upvalues.clone(), f.realm)
@@ -6006,7 +6009,26 @@ impl Runtime {
                 OpCode::InstanceOf => {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
-                    let target_proto = try_vm!(realm, self.get_ctor_prototype(realm, rhs));
+                    if !self.is_callable_value(rhs) {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Right-hand side of 'instanceof' is not callable".into()
+                            ))
+                        );
+                    }
+                    let target_proto = match try_vm!(realm, self.get_ctor_prototype(realm, rhs)) {
+                        Some(proto_id) => Some(proto_id),
+                        None => {
+                            try_vm!(
+                                realm,
+                                Err::<Option<ObjectId>, VmError>(VmError::TypeError(
+                                    "Function has non-object prototype in instanceof check".into()
+                                ))
+                            );
+                            None
+                        }
+                    };
                     let result = match (
                         lhs.as_object(),
                         lhs.as_array(),
@@ -7440,6 +7462,14 @@ impl Runtime {
         strict: bool,
     ) -> Result<(), VmError> {
         if key == PropKey::Atom(AtomId::PROTOTYPE) && self.function_has_own_prototype(fn_id) {
+            if !self.heap.functions.get(fn_id.0).prototype_writable {
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property".into(),
+                    ));
+                }
+                return Ok(());
+            }
             if let Some(p_obj) = val.as_object() {
                 self.heap.write_barrier(JsValue::from_object(p_obj));
                 self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
@@ -7708,7 +7738,7 @@ impl Runtime {
 
     pub(crate) fn function_has_own_prototype(&self, fn_id: FunctionId) -> bool {
         let proto_id = self.heap.functions.get(fn_id.0).proto_id;
-        !self.heap.protos[proto_id as usize].is_arrow
+        self.heap.protos[proto_id as usize].has_own_prototype()
     }
 
     fn function_has_special_own_property(&self, fn_id: FunctionId, key: PropKey) -> bool {
@@ -7907,7 +7937,7 @@ impl Runtime {
                 return Ok(self.alloc_string_value(&name));
             }
             if pk == PropKey::Atom(AtomId::LENGTH) {
-                return Ok(JsValue::from_int32(0));
+                return Ok(JsValue::from_int32(entry.length as i32));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;
             return self.get_object_prop_with_receiver(realm, fn_proto, obj_val, pk);
@@ -8811,18 +8841,22 @@ impl Runtime {
         ctor: JsValue,
     ) -> Result<Option<ObjectId>, VmError> {
         if let Some(fn_id) = ctor.as_function() {
+            if self.function_has_own_prototype(fn_id) {
+                return Ok(Some(self.ensure_function_prototype(realm, fn_id)));
+            }
             return Ok(self.heap.functions.get(fn_id.0).prototype_prop);
         }
         if let Some(nf_id) = ctor.as_native_fn() {
-            if let Some(backing) = self
-                .heap
-                .native_fn(nf_id)
-                .and_then(|entry| entry.backing_object)
-            {
-                return Ok(self
-                    .heap
-                    .get_property(backing, AtomId::PROTOTYPE)
-                    .as_object());
+            if let Some(entry) = self.heap.native_fn(nf_id) {
+                if let NativeKind::Bound { target, .. } = entry.kind.clone() {
+                    return self.get_ctor_prototype(realm, target);
+                }
+                if let Some(backing) = entry.backing_object {
+                    return Ok(self
+                        .heap
+                        .get_property(backing, AtomId::PROTOTYPE)
+                        .as_object());
+                }
             }
         }
         if let Some(host_id) = ctor.as_host_object() {

@@ -572,9 +572,10 @@ pub(crate) fn target_own_desc(
     if let Some(fid) = target.as_function() {
         if key == PropKey::Atom(AtomId::PROTOTYPE) && rt.function_has_own_prototype(fid) {
             let proto_obj = rt.ensure_function_prototype(realm, fid);
+            let writable = rt.heap.functions.get(fid.0).prototype_writable;
             return Ok(Some(data_desc(
                 JsValue::from_object(proto_obj),
-                true,
+                writable,
                 false,
                 false,
             )));
@@ -628,7 +629,12 @@ pub(crate) fn target_own_desc(
             return Ok(Some(data_desc(value, false, false, true)));
         }
         if key == PropKey::Atom(AtomId::LENGTH) {
-            return Ok(Some(data_desc(JsValue::from_int32(0), false, false, true)));
+            return Ok(Some(data_desc(
+                JsValue::from_int32(entry.length as i32),
+                false,
+                false,
+                true,
+            )));
         }
         return Ok(None);
     }
@@ -1178,7 +1184,7 @@ fn forward_get(
         return rt.get_object_prop_with_receiver(realm, ap, receiver, key);
     }
     if let Some(fid) = target.as_function() {
-        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && rt.function_has_own_prototype(fid) {
             let proto = rt.ensure_function_prototype(realm, fid);
             return Ok(JsValue::from_object(proto));
         }
@@ -1225,7 +1231,7 @@ fn forward_get(
             return Ok(rt.alloc_string_value(&name));
         }
         if key == PropKey::Atom(AtomId::LENGTH) {
-            return Ok(JsValue::from_int32(0));
+            return Ok(JsValue::from_int32(entry.length as i32));
         }
         let fn_proto = rt.realms[realm.0 as usize].function_proto;
         return rt.get_object_prop_with_receiver(realm, fn_proto, receiver, key);
@@ -1802,14 +1808,52 @@ pub(crate) fn own_property_keys(
     } else if target.is_string() {
         push_string_exotic_keys(rt, target, &mut keys);
     } else if let Some(fid) = target.as_function() {
-        if let Some(p) = rt.heap.functions.get(fid.0).backing_object {
+        let (proto_id, backing, name_deleted, length_deleted) = {
+            let func = rt.heap.functions.get(fid.0);
+            (
+                func.proto_id,
+                func.backing_object,
+                func.name_deleted,
+                func.length_deleted,
+            )
+        };
+        let has_own_proto = rt.heap.protos[proto_id as usize].has_own_prototype();
+        let backing_has_length = backing.is_some_and(|p| {
+            rt.heap
+                .lookup_own_property_entry(p, AtomId::LENGTH.into())
+                .is_some()
+        });
+        let backing_has_name = backing.is_some_and(|p| {
+            rt.heap
+                .lookup_own_property_entry(p, AtomId::NAME.into())
+                .is_some()
+        });
+        let mut synthetic = Vec::with_capacity(3);
+        if !length_deleted && !backing_has_length {
+            synthetic.push("length");
+        }
+        if !name_deleted && !backing_has_name {
+            synthetic.push("name");
+        }
+        if has_own_proto {
+            synthetic.push("prototype");
+        }
+        for name in synthetic {
+            let k = rt.alloc_string_value(name);
+            rt.push_root(k);
+            keys.push(k);
+        }
+        if let Some(p) = backing {
             let atoms = rt.heap.own_all_atoms(p);
             for a in atoms {
-                if rt.atoms.get(a).starts_with('\0') {
+                let name = rt.atoms.get(a).to_string();
+                if name.starts_with('\0') {
                     continue;
                 }
-                let s = rt.atoms.get(a).to_string();
-                let k = rt.alloc_string_value(&s);
+                if has_own_proto && name == "prototype" {
+                    continue;
+                }
+                let k = rt.alloc_string_value(&name);
                 rt.push_root(k);
                 keys.push(k);
             }
@@ -1818,19 +1862,42 @@ pub(crate) fn own_property_keys(
             }
         }
     } else if let Some(nid) = target.as_native_fn() {
-        if let Some(p) = rt.heap.native_fn(nid).and_then(|e| e.backing_object) {
-            let atoms = rt.heap.own_all_atoms(p);
-            for a in atoms {
-                if rt.atoms.get(a).starts_with('\0') {
-                    continue;
-                }
-                let s = rt.atoms.get(a).to_string();
-                let k = rt.alloc_string_value(&s);
+        let backing = rt.heap.native_fn(nid).map(|entry| entry.backing_object);
+        if let Some(backing) = backing {
+            let backing_has_length = backing.is_some_and(|p| {
+                rt.heap
+                    .lookup_own_property_entry(p, AtomId::LENGTH.into())
+                    .is_some()
+            });
+            let backing_has_name = backing.is_some_and(|p| {
+                rt.heap
+                    .lookup_own_property_entry(p, AtomId::NAME.into())
+                    .is_some()
+            });
+            if !backing_has_length {
+                let k = rt.alloc_string_value("length");
                 rt.push_root(k);
                 keys.push(k);
             }
-            for s in rt.heap.own_symbol_keys(p) {
-                keys.push(JsValue::from_symbol(s));
+            if !backing_has_name {
+                let k = rt.alloc_string_value("name");
+                rt.push_root(k);
+                keys.push(k);
+            }
+            if let Some(p) = backing {
+                let atoms = rt.heap.own_all_atoms(p);
+                for a in atoms {
+                    if rt.atoms.get(a).starts_with('\0') {
+                        continue;
+                    }
+                    let s = rt.atoms.get(a).to_string();
+                    let k = rt.alloc_string_value(&s);
+                    rt.push_root(k);
+                    keys.push(k);
+                }
+                for s in rt.heap.own_symbol_keys(p) {
+                    keys.push(JsValue::from_symbol(s));
+                }
             }
         }
     } else if let Some(host_id) = target.as_host_object() {
@@ -2210,6 +2277,27 @@ pub(crate) fn define_property_on_target(
     key: PropKey,
     desc: &PropDescriptor,
 ) -> Result<bool, VmError> {
+    if let Some(fid) = target.as_function() {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && rt.function_has_own_prototype(fid) {
+            let Some(current) = target_own_desc(rt, realm, target, key)? else {
+                return Ok(false);
+            };
+            if !is_compatible_descriptor(rt, true, desc, Some(&current)) {
+                return Ok(false);
+            }
+            if desc.has_value {
+                let Some(obj) = desc.value.as_object() else {
+                    return Ok(false);
+                };
+                rt.heap.write_barrier(JsValue::from_object(obj));
+                rt.heap.functions.get_mut(fid.0).prototype_prop = Some(obj);
+            }
+            if desc.has_writable && !desc.writable {
+                rt.heap.functions.get_mut(fid.0).prototype_writable = false;
+            }
+            return Ok(true);
+        }
+    }
     if let Some(host_id) = target.as_host_object() {
         let host_desc = host_descriptor_from_prop_descriptor(desc);
         return rt.host_define_own_property(realm, host_id, key, &host_desc);

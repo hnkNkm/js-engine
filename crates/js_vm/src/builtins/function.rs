@@ -136,7 +136,7 @@ fn proto_apply(
 
 fn proto_bind(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -152,6 +152,18 @@ fn proto_bind(
     } else {
         Vec::new()
     };
+    let target_length = rt
+        .get_value_prop_with_getter_key(realm, this, AtomId::LENGTH.into())
+        .map(|v| {
+            let n = v.to_number_lossy();
+            if n.is_finite() && n > 0.0 {
+                n.trunc().min(255.0) as u8
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
+    let bound_length = target_length.saturating_sub(bound_args.len().min(255) as u8);
     let (target_name, is_ctor) = if let Some(fid) = this.as_function() {
         let func = rt.heap.functions.get(fid.0);
         let name_atom = func
@@ -191,6 +203,9 @@ fn proto_bind(
         },
         is_ctor,
     );
+    if let Some(entry) = rt.heap.native_fn_mut(id) {
+        entry.length = bound_length;
+    }
     Ok(JsValue::from_native_fn(id))
 }
 
@@ -202,11 +217,20 @@ fn proto_to_string(
 ) -> Result<JsValue, VmError> {
     if let Some(fid) = this.as_function() {
         let pid = rt.heap.functions.get(fid.0).proto_id;
-        let name = rt.heap.protos[pid as usize]
-            .name
-            .map(|a| rt.atoms.get(a))
-            .unwrap_or("");
-        return Ok(rt.alloc_string_value(&format!("function {name}() {{ [bytecode] }}")));
+        let proto = &rt.heap.protos[pid as usize];
+        let name = proto.name.map(|a| rt.atoms.get(a)).unwrap_or("");
+        let text = if proto.is_class_constructor {
+            format!("class {name} {{ [bytecode] }}")
+        } else if proto.is_async && proto.is_generator {
+            format!("async function* {name}() {{ [bytecode] }}")
+        } else if proto.is_async {
+            format!("async function {name}() {{ [bytecode] }}")
+        } else if proto.is_generator {
+            format!("function* {name}() {{ [bytecode] }}")
+        } else {
+            format!("function {name}() {{ [bytecode] }}")
+        };
+        return Ok(rt.alloc_string_value(&text));
     }
     if let Some(nf) = this.as_native_fn() {
         let Some(entry) = rt.heap.native_fn(nf) else {

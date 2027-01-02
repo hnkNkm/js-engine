@@ -711,7 +711,8 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let data = self.parse_function_params_and_body(name, start, is_async, is_generator)?;
+        let data =
+            self.parse_function_params_and_body(name, start, is_async, is_generator, false, false)?;
         let span = data.span;
         Ok(self.arena.alloc_stmt(StmtKind::FunctionDecl(data), span))
     }
@@ -757,6 +758,8 @@ impl<'a> Parser<'a> {
         start: Span,
         is_async: bool,
         is_generator: bool,
+        is_method: bool,
+        is_class_constructor: bool,
     ) -> Result<FunctionData, ParseError> {
         let saved_strict = self.strict;
         let saved_in_function = self.in_function;
@@ -782,6 +785,8 @@ impl<'a> Parser<'a> {
                 is_async,
                 is_generator,
                 is_strict: strict,
+                is_method,
+                is_class_constructor,
                 expr_body: None,
                 span: start.merge(end),
             };
@@ -1321,8 +1326,17 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            let func =
-                self.parse_function_params_and_body(None, m_start, is_async, is_generator)?;
+            let is_class_ctor = !is_static
+                && kind == PropKind::Method
+                && matches!(&key, PropKeyKind::Atom(atom) if *atom == AtomId::CONSTRUCTOR);
+            let func = self.parse_function_params_and_body(
+                None,
+                m_start,
+                is_async,
+                is_generator,
+                !is_class_ctor,
+                is_class_ctor,
+            )?;
             let span = m_start.merge(func.span);
             if !is_static && kind == PropKind::Method {
                 if let PropKeyKind::Atom(atom) = key {
@@ -1829,6 +1843,8 @@ impl<'a> Parser<'a> {
                     is_async,
                     is_generator: false,
                     is_strict: self.strict,
+                    is_method: false,
+                    is_class_constructor: false,
                     expr_body: None,
                     span: start.merge(end),
                 }
@@ -1845,6 +1861,8 @@ impl<'a> Parser<'a> {
                     is_async,
                     is_generator: false,
                     is_strict: self.strict,
+                    is_method: false,
+                    is_class_constructor: false,
                     expr_body: Some(expr),
                     span: start.merge(end),
                 }
@@ -2360,7 +2378,8 @@ impl<'a> Parser<'a> {
                 }
                 _ => None,
             };
-            let data = self.parse_function_params_and_body(name, start, true, is_generator)?;
+            let data =
+                self.parse_function_params_and_body(name, start, true, is_generator, false, false)?;
             let span = data.span;
             return Ok(self.arena.alloc_expr(ExprKind::Function(data), span));
         }
@@ -2540,7 +2559,14 @@ impl<'a> Parser<'a> {
                     }
                     _ => None,
                 };
-                let data = self.parse_function_params_and_body(name, start, false, is_generator)?;
+                let data = self.parse_function_params_and_body(
+                    name,
+                    start,
+                    false,
+                    is_generator,
+                    false,
+                    false,
+                )?;
                 let span = data.span;
                 Ok(self.arena.alloc_expr(ExprKind::Function(data), span))
             }
@@ -2696,53 +2722,57 @@ impl<'a> Parser<'a> {
                 PropKeyKind::Atom(self.parse_property_name()?)
             };
 
-            let value = if prop_kind != PropKind::Init
-                || is_generator
-                || self.check(TokenKind::LParen)
-            {
-                if prop_kind == PropKind::Init {
-                    prop_kind = PropKind::Method;
-                }
-                let data =
-                    self.parse_function_params_and_body(None, prop_start, is_async, is_generator)?;
-                let span = data.span;
-                self.arena.alloc_expr(ExprKind::Function(data), span)
-            } else if self.eat(TokenKind::Colon) {
-                self.parse_assignment()?
-            } else if let PropKeyKind::Atom(atom) = key {
-                if self.is_disallowed_escaped_ident(key_token) {
-                    return Err(ParseError {
-                        message: "Keyword must not contain escaped characters".into(),
-                        span: key_token.span,
-                    });
-                }
-                if !matches!(key_token.kind, TokenKind::Ident(_)) {
-                    return Err(ParseError {
-                        message: "expected ':' in object literal".into(),
-                        span: key_token.span,
-                    });
-                }
-                let ident_expr = self.arena.alloc_expr(ExprKind::Ident(atom), prop_start);
-                if self.eat(TokenKind::Assign) {
-                    let def_val = self.parse_assignment()?;
-                    let span = prop_start.merge(self.arena.expr(def_val).span);
-                    self.arena.alloc_expr(
-                        ExprKind::Assign {
-                            op: AssignOp::Assign,
-                            target: ident_expr,
-                            value: def_val,
-                        },
-                        span,
-                    )
+            let value =
+                if prop_kind != PropKind::Init || is_generator || self.check(TokenKind::LParen) {
+                    if prop_kind == PropKind::Init {
+                        prop_kind = PropKind::Method;
+                    }
+                    let data = self.parse_function_params_and_body(
+                        None,
+                        prop_start,
+                        is_async,
+                        is_generator,
+                        true,
+                        false,
+                    )?;
+                    let span = data.span;
+                    self.arena.alloc_expr(ExprKind::Function(data), span)
+                } else if self.eat(TokenKind::Colon) {
+                    self.parse_assignment()?
+                } else if let PropKeyKind::Atom(atom) = key {
+                    if self.is_disallowed_escaped_ident(key_token) {
+                        return Err(ParseError {
+                            message: "Keyword must not contain escaped characters".into(),
+                            span: key_token.span,
+                        });
+                    }
+                    if !matches!(key_token.kind, TokenKind::Ident(_)) {
+                        return Err(ParseError {
+                            message: "expected ':' in object literal".into(),
+                            span: key_token.span,
+                        });
+                    }
+                    let ident_expr = self.arena.alloc_expr(ExprKind::Ident(atom), prop_start);
+                    if self.eat(TokenKind::Assign) {
+                        let def_val = self.parse_assignment()?;
+                        let span = prop_start.merge(self.arena.expr(def_val).span);
+                        self.arena.alloc_expr(
+                            ExprKind::Assign {
+                                op: AssignOp::Assign,
+                                target: ident_expr,
+                                value: def_val,
+                            },
+                            span,
+                        )
+                    } else {
+                        ident_expr
+                    }
                 } else {
-                    ident_expr
-                }
-            } else {
-                return Err(ParseError {
-                    message: "expected ':' for computed property".into(),
-                    span: self.cur().span,
-                });
-            };
+                    return Err(ParseError {
+                        message: "expected ':' for computed property".into(),
+                        span: self.cur().span,
+                    });
+                };
             let span = prop_start.merge(self.arena.expr(value).span);
             props.push(ObjectProp {
                 key,

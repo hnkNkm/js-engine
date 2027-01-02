@@ -165,6 +165,8 @@ pub struct FunctionData {
     pub is_async: bool,
     pub is_generator: bool,
     pub is_strict: bool,
+    pub is_method: bool,
+    pub is_class_constructor: bool,
     pub expr_body: Option<ExprId>,
     pub span: Span,
 }

@@ -350,6 +350,7 @@ pub struct JsFunction {
     pub prototype_prop: Option<ObjectId>,
     pub home_object: Option<ObjectId>,
     pub is_constructor: bool,
+    pub prototype_writable: bool,
     pub name_override: Option<AtomId>,
     pub name_deleted: bool,
     pub length_deleted: bool,
@@ -384,6 +385,7 @@ pub struct NativeFunctionEntry {
     pub kind: NativeKind,
     pub backing_object: Option<ObjectId>,
     pub is_constructor: bool,
+    pub length: u8,
     pub live: bool,
     pub color: MarkColor,
 }
@@ -513,6 +515,7 @@ static DEAD_NATIVE_FN_ENTRY: NativeFunctionEntry = NativeFunctionEntry {
     kind: NativeKind::Plain(collected_native_fn),
     backing_object: None,
     is_constructor: false,
+    length: 0,
     live: false,
     color: MarkColor::White,
 };
@@ -690,6 +693,11 @@ impl Heap {
         upvalues: Vec<UpvalueId>,
         realm: RealmId,
     ) -> FunctionId {
+        let (is_constructor, prototype_writable) = self
+            .protos
+            .get(proto_id as usize)
+            .map(|proto| (proto.is_constructor(), proto.prototype_writable()))
+            .unwrap_or((false, true));
         self.allocs_since_gc += 1;
         FunctionId(self.functions.alloc(JsFunction {
             proto_id,
@@ -698,7 +706,8 @@ impl Heap {
             backing_object: None,
             prototype_prop: None,
             home_object: None,
-            is_constructor: true,
+            is_constructor,
+            prototype_writable,
             name_override: None,
             name_deleted: false,
             length_deleted: false,
@@ -762,6 +771,7 @@ impl Heap {
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: false,
+            length: 0,
             live: false,
             color: MarkColor::White,
         })
@@ -773,6 +783,7 @@ impl Heap {
             kind: NativeKind::Plain(func),
             backing_object: None,
             is_constructor: true,
+            length: 0,
             live: false,
             color: MarkColor::White,
         })
@@ -793,6 +804,7 @@ impl Heap {
             kind,
             backing_object: None,
             is_constructor,
+            length: 0,
             live: false,
             color: MarkColor::White,
         })

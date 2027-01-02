@@ -137,6 +137,8 @@ struct FnCompiler {
     is_generator: bool,
     is_arrow: bool,
     is_strict: bool,
+    is_method: bool,
+    is_class_constructor: bool,
     is_script: bool,
     is_module: bool,
     default_export_slot: Option<u16>,
@@ -351,6 +353,8 @@ impl FnCompiler {
             is_generator,
             is_arrow,
             is_strict: false,
+            is_method: false,
+            is_class_constructor: false,
             is_script: false,
             is_module: false,
             default_export_slot: None,
@@ -2393,6 +2397,8 @@ impl FnCompiler {
             Some(parent),
         );
         child.is_strict = data.is_strict;
+        child.is_method = data.is_method;
+        child.is_class_constructor = data.is_class_constructor;
         child.function_length = function_length as u8;
         child.pending_super_fields = pending_super_fields.to_vec();
 
@@ -2555,9 +2561,13 @@ impl FnCompiler {
 
         // Compile constructor (or default empty constructor calling super(...args) if subclass).
         if let Some(ctor) = &data.constructor {
+            let mut ctor_data = ctor.clone();
+            if ctor_data.name.is_none() {
+                ctor_data.name = data.name;
+            }
             let pid = if data.super_class.is_some() {
                 self.compile_function_proto_with_fields(
-                    ctor,
+                    &ctor_data,
                     &[],
                     &instance_fields,
                     arena,
@@ -2565,7 +2575,7 @@ impl FnCompiler {
                 )?
             } else {
                 self.compile_function_proto_with_fields(
-                    ctor,
+                    &ctor_data,
                     &instance_fields,
                     &[],
                     arena,
@@ -2579,6 +2589,7 @@ impl FnCompiler {
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
             let mut default_ctor = FnCompiler::new(data.name, 0, false, false, false, Some(parent));
             default_ctor.is_strict = true;
+            default_ctor.is_class_constructor = true;
             let res = (|| -> Result<(), CompileError> {
                 if data.super_class.is_some() {
                     let args_reg = default_ctor.alloc_temp(data.span)?;
@@ -2681,6 +2692,7 @@ impl FnCompiler {
                 std::mem::replace(self, FnCompiler::new(None, 0, false, false, false, None));
             let mut static_init = FnCompiler::new(None, 0, false, false, false, Some(parent));
             static_init.is_strict = true;
+            static_init.is_method = true;
             let res = (|| -> Result<(), CompileError> {
                 let this_reg = static_init.alloc_temp(data.span)?;
                 static_init.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
@@ -2756,6 +2768,8 @@ impl FnCompiler {
             is_generator: self.is_generator,
             is_arrow: self.is_arrow,
             is_strict: self.is_strict,
+            is_method: self.is_method,
+            is_class_constructor: self.is_class_constructor,
             code: self.code,
             constants: self.constants,
             upvalues: self.upvalues,

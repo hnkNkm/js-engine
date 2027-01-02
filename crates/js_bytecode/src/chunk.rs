@@ -40,11 +40,34 @@ pub struct FunctionProto {
     pub is_generator: bool,
     pub is_arrow: bool,
     pub is_strict: bool,
+    pub is_method: bool,
+    pub is_class_constructor: bool,
     pub code: Vec<Instruction>,
     pub constants: Vec<Constant>,
     pub upvalues: Vec<UpvalueDesc>,
     pub nested_protos: Vec<u32>,
     pub exception_handlers: Vec<ExceptionHandler>,
+}
+
+impl FunctionProto {
+    /// ECMAScript constructability: arrows, methods, async functions, and
+    /// generators (including async generators) are not constructors.
+    pub fn is_constructor(&self) -> bool {
+        !self.is_method && !self.is_arrow && !self.is_async && !self.is_generator
+    }
+
+    /// Whether the function gets an own `prototype` property. Ordinary
+    /// functions, class constructors, and (async) generator functions do;
+    /// arrows, methods, and non-generator async functions do not.
+    pub fn has_own_prototype(&self) -> bool {
+        !self.is_method && !self.is_arrow && !(self.is_async && !self.is_generator)
+    }
+
+    /// Ordinary function prototypes are writable; class constructor
+    /// prototypes are non-writable.
+    pub fn prototype_writable(&self) -> bool {
+        !self.is_class_constructor
+    }
 }
 
 #[derive(Clone, Debug)]
