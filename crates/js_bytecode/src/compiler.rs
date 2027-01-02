@@ -16,7 +16,7 @@ pub struct CompileError {
     pub span: Span,
 }
 
-const MAX_COMPILE_DEPTH: usize = 70;
+const MAX_COMPILE_DEPTH: usize = 192;
 
 pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
     let mut builder = ChunkBuilder { protos: Vec::new() };
@@ -222,6 +222,7 @@ struct FnCompiler {
     enclosing: Option<Box<FnCompiler>>,
     last_script_value_reg: Option<u8>,
     depth: usize,
+    call_depth: usize,
 }
 
 struct ArrayCompileSnapshot {
@@ -234,11 +235,15 @@ struct ArrayCompileSnapshot {
     protos_len: usize,
     next_reg: u8,
     max_regs: u8,
+    next_spill_slot: u16,
+    max_spill_slot: u16,
+    call_depth: usize,
     captured: Vec<bool>,
 }
 
 type UpvalueResolution = (u16, bool, bool, bool, usize);
 
+#[derive(Clone, Copy)]
 enum ResolvedVar {
     Local {
         slot: u16,
@@ -255,6 +260,83 @@ enum ResolvedVar {
         with_level: usize,
     },
     Global,
+}
+
+#[derive(Clone, Copy)]
+enum SpillTarget {
+    Spill(u16),
+    Reg(u8),
+}
+
+#[derive(Clone, Copy)]
+enum CallShape {
+    PlainExpr(ExprId),
+    Ident {
+        atom: AtomId,
+        var: ResolvedVar,
+        with_callable: bool,
+    },
+    MemberProp {
+        object: ExprId,
+        property: AtomId,
+        mem_opt: bool,
+    },
+    MemberElem {
+        object: ExprId,
+        index: ExprId,
+        mem_opt: bool,
+    },
+}
+
+struct PendingCall {
+    dst: SpillTarget,
+    saved_next: u8,
+    saved_spill: u16,
+    span: Span,
+    is_method: bool,
+    use_array: bool,
+    optional: bool,
+    args_len: usize,
+    receiver_slot: u16,
+    callee_slot: u16,
+    key_slot: Option<u16>,
+    args_base_slot: u16,
+    args_arr_slot: u16,
+    args_scratch_slot: u16,
+    property: Option<AtomId>,
+    mem_opt: bool,
+    opt_jmp: Option<usize>,
+    call_opt: Option<usize>,
+}
+
+struct PendingNew {
+    dst: SpillTarget,
+    saved_next: u8,
+    saved_spill: u16,
+    span: Span,
+    use_array: bool,
+    args_len: usize,
+    callee_slot: u16,
+    args_base_slot: u16,
+    args_arr_slot: u16,
+    args_scratch_slot: u16,
+}
+
+enum PendingNode {
+    Call(PendingCall),
+    New(PendingNew),
+}
+
+enum SpillTask {
+    Eval { expr: ExprId, target: SpillTarget },
+    NewArgsArray { state: usize },
+    SpreadPush { state: usize, spread: bool },
+    ReceiverCheck { state: usize },
+    MemberPropGet { state: usize },
+    MemberElemGet { state: usize },
+    CalleeCheck { state: usize },
+    FinishCall { state: usize },
+    FinishNew { state: usize },
 }
 
 impl ResolvedVar {
@@ -489,6 +571,7 @@ impl FnCompiler {
             enclosing: enclosing.map(Box::new),
             last_script_value_reg: None,
             depth: 0,
+            call_depth: 0,
         }
     }
 
@@ -533,6 +616,9 @@ impl FnCompiler {
             protos_len: builder.protos.len(),
             next_reg: self.next_reg,
             max_regs: self.max_regs,
+            next_spill_slot: self.next_spill_slot,
+            max_spill_slot: self.max_spill_slot,
+            call_depth: self.call_depth,
             captured: self.locals.iter().map(|local| local.is_captured).collect(),
         }
     }
@@ -554,6 +640,9 @@ impl FnCompiler {
         builder.protos.truncate(snapshot.protos_len);
         self.next_reg = snapshot.next_reg;
         self.max_regs = snapshot.max_regs;
+        self.next_spill_slot = snapshot.next_spill_slot;
+        self.max_spill_slot = snapshot.max_spill_slot;
+        self.call_depth = snapshot.call_depth;
         for (local, captured) in self.locals.iter_mut().zip(snapshot.captured) {
             local.is_captured = captured;
         }
@@ -630,6 +719,80 @@ impl FnCompiler {
             self.emit(Instruction::abc(OpCode::Move, dst, arr_reg, 0));
         }
         Ok(())
+    }
+
+    fn reserve_spill_slots(&mut self, count: usize, span: Span) -> Result<u16, CompileError> {
+        let start = self.next_spill_slot;
+        let end = (start as usize)
+            .checked_add(count)
+            .and_then(|v| u16::try_from(v).ok())
+            .ok_or(CompileError {
+                message: "function exceeded 65535 local slot limit".into(),
+                span,
+            })?;
+        self.next_spill_slot = end;
+        if end > self.max_spill_slot {
+            self.max_spill_slot = end;
+        }
+        Ok(start)
+    }
+
+    fn compile_expr_to_spill(
+        &mut self,
+        expr: ExprId,
+        slot: u16,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let span = arena.expr(expr).span;
+        if let ExprKind::Call {
+            callee,
+            args,
+            optional,
+        } = &arena.expr(expr).kind
+        {
+            let is_super = matches!(arena.expr(*callee).kind, ExprKind::Super);
+            let is_super_method = matches!(
+                &arena.expr(*callee).kind,
+                ExprKind::MemberProp { object, .. }
+                    if matches!(arena.expr(*object).kind, ExprKind::Super)
+            );
+            if !is_super && !is_super_method {
+                return self.compile_spilled_call_iter(
+                    *callee,
+                    args,
+                    *optional,
+                    SpillTarget::Spill(slot),
+                    span,
+                    arena,
+                    builder,
+                );
+            }
+        } else if let ExprKind::New { callee, args } = &arena.expr(expr).kind {
+            return self.compile_spilled_new_iter(
+                *callee,
+                args,
+                SpillTarget::Spill(slot),
+                span,
+                arena,
+                builder,
+            );
+        }
+        let saved = self.next_reg;
+        let tmp = self.alloc_temp(span)?;
+        self.compile_expr(expr, tmp, arena, builder)?;
+        self.emit_store_local(slot, tmp);
+        self.next_reg = saved;
+        Ok(())
+    }
+
+    fn emit_spill_nullish_jump(&mut self, slot: u16, span: Span) -> Result<usize, CompileError> {
+        let saved = self.next_reg;
+        let tmp = self.alloc_temp(span)?;
+        self.emit_load_local(tmp, slot);
+        let jmp = self.emit_jump(OpCode::JumpIfNullish, tmp);
+        self.next_reg = saved;
+        Ok(jmp)
     }
 
     fn alloc_temp_block(&mut self, count: u8, span: Span) -> Result<u8, CompileError> {
@@ -3967,6 +4130,697 @@ impl FnCompiler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_spilled_call_node(
+        &mut self,
+        callee: ExprId,
+        args: &[CallArg],
+        optional: bool,
+        target: SpillTarget,
+        span: Span,
+        arena: &AstArena,
+        states: &mut Vec<PendingNode>,
+        tasks: &mut Vec<SpillTask>,
+    ) -> Result<(), CompileError> {
+        let saved_next = self.next_reg;
+        let saved_spill = self.next_spill_slot;
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        let use_array = has_spread || args.len() > 240;
+        let shape = match &arena.expr(callee).kind {
+            ExprKind::MemberProp {
+                object,
+                property,
+                optional: mem_opt,
+            } => CallShape::MemberProp {
+                object: *object,
+                property: *property,
+                mem_opt: *mem_opt,
+            },
+            ExprKind::MemberElem {
+                object,
+                index,
+                optional: mem_opt,
+            } => CallShape::MemberElem {
+                object: *object,
+                index: *index,
+                mem_opt: *mem_opt,
+            },
+            ExprKind::Ident(atom) => {
+                let var = self.resolve_var(*atom, span)?;
+                let with_callable = self.with_scopes.len() > var.with_level();
+                CallShape::Ident {
+                    atom: *atom,
+                    var,
+                    with_callable,
+                }
+            }
+            _ => CallShape::PlainExpr(callee),
+        };
+        let is_method = match &shape {
+            CallShape::PlainExpr(_) => false,
+            CallShape::Ident { with_callable, .. } => *with_callable,
+            CallShape::MemberProp { .. } | CallShape::MemberElem { .. } => true,
+        };
+        let has_member_elem = matches!(shape, CallShape::MemberElem { .. });
+        let base_slots = (if is_method { 2 } else { 1 })
+            + usize::from(has_member_elem)
+            + if use_array { 2 } else { args.len() };
+        let spill_base = self.reserve_spill_slots(base_slots, span)?;
+        let receiver_slot = spill_base;
+        let callee_slot = if is_method {
+            spill_base + 1
+        } else {
+            spill_base
+        };
+        let key_slot = if has_member_elem {
+            Some(spill_base + 2)
+        } else {
+            None
+        };
+        let args_base_slot = if is_method {
+            spill_base + 2 + u16::from(has_member_elem)
+        } else {
+            spill_base + 1
+        };
+        let args_arr_slot = args_base_slot;
+        let args_scratch_slot = args_base_slot + 1;
+        let (property, mem_opt) = match &shape {
+            CallShape::MemberProp {
+                property, mem_opt, ..
+            } => (Some(*property), *mem_opt),
+            CallShape::MemberElem { mem_opt, .. } => (None, *mem_opt),
+            _ => (None, false),
+        };
+        let mut state = PendingCall {
+            dst: target,
+            saved_next,
+            saved_spill,
+            span,
+            is_method,
+            use_array,
+            optional,
+            args_len: args.len(),
+            receiver_slot,
+            callee_slot,
+            key_slot,
+            args_base_slot,
+            args_arr_slot,
+            args_scratch_slot,
+            property,
+            mem_opt,
+            opt_jmp: None,
+            call_opt: None,
+        };
+        if let CallShape::Ident {
+            atom,
+            var,
+            with_callable,
+        } = shape
+        {
+            if with_callable {
+                let this_reg = self.alloc_temp(span)?;
+                let callee_reg = self.alloc_temp(span)?;
+                self.emit_resolve_ident_callable(atom, &var, this_reg, callee_reg, span)?;
+                self.emit_store_local(receiver_slot, this_reg);
+                self.emit_store_local(callee_slot, callee_reg);
+                self.next_reg = saved_next;
+            } else {
+                let tmp = self.alloc_temp(span)?;
+                self.emit_load_resolved(tmp, atom, &var, span)?;
+                self.emit_store_local(callee_slot, tmp);
+                self.next_reg = saved_next;
+            }
+            if optional {
+                state.call_opt = Some(self.emit_spill_nullish_jump(callee_slot, span)?);
+            }
+        }
+        let state_idx = states.len();
+        states.push(PendingNode::Call(state));
+        tasks.push(SpillTask::FinishCall { state: state_idx });
+        if use_array {
+            for arg in args.iter().rev() {
+                let (expr, spread) = match arg {
+                    CallArg::Expr(e) => (*e, true),
+                    CallArg::Spread(e) => (*e, false),
+                };
+                tasks.push(SpillTask::SpreadPush {
+                    state: state_idx,
+                    spread,
+                });
+                tasks.push(SpillTask::Eval {
+                    expr,
+                    target: SpillTarget::Spill(args_scratch_slot),
+                });
+            }
+            tasks.push(SpillTask::NewArgsArray { state: state_idx });
+        } else {
+            for (i, arg) in args.iter().enumerate().rev() {
+                if let CallArg::Expr(expr) = arg {
+                    tasks.push(SpillTask::Eval {
+                        expr: *expr,
+                        target: SpillTarget::Spill(args_base_slot + i as u16),
+                    });
+                }
+            }
+        }
+        match shape {
+            CallShape::PlainExpr(expr) => {
+                if optional {
+                    tasks.push(SpillTask::CalleeCheck { state: state_idx });
+                }
+                tasks.push(SpillTask::Eval {
+                    expr,
+                    target: SpillTarget::Spill(callee_slot),
+                });
+            }
+            CallShape::Ident { .. } => {}
+            CallShape::MemberProp { object, .. } => {
+                if optional {
+                    tasks.push(SpillTask::CalleeCheck { state: state_idx });
+                }
+                tasks.push(SpillTask::MemberPropGet { state: state_idx });
+                if mem_opt {
+                    tasks.push(SpillTask::ReceiverCheck { state: state_idx });
+                }
+                tasks.push(SpillTask::Eval {
+                    expr: object,
+                    target: SpillTarget::Spill(receiver_slot),
+                });
+            }
+            CallShape::MemberElem { object, index, .. } => {
+                if optional {
+                    tasks.push(SpillTask::CalleeCheck { state: state_idx });
+                }
+                tasks.push(SpillTask::MemberElemGet { state: state_idx });
+                tasks.push(SpillTask::Eval {
+                    expr: index,
+                    target: SpillTarget::Spill(key_slot.expect("member key slot")),
+                });
+                if mem_opt {
+                    tasks.push(SpillTask::ReceiverCheck { state: state_idx });
+                }
+                tasks.push(SpillTask::Eval {
+                    expr: object,
+                    target: SpillTarget::Spill(receiver_slot),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_spilled_new_node(
+        &mut self,
+        callee: ExprId,
+        args: &[CallArg],
+        target: SpillTarget,
+        span: Span,
+        states: &mut Vec<PendingNode>,
+        tasks: &mut Vec<SpillTask>,
+    ) -> Result<(), CompileError> {
+        let saved_next = self.next_reg;
+        let saved_spill = self.next_spill_slot;
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        let use_array = has_spread || args.len() > 240;
+        let total_slots = if use_array { 3 } else { 1 + args.len() };
+        let spill_base = self.reserve_spill_slots(total_slots, span)?;
+        let callee_slot = spill_base;
+        let args_base_slot = spill_base + 1;
+        let args_arr_slot = args_base_slot;
+        let args_scratch_slot = args_base_slot + 1;
+        let state = PendingNew {
+            dst: target,
+            saved_next,
+            saved_spill,
+            span,
+            use_array,
+            args_len: args.len(),
+            callee_slot,
+            args_base_slot,
+            args_arr_slot,
+            args_scratch_slot,
+        };
+        let state_idx = states.len();
+        states.push(PendingNode::New(state));
+        tasks.push(SpillTask::FinishNew { state: state_idx });
+        if use_array {
+            for arg in args.iter().rev() {
+                let (expr, spread) = match arg {
+                    CallArg::Expr(e) => (*e, true),
+                    CallArg::Spread(e) => (*e, false),
+                };
+                tasks.push(SpillTask::SpreadPush {
+                    state: state_idx,
+                    spread,
+                });
+                tasks.push(SpillTask::Eval {
+                    expr,
+                    target: SpillTarget::Spill(args_scratch_slot),
+                });
+            }
+            tasks.push(SpillTask::NewArgsArray { state: state_idx });
+        } else {
+            for (i, arg) in args.iter().enumerate().rev() {
+                if let CallArg::Expr(expr) = arg {
+                    tasks.push(SpillTask::Eval {
+                        expr: *expr,
+                        target: SpillTarget::Spill(args_base_slot + i as u16),
+                    });
+                }
+            }
+        }
+        tasks.push(SpillTask::Eval {
+            expr: callee,
+            target: SpillTarget::Spill(callee_slot),
+        });
+        Ok(())
+    }
+
+    fn run_spilled_tasks(
+        &mut self,
+        states: &mut Vec<PendingNode>,
+        tasks: &mut Vec<SpillTask>,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        while let Some(task) = tasks.pop() {
+            match task {
+                SpillTask::Eval { expr, target } => {
+                    let expr_data = &arena.expr(expr).kind;
+                    if let ExprKind::Call {
+                        callee,
+                        args,
+                        optional,
+                    } = expr_data
+                    {
+                        let is_super = matches!(arena.expr(*callee).kind, ExprKind::Super);
+                        let is_super_method = matches!(
+                            &arena.expr(*callee).kind,
+                            ExprKind::MemberProp { object, .. }
+                                if matches!(arena.expr(*object).kind, ExprKind::Super)
+                        );
+                        if !is_super && !is_super_method {
+                            self.push_spilled_call_node(
+                                *callee,
+                                args,
+                                *optional,
+                                target,
+                                arena.expr(expr).span,
+                                arena,
+                                states,
+                                tasks,
+                            )?;
+                            continue;
+                        }
+                    } else if let ExprKind::New { callee, args } = expr_data {
+                        self.push_spilled_new_node(
+                            *callee,
+                            args,
+                            target,
+                            arena.expr(expr).span,
+                            states,
+                            tasks,
+                        )?;
+                        continue;
+                    }
+                    match target {
+                        SpillTarget::Spill(slot) => {
+                            self.compile_expr_to_spill(expr, slot, arena, builder)?;
+                        }
+                        SpillTarget::Reg(reg) => {
+                            self.compile_expr(expr, reg, arena, builder)?;
+                        }
+                    }
+                }
+                SpillTask::NewArgsArray { state } => {
+                    let (slot, span) = match &states[state] {
+                        PendingNode::Call(call) => (call.args_arr_slot, call.span),
+                        PendingNode::New(new_state) => (new_state.args_arr_slot, new_state.span),
+                    };
+                    let saved = self.next_reg;
+                    let arr_reg = self.alloc_temp(span)?;
+                    self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+                    self.emit_store_local(slot, arr_reg);
+                    self.next_reg = saved;
+                }
+                SpillTask::SpreadPush { state, spread } => {
+                    let (arr_slot, scratch_slot, span) = match &states[state] {
+                        PendingNode::Call(call) => {
+                            (call.args_arr_slot, call.args_scratch_slot, call.span)
+                        }
+                        PendingNode::New(new_state) => (
+                            new_state.args_arr_slot,
+                            new_state.args_scratch_slot,
+                            new_state.span,
+                        ),
+                    };
+                    let saved = self.next_reg;
+                    let arr_reg = self.alloc_temp(span)?;
+                    let val_reg = self.alloc_temp(span)?;
+                    self.emit_load_local(arr_reg, arr_slot);
+                    self.emit_load_local(val_reg, scratch_slot);
+                    self.emit(Instruction::abc(
+                        OpCode::SpreadPush,
+                        arr_reg,
+                        val_reg,
+                        u8::from(spread),
+                    ));
+                    self.next_reg = saved;
+                }
+                SpillTask::ReceiverCheck { state } => {
+                    let (enabled, slot, span) = match &states[state] {
+                        PendingNode::Call(call) => (call.mem_opt, call.receiver_slot, call.span),
+                        PendingNode::New(_) => (false, 0, Span::DUMMY),
+                    };
+                    if enabled {
+                        let jump = self.emit_spill_nullish_jump(slot, span)?;
+                        if let PendingNode::Call(call) = &mut states[state] {
+                            call.opt_jmp = Some(jump);
+                        }
+                    }
+                }
+                SpillTask::MemberPropGet { state } => {
+                    let (property, receiver_slot, callee_slot, span) = match &states[state] {
+                        PendingNode::Call(call) => (
+                            call.property.expect("member property atom"),
+                            call.receiver_slot,
+                            call.callee_slot,
+                            call.span,
+                        ),
+                        PendingNode::New(_) => unreachable!("member get for new"),
+                    };
+                    let saved = self.next_reg;
+                    let obj_reg = self.alloc_temp(span)?;
+                    let callee_reg = self.alloc_temp(span)?;
+                    self.emit_load_local(obj_reg, receiver_slot);
+                    let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                    let ic_slot = self.alloc_ic_slot(span)?;
+                    self.emit(Instruction::abc(OpCode::GetProp, callee_reg, obj_reg, 0));
+                    self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                    self.emit_store_local(callee_slot, callee_reg);
+                    self.next_reg = saved;
+                }
+                SpillTask::MemberElemGet { state } => {
+                    let (receiver_slot, key_slot, callee_slot, span) = match &states[state] {
+                        PendingNode::Call(call) => (
+                            call.receiver_slot,
+                            call.key_slot.expect("member key slot"),
+                            call.callee_slot,
+                            call.span,
+                        ),
+                        PendingNode::New(_) => unreachable!("member get for new"),
+                    };
+                    let saved = self.next_reg;
+                    let obj_reg = self.alloc_temp(span)?;
+                    let key_reg = self.alloc_temp(span)?;
+                    let callee_reg = self.alloc_temp(span)?;
+                    self.emit_load_local(obj_reg, receiver_slot);
+                    self.emit_load_local(key_reg, key_slot);
+                    self.emit(Instruction::abc(
+                        OpCode::GetElem,
+                        callee_reg,
+                        obj_reg,
+                        key_reg,
+                    ));
+                    self.emit_store_local(callee_slot, callee_reg);
+                    self.next_reg = saved;
+                }
+                SpillTask::CalleeCheck { state } => {
+                    let (optional, slot, span) = match &states[state] {
+                        PendingNode::Call(call) => (call.optional, call.callee_slot, call.span),
+                        PendingNode::New(_) => (false, 0, Span::DUMMY),
+                    };
+                    if optional {
+                        let jump = self.emit_spill_nullish_jump(slot, span)?;
+                        if let PendingNode::Call(call) = &mut states[state] {
+                            call.call_opt = Some(jump);
+                        }
+                    }
+                }
+                SpillTask::FinishCall { state } => {
+                    debug_assert_eq!(state + 1, states.len());
+                    let Some(PendingNode::Call(call)) = states.pop() else {
+                        unreachable!("spill call state stack mismatch");
+                    };
+                    self.finish_spilled_call(call)?;
+                }
+                SpillTask::FinishNew { state } => {
+                    debug_assert_eq!(state + 1, states.len());
+                    let Some(PendingNode::New(new_state)) = states.pop() else {
+                        unreachable!("spill new state stack mismatch");
+                    };
+                    self.finish_spilled_new(new_state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_spilled_call_iter(
+        &mut self,
+        callee: ExprId,
+        args: &[CallArg],
+        optional: bool,
+        target: SpillTarget,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let mut states = Vec::new();
+        let mut tasks = Vec::new();
+        self.push_spilled_call_node(
+            callee,
+            args,
+            optional,
+            target,
+            span,
+            arena,
+            &mut states,
+            &mut tasks,
+        )?;
+        self.run_spilled_tasks(&mut states, &mut tasks, arena, builder)
+    }
+
+    fn compile_spilled_new_iter(
+        &mut self,
+        callee: ExprId,
+        args: &[CallArg],
+        target: SpillTarget,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let mut states = Vec::new();
+        let mut tasks = Vec::new();
+        self.push_spilled_new_node(callee, args, target, span, &mut states, &mut tasks)?;
+        self.run_spilled_tasks(&mut states, &mut tasks, arena, builder)
+    }
+
+    fn finish_spilled_call(&mut self, call: PendingCall) -> Result<(), CompileError> {
+        let PendingCall {
+            dst,
+            saved_next,
+            saved_spill,
+            span,
+            is_method,
+            use_array,
+            args_len,
+            receiver_slot,
+            callee_slot,
+            args_base_slot,
+            args_arr_slot,
+            opt_jmp,
+            call_opt,
+            ..
+        } = call;
+        self.next_reg = saved_next;
+        let (dst_reg, spill_store) = match dst {
+            SpillTarget::Reg(reg) => {
+                if reg >= self.next_reg {
+                    let next = (u16::from(reg) + 1).min(u16::from(u8::MAX)) as u8;
+                    if next > self.next_reg {
+                        self.next_reg = next;
+                        if self.next_reg > self.max_regs {
+                            self.max_regs = self.next_reg;
+                        }
+                    }
+                }
+                (reg, None)
+            }
+            SpillTarget::Spill(slot) => (self.alloc_temp(span)?, Some(slot)),
+        };
+        let block_needed = if is_method {
+            args_len + 2
+        } else {
+            args_len + 1
+        };
+        if !use_array && self.next_reg as usize + block_needed <= 255 {
+            let base = self.alloc_temp_block(block_needed as u8, span)?;
+            if is_method {
+                self.emit_load_local(base, receiver_slot);
+                self.emit_load_local(base + 1, callee_slot);
+                for i in 0..args_len {
+                    self.emit_load_local(base + 2 + i as u8, args_base_slot + i as u16);
+                }
+                self.emit(Instruction::abc(
+                    OpCode::CallMethod,
+                    dst_reg,
+                    base + 1,
+                    args_len as u8,
+                ));
+            } else {
+                self.emit_load_local(base, callee_slot);
+                for i in 0..args_len {
+                    self.emit_load_local(base + 1 + i as u8, args_base_slot + i as u16);
+                }
+                self.emit(Instruction::abc(
+                    OpCode::Call,
+                    dst_reg,
+                    base,
+                    args_len as u8,
+                ));
+            }
+        } else {
+            let low_needed = if is_method { 3 } else { 2 };
+            if self.next_reg as usize + low_needed > 255 {
+                return Err(CompileError {
+                    message: "expression exceeded 255 register limit".into(),
+                    span,
+                });
+            }
+            let base = self.alloc_temp_block(low_needed as u8, span)?;
+            if is_method {
+                let arr_reg = base + 2;
+                if use_array {
+                    self.emit_load_local(arr_reg, args_arr_slot);
+                } else {
+                    self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+                    for i in 0..args_len {
+                        self.emit_load_local(base + 1, args_base_slot + i as u16);
+                        self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, base + 1, 1));
+                    }
+                }
+                self.emit_load_local(base, receiver_slot);
+                self.emit_load_local(base + 1, callee_slot);
+                self.emit(Instruction::abc(
+                    OpCode::CallMethodSpread,
+                    dst_reg,
+                    base + 1,
+                    arr_reg,
+                ));
+            } else {
+                let arr_reg = base + 1;
+                if use_array {
+                    self.emit_load_local(arr_reg, args_arr_slot);
+                } else {
+                    self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+                    for i in 0..args_len {
+                        self.emit_load_local(base, args_base_slot + i as u16);
+                        self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, base, 1));
+                    }
+                }
+                self.emit_load_local(base, callee_slot);
+                self.emit(Instruction::abc(OpCode::CallSpread, dst_reg, base, arr_reg));
+            }
+        }
+        if opt_jmp.is_some() || call_opt.is_some() {
+            let skip_end = self.emit_jump(OpCode::Jump, 0);
+            let null_pc = self.code.len();
+            if let Some(jump) = opt_jmp {
+                self.patch_jump(jump, null_pc, span)?;
+            }
+            if let Some(jump) = call_opt {
+                self.patch_jump(jump, null_pc, span)?;
+            }
+            self.emit(Instruction::abx(OpCode::LoadUndefined, dst_reg, 0));
+            let end = self.code.len();
+            self.patch_jump(skip_end, end, span)?;
+        }
+        if let Some(slot) = spill_store {
+            self.emit_store_local(slot, dst_reg);
+        }
+        self.next_spill_slot = saved_spill;
+        self.next_reg = saved_next;
+        Ok(())
+    }
+
+    fn finish_spilled_new(&mut self, new_state: PendingNew) -> Result<(), CompileError> {
+        let PendingNew {
+            dst,
+            saved_next,
+            saved_spill,
+            span,
+            use_array,
+            args_len,
+            callee_slot,
+            args_base_slot,
+            args_arr_slot,
+            ..
+        } = new_state;
+        self.next_reg = saved_next;
+        let (dst_reg, spill_store) = match dst {
+            SpillTarget::Reg(reg) => {
+                if reg >= self.next_reg {
+                    let next = (u16::from(reg) + 1).min(u16::from(u8::MAX)) as u8;
+                    if next > self.next_reg {
+                        self.next_reg = next;
+                        if self.next_reg > self.max_regs {
+                            self.max_regs = self.next_reg;
+                        }
+                    }
+                }
+                (reg, None)
+            }
+            SpillTarget::Spill(slot) => (self.alloc_temp(span)?, Some(slot)),
+        };
+        let block_needed = args_len + 1;
+        if !use_array && self.next_reg as usize + block_needed <= 255 {
+            let base = self.alloc_temp_block(block_needed as u8, span)?;
+            self.emit_load_local(base, callee_slot);
+            for i in 0..args_len {
+                self.emit_load_local(base + 1 + i as u8, args_base_slot + i as u16);
+            }
+            self.emit(Instruction::abc(
+                OpCode::Construct,
+                dst_reg,
+                base,
+                args_len as u8,
+            ));
+        } else {
+            if self.next_reg as usize + 2 > 255 {
+                return Err(CompileError {
+                    message: "expression exceeded 255 register limit".into(),
+                    span,
+                });
+            }
+            let base = self.alloc_temp_block(2, span)?;
+            let arr_reg = base + 1;
+            if use_array {
+                self.emit_load_local(arr_reg, args_arr_slot);
+            } else {
+                self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+                for i in 0..args_len {
+                    self.emit_load_local(base, args_base_slot + i as u16);
+                    self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, base, 1));
+                }
+            }
+            self.emit_load_local(base, callee_slot);
+            self.emit(Instruction::abc(
+                OpCode::ConstructSpread,
+                dst_reg,
+                base,
+                arr_reg,
+            ));
+        }
+        if let Some(slot) = spill_store {
+            self.emit_store_local(slot, dst_reg);
+        }
+        self.next_spill_slot = saved_spill;
+        self.next_reg = saved_next;
+        Ok(())
+    }
+
     fn compile_stmt(
         &mut self,
         stmt_id: StmtId,
@@ -5254,79 +6108,193 @@ impl FnCompiler {
                 args,
                 optional,
             } => {
-                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
-                let saved = self.next_reg;
-
-                // super(...) constructor call
-                if matches!(arena.expr(*callee).kind, ExprKind::Super) {
-                    let args_arr = self.alloc_temp(span)?;
-                    self.compile_call_args_array(args, args_arr, span, arena, builder)?;
-                    self.emit(Instruction::abc(OpCode::SuperConstruct, dst, args_arr, 0));
-                    if !self.pending_super_fields.is_empty() {
-                        let pending = std::mem::take(&mut self.pending_super_fields);
-                        let this_reg = self.alloc_temp(span)?;
-                        self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
-                        self.emit_class_fields(&pending, this_reg, arena, builder)?;
-                        self.pending_super_fields = pending;
+                let call_result = (|| -> Result<(), CompileError> {
+                    let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                    let saved = self.next_reg;
+                    let nested = self.call_depth > 0;
+                    let block_est = if has_spread || args.len() > 240 {
+                        3
+                    } else {
+                        args.len() + 2
+                    };
+                    let is_super = matches!(arena.expr(*callee).kind, ExprKind::Super);
+                    let is_super_method = matches!(
+                        &arena.expr(*callee).kind,
+                        ExprKind::MemberProp { object, .. }
+                            if matches!(arena.expr(*object).kind, ExprKind::Super)
+                    );
+                    if !is_super
+                        && !is_super_method
+                        && (nested || self.next_reg as usize + block_est > 200)
+                    {
+                        self.call_depth += 1;
+                        let res = self.compile_spilled_call_iter(
+                            *callee,
+                            args,
+                            *optional,
+                            SpillTarget::Reg(dst),
+                            span,
+                            arena,
+                            builder,
+                        );
+                        self.call_depth -= 1;
+                        res?;
+                        return Ok(());
                     }
-                    self.next_reg = saved;
-                    return Ok(());
-                }
+                    self.call_depth += 1;
 
-                // super.method(...) call
-                if let ExprKind::MemberProp {
-                    object, property, ..
-                } = arena.expr(*callee).kind
-                {
-                    if matches!(arena.expr(object).kind, ExprKind::Super) {
-                        let base = self.alloc_temp_block(2, span)?;
-                        let this_reg = base;
-                        let callee_reg = base + 1;
-                        let key_reg = self.alloc_temp(span)?;
+                    // super(...) constructor call
+                    if matches!(arena.expr(*callee).kind, ExprKind::Super) {
                         let args_arr = self.alloc_temp(span)?;
-                        self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
-                        let c = self.add_const(Constant::Atom(property), span)?;
-                        self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
-                        self.emit(Instruction::abc(
-                            OpCode::GetSuperProp,
-                            callee_reg,
-                            key_reg,
-                            0,
-                        ));
                         self.compile_call_args_array(args, args_arr, span, arena, builder)?;
-                        self.emit(Instruction::abc(
-                            OpCode::CallMethodSpread,
-                            dst,
-                            callee_reg,
-                            args_arr,
-                        ));
+                        self.emit(Instruction::abc(OpCode::SuperConstruct, dst, args_arr, 0));
+                        if !self.pending_super_fields.is_empty() {
+                            let pending = std::mem::take(&mut self.pending_super_fields);
+                            let this_reg = self.alloc_temp(span)?;
+                            self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
+                            self.emit_class_fields(&pending, this_reg, arena, builder)?;
+                            self.pending_super_fields = pending;
+                        }
                         self.next_reg = saved;
+                        self.call_depth -= 1;
                         return Ok(());
                     }
-                }
 
-                if let ExprKind::Ident(atom) = arena.expr(*callee).kind {
-                    let var = self.resolve_var(atom, span)?;
-                    if self.with_scopes.len() > var.with_level() {
-                        self.compile_ident_call_with(
-                            atom, &var, args, *optional, dst, span, arena, builder,
-                        )?;
+                    // super.method(...) call
+                    if let ExprKind::MemberProp {
+                        object, property, ..
+                    } = arena.expr(*callee).kind
+                    {
+                        if matches!(arena.expr(object).kind, ExprKind::Super) {
+                            let base = self.alloc_temp_block(2, span)?;
+                            let this_reg = base;
+                            let callee_reg = base + 1;
+                            let key_reg = self.alloc_temp(span)?;
+                            let args_arr = self.alloc_temp(span)?;
+                            self.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
+                            let c = self.add_const(Constant::Atom(property), span)?;
+                            self.emit(Instruction::abx(OpCode::LoadConst, key_reg, c));
+                            self.emit(Instruction::abc(
+                                OpCode::GetSuperProp,
+                                callee_reg,
+                                key_reg,
+                                0,
+                            ));
+                            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                            self.emit(Instruction::abc(
+                                OpCode::CallMethodSpread,
+                                dst,
+                                callee_reg,
+                                args_arr,
+                            ));
+                            self.next_reg = saved;
+                            self.call_depth -= 1;
+                            return Ok(());
+                        }
+                    }
+
+                    if let ExprKind::Ident(atom) = arena.expr(*callee).kind {
+                        let var = self.resolve_var(atom, span)?;
+                        if self.with_scopes.len() > var.with_level() {
+                            self.compile_ident_call_with(
+                                atom, &var, args, *optional, dst, span, arena, builder,
+                            )?;
+                            self.next_reg = saved;
+                            self.call_depth -= 1;
+                            return Ok(());
+                        }
+                    }
+
+                    if has_spread || args.len() > 240 {
+                        let base = self.alloc_temp_block(2, span)?;
+                        let obj_reg = base;
+                        let callee_reg = base + 1;
+                        let args_arr = self.alloc_temp(span)?;
+                        match arena.expr(*callee).kind {
+                            ExprKind::MemberProp {
+                                object,
+                                property,
+                                optional: mem_opt,
+                            } => {
+                                self.compile_expr(object, obj_reg, arena, builder)?;
+                                let opt_jmp = if mem_opt {
+                                    Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
+                                } else {
+                                    None
+                                };
+                                let atom_idx = self.add_const(Constant::Atom(property), span)?;
+                                let ic_slot = self.alloc_ic_slot(span)?;
+                                self.emit(Instruction::abc(
+                                    OpCode::GetProp,
+                                    callee_reg,
+                                    obj_reg,
+                                    0,
+                                ));
+                                self.emit(Instruction::prop_extra(atom_idx, ic_slot));
+                                let call_opt = if *optional {
+                                    Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                                } else {
+                                    None
+                                };
+                                self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                                self.emit(Instruction::abc(
+                                    OpCode::CallMethodSpread,
+                                    dst,
+                                    callee_reg,
+                                    args_arr,
+                                ));
+                                if opt_jmp.is_some() || call_opt.is_some() {
+                                    let skip_end = self.emit_jump(OpCode::Jump, 0);
+                                    let null_pc = self.code.len();
+                                    if let Some(j) = opt_jmp {
+                                        self.patch_jump(j, null_pc, span)?;
+                                    }
+                                    if let Some(j) = call_opt {
+                                        self.patch_jump(j, null_pc, span)?;
+                                    }
+                                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                                    let end = self.code.len();
+                                    self.patch_jump(skip_end, end, span)?;
+                                }
+                            }
+                            _ => {
+                                self.compile_expr(*callee, callee_reg, arena, builder)?;
+                                let call_opt = if *optional {
+                                    Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                                } else {
+                                    None
+                                };
+                                self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                                self.emit(Instruction::abc(
+                                    OpCode::CallSpread,
+                                    dst,
+                                    callee_reg,
+                                    args_arr,
+                                ));
+                                if let Some(j) = call_opt {
+                                    let skip_end = self.emit_jump(OpCode::Jump, 0);
+                                    let null_pc = self.code.len();
+                                    self.patch_jump(j, null_pc, span)?;
+                                    self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                                    let end = self.code.len();
+                                    self.patch_jump(skip_end, end, span)?;
+                                }
+                            }
+                        }
                         self.next_reg = saved;
+                        self.call_depth -= 1;
                         return Ok(());
                     }
-                }
 
-                if has_spread || args.len() > 240 {
-                    let base = self.alloc_temp_block(2, span)?;
-                    let obj_reg = base;
-                    let callee_reg = base + 1;
-                    let args_arr = self.alloc_temp(span)?;
                     match arena.expr(*callee).kind {
                         ExprKind::MemberProp {
                             object,
                             property,
                             optional: mem_opt,
                         } => {
+                            let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
+                            let obj_reg = base;
+                            let callee_reg = base + 1;
                             self.compile_expr(object, obj_reg, arena, builder)?;
                             let opt_jmp = if mem_opt {
                                 Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
@@ -5342,12 +6310,79 @@ impl FnCompiler {
                             } else {
                                 None
                             };
-                            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                            for (i, arg) in args.iter().enumerate() {
+                                if let CallArg::Expr(e) = arg {
+                                    self.compile_expr(
+                                        *e,
+                                        callee_reg + 1 + i as u8,
+                                        arena,
+                                        builder,
+                                    )?;
+                                }
+                            }
                             self.emit(Instruction::abc(
-                                OpCode::CallMethodSpread,
+                                OpCode::CallMethod,
                                 dst,
                                 callee_reg,
-                                args_arr,
+                                args.len() as u8,
+                            ));
+                            if opt_jmp.is_some() || call_opt.is_some() {
+                                let skip_end = self.emit_jump(OpCode::Jump, 0);
+                                let null_pc = self.code.len();
+                                if let Some(j) = opt_jmp {
+                                    self.patch_jump(j, null_pc, span)?;
+                                }
+                                if let Some(j) = call_opt {
+                                    self.patch_jump(j, null_pc, span)?;
+                                }
+                                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                                let end = self.code.len();
+                                self.patch_jump(skip_end, end, span)?;
+                            }
+                        }
+                        ExprKind::MemberElem {
+                            object,
+                            index,
+                            optional: mem_opt,
+                        } => {
+                            let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
+                            let obj_reg = base;
+                            let callee_reg = base + 1;
+                            self.compile_expr(object, obj_reg, arena, builder)?;
+                            let opt_jmp = if mem_opt {
+                                Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
+                            } else {
+                                None
+                            };
+                            let key_reg = self.alloc_temp(span)?;
+                            self.compile_expr(index, key_reg, arena, builder)?;
+                            self.emit(Instruction::abc(
+                                OpCode::GetElem,
+                                callee_reg,
+                                obj_reg,
+                                key_reg,
+                            ));
+                            self.next_reg = callee_reg + 1 + args.len() as u8;
+                            let call_opt = if *optional {
+                                Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
+                            } else {
+                                None
+                            };
+                            for (i, arg) in args.iter().enumerate() {
+                                if let CallArg::Expr(e) = arg {
+                                    self.compile_expr(
+                                        *e,
+                                        callee_reg + 1 + i as u8,
+                                        arena,
+                                        builder,
+                                    )?;
+                                }
+                            }
+                            self.emit(Instruction::abc(
+                                OpCode::CallMethod,
+                                dst,
+                                callee_reg,
+                                args.len() as u8,
                             ));
                             if opt_jmp.is_some() || call_opt.is_some() {
                                 let skip_end = self.emit_jump(OpCode::Jump, 0);
@@ -5364,18 +6399,28 @@ impl FnCompiler {
                             }
                         }
                         _ => {
+                            let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
                             self.compile_expr(*callee, callee_reg, arena, builder)?;
                             let call_opt = if *optional {
                                 Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
                             } else {
                                 None
                             };
-                            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                            for (i, arg) in args.iter().enumerate() {
+                                if let CallArg::Expr(e) = arg {
+                                    self.compile_expr(
+                                        *e,
+                                        callee_reg + 1 + i as u8,
+                                        arena,
+                                        builder,
+                                    )?;
+                                }
+                            }
                             self.emit(Instruction::abc(
-                                OpCode::CallSpread,
+                                OpCode::Call,
                                 dst,
                                 callee_reg,
-                                args_arr,
+                                args.len() as u8,
                             ));
                             if let Some(j) = call_opt {
                                 let skip_end = self.emit_jump(OpCode::Jump, 0);
@@ -5388,172 +6433,67 @@ impl FnCompiler {
                         }
                     }
                     self.next_reg = saved;
-                    return Ok(());
-                }
-
-                match arena.expr(*callee).kind {
-                    ExprKind::MemberProp {
-                        object,
-                        property,
-                        optional: mem_opt,
-                    } => {
-                        let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
-                        let obj_reg = base;
-                        let callee_reg = base + 1;
-                        self.compile_expr(object, obj_reg, arena, builder)?;
-                        let opt_jmp = if mem_opt {
-                            Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
-                        } else {
-                            None
-                        };
-                        let atom_idx = self.add_const(Constant::Atom(property), span)?;
-                        let ic_slot = self.alloc_ic_slot(span)?;
-                        self.emit(Instruction::abc(OpCode::GetProp, callee_reg, obj_reg, 0));
-                        self.emit(Instruction::prop_extra(atom_idx, ic_slot));
-                        let call_opt = if *optional {
-                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
-                        } else {
-                            None
-                        };
-                        for (i, arg) in args.iter().enumerate() {
-                            if let CallArg::Expr(e) = arg {
-                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
-                            }
-                        }
-                        self.emit(Instruction::abc(
-                            OpCode::CallMethod,
-                            dst,
-                            callee_reg,
-                            args.len() as u8,
-                        ));
-                        if opt_jmp.is_some() || call_opt.is_some() {
-                            let skip_end = self.emit_jump(OpCode::Jump, 0);
-                            let null_pc = self.code.len();
-                            if let Some(j) = opt_jmp {
-                                self.patch_jump(j, null_pc, span)?;
-                            }
-                            if let Some(j) = call_opt {
-                                self.patch_jump(j, null_pc, span)?;
-                            }
-                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
-                            let end = self.code.len();
-                            self.patch_jump(skip_end, end, span)?;
-                        }
-                    }
-                    ExprKind::MemberElem {
-                        object,
-                        index,
-                        optional: mem_opt,
-                    } => {
-                        let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
-                        let obj_reg = base;
-                        let callee_reg = base + 1;
-                        self.compile_expr(object, obj_reg, arena, builder)?;
-                        let opt_jmp = if mem_opt {
-                            Some(self.emit_jump(OpCode::JumpIfNullish, obj_reg))
-                        } else {
-                            None
-                        };
-                        let key_reg = self.alloc_temp(span)?;
-                        self.compile_expr(index, key_reg, arena, builder)?;
-                        self.emit(Instruction::abc(
-                            OpCode::GetElem,
-                            callee_reg,
-                            obj_reg,
-                            key_reg,
-                        ));
-                        self.next_reg = callee_reg + 1 + args.len() as u8;
-                        let call_opt = if *optional {
-                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
-                        } else {
-                            None
-                        };
-                        for (i, arg) in args.iter().enumerate() {
-                            if let CallArg::Expr(e) = arg {
-                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
-                            }
-                        }
-                        self.emit(Instruction::abc(
-                            OpCode::CallMethod,
-                            dst,
-                            callee_reg,
-                            args.len() as u8,
-                        ));
-                        if opt_jmp.is_some() || call_opt.is_some() {
-                            let skip_end = self.emit_jump(OpCode::Jump, 0);
-                            let null_pc = self.code.len();
-                            if let Some(j) = opt_jmp {
-                                self.patch_jump(j, null_pc, span)?;
-                            }
-                            if let Some(j) = call_opt {
-                                self.patch_jump(j, null_pc, span)?;
-                            }
-                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
-                            let end = self.code.len();
-                            self.patch_jump(skip_end, end, span)?;
-                        }
-                    }
-                    _ => {
-                        let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
-                        self.compile_expr(*callee, callee_reg, arena, builder)?;
-                        let call_opt = if *optional {
-                            Some(self.emit_jump(OpCode::JumpIfNullish, callee_reg))
-                        } else {
-                            None
-                        };
-                        for (i, arg) in args.iter().enumerate() {
-                            if let CallArg::Expr(e) = arg {
-                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
-                            }
-                        }
-                        self.emit(Instruction::abc(
-                            OpCode::Call,
-                            dst,
-                            callee_reg,
-                            args.len() as u8,
-                        ));
-                        if let Some(j) = call_opt {
-                            let skip_end = self.emit_jump(OpCode::Jump, 0);
-                            let null_pc = self.code.len();
-                            self.patch_jump(j, null_pc, span)?;
-                            self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
-                            let end = self.code.len();
-                            self.patch_jump(skip_end, end, span)?;
-                        }
-                    }
-                }
-                self.next_reg = saved;
+                    self.call_depth -= 1;
+                    Ok(())
+                })();
+                call_result?;
             }
             ExprKind::New { callee, args } => {
-                let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
-                let saved = self.next_reg;
-                if has_spread || args.len() > 240 {
-                    let callee_reg = self.alloc_temp(span)?;
-                    let args_arr = self.alloc_temp(span)?;
-                    self.compile_expr(*callee, callee_reg, arena, builder)?;
-                    self.compile_call_args_array(args, args_arr, span, arena, builder)?;
-                    self.emit(Instruction::abc(
-                        OpCode::ConstructSpread,
-                        dst,
-                        callee_reg,
-                        args_arr,
-                    ));
-                } else {
-                    let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
-                    self.compile_expr(*callee, callee_reg, arena, builder)?;
-                    for (i, arg) in args.iter().enumerate() {
-                        if let CallArg::Expr(e) = arg {
-                            self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
-                        }
+                let new_result = (|| -> Result<(), CompileError> {
+                    let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+                    let saved = self.next_reg;
+                    let nested = self.call_depth > 0;
+                    let block_est = if has_spread || args.len() > 240 {
+                        2
+                    } else {
+                        args.len() + 1
+                    };
+                    if nested || self.next_reg as usize + block_est > 200 {
+                        self.call_depth += 1;
+                        let res = self.compile_spilled_new_iter(
+                            *callee,
+                            args,
+                            SpillTarget::Reg(dst),
+                            span,
+                            arena,
+                            builder,
+                        );
+                        self.call_depth -= 1;
+                        res?;
+                        return Ok(());
                     }
-                    self.emit(Instruction::abc(
-                        OpCode::Construct,
-                        dst,
-                        callee_reg,
-                        args.len() as u8,
-                    ));
-                }
-                self.next_reg = saved;
+                    self.call_depth += 1;
+                    if has_spread || args.len() > 240 {
+                        let callee_reg = self.alloc_temp(span)?;
+                        let args_arr = self.alloc_temp(span)?;
+                        self.compile_expr(*callee, callee_reg, arena, builder)?;
+                        self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+                        self.emit(Instruction::abc(
+                            OpCode::ConstructSpread,
+                            dst,
+                            callee_reg,
+                            args_arr,
+                        ));
+                    } else {
+                        let callee_reg = self.alloc_temp_block((args.len() as u8) + 1, span)?;
+                        self.compile_expr(*callee, callee_reg, arena, builder)?;
+                        for (i, arg) in args.iter().enumerate() {
+                            if let CallArg::Expr(e) = arg {
+                                self.compile_expr(*e, callee_reg + 1 + i as u8, arena, builder)?;
+                            }
+                        }
+                        self.emit(Instruction::abc(
+                            OpCode::Construct,
+                            dst,
+                            callee_reg,
+                            args.len() as u8,
+                        ));
+                    }
+                    self.next_reg = saved;
+                    self.call_depth -= 1;
+                    Ok(())
+                })();
+                new_result?;
             }
             ExprKind::MemberProp {
                 object,
