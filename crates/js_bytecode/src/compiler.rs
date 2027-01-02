@@ -161,6 +161,19 @@ struct FnCompiler {
     depth: usize,
 }
 
+struct ArrayCompileSnapshot {
+    code_len: usize,
+    constants_len: usize,
+    ic_count: u16,
+    handlers_len: usize,
+    nested_len: usize,
+    upvalues_len: usize,
+    protos_len: usize,
+    next_reg: u8,
+    max_regs: u8,
+    captured: Vec<bool>,
+}
+
 enum ResolvedVar {
     Local {
         slot: u16,
@@ -391,6 +404,113 @@ impl FnCompiler {
 
     fn alloc_temp(&mut self, span: Span) -> Result<u8, CompileError> {
         self.alloc_reg(span)
+    }
+
+    fn array_compile_snapshot(&self, builder: &ChunkBuilder) -> ArrayCompileSnapshot {
+        ArrayCompileSnapshot {
+            code_len: self.code.len(),
+            constants_len: self.constants.len(),
+            ic_count: self.ic_count,
+            handlers_len: self.exception_handlers.len(),
+            nested_len: self.nested_protos.len(),
+            upvalues_len: self.upvalues.len(),
+            protos_len: builder.protos.len(),
+            next_reg: self.next_reg,
+            max_regs: self.max_regs,
+            captured: self.locals.iter().map(|local| local.is_captured).collect(),
+        }
+    }
+
+    fn restore_array_compile_snapshot(
+        &mut self,
+        builder: &mut ChunkBuilder,
+        snapshot: ArrayCompileSnapshot,
+    ) {
+        self.code.truncate(snapshot.code_len);
+        self.constants.truncate(snapshot.constants_len);
+        self.ic_count = snapshot.ic_count;
+        self.exception_handlers.truncate(snapshot.handlers_len);
+        self.nested_protos.truncate(snapshot.nested_len);
+        self.upvalues.truncate(snapshot.upvalues_len);
+        builder.protos.truncate(snapshot.protos_len);
+        self.next_reg = snapshot.next_reg;
+        self.max_regs = snapshot.max_regs;
+        for (local, captured) in self.locals.iter_mut().zip(snapshot.captured) {
+            local.is_captured = captured;
+        }
+    }
+
+    fn compile_array_literal_fast(
+        &mut self,
+        elems: &[ArrayElem],
+        dst: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let start_reg = self.alloc_temp_block(elems.len() as u8, span)?;
+        for (i, el) in elems.iter().enumerate() {
+            match el {
+                ArrayElem::Hole => {
+                    self.emit(Instruction::abx(OpCode::LoadTdz, start_reg + i as u8, 0));
+                }
+                ArrayElem::Expr(e) => {
+                    self.compile_expr(*e, start_reg + i as u8, arena, builder)?;
+                }
+                ArrayElem::Spread(_) => unreachable!(),
+            }
+        }
+        self.emit(Instruction::abc(
+            OpCode::NewArray,
+            dst,
+            start_reg,
+            elems.len() as u8,
+        ));
+        Ok(())
+    }
+
+    fn compile_array_literal_slow(
+        &mut self,
+        elems: &[ArrayElem],
+        dst: u8,
+        saved: u8,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let arr_reg = if dst < saved {
+            self.alloc_temp(span)?
+        } else {
+            if dst >= self.next_reg {
+                self.next_reg = dst + 1;
+                if self.next_reg > self.max_regs {
+                    self.max_regs = self.next_reg;
+                }
+            }
+            dst
+        };
+        let tmp = self.alloc_temp(span)?;
+        self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
+        for el in elems {
+            match el {
+                ArrayElem::Hole => {
+                    self.emit(Instruction::abx(OpCode::LoadTdz, tmp, 0));
+                    self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
+                }
+                ArrayElem::Expr(e) => {
+                    self.compile_expr(*e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
+                }
+                ArrayElem::Spread(e) => {
+                    self.compile_expr(*e, tmp, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 0));
+                }
+            }
+        }
+        if arr_reg != dst {
+            self.emit(Instruction::abc(OpCode::Move, dst, arr_reg, 0));
+        }
+        Ok(())
     }
 
     fn alloc_temp_block(&mut self, count: u8, span: Span) -> Result<u8, CompileError> {
@@ -4662,62 +4782,19 @@ impl FnCompiler {
             ExprKind::ArrayLiteral(elems) => {
                 let has_spread = elems.iter().any(|e| matches!(e, ArrayElem::Spread(_)));
                 let saved = self.next_reg;
+                let mut used_fast_path = false;
                 if !has_spread && elems.len() <= 240 {
-                    let start_reg = self.alloc_temp_block(elems.len() as u8, span)?;
-                    for (i, el) in elems.iter().enumerate() {
-                        match el {
-                            ArrayElem::Hole => {
-                                self.emit(Instruction::abx(
-                                    OpCode::LoadTdz,
-                                    start_reg + i as u8,
-                                    0,
-                                ));
-                            }
-                            ArrayElem::Expr(e) => {
-                                self.compile_expr(*e, start_reg + i as u8, arena, builder)?;
-                            }
-                            ArrayElem::Spread(_) => unreachable!(),
+                    let snapshot = self.array_compile_snapshot(builder);
+                    match self.compile_array_literal_fast(elems, dst, arena, builder, span) {
+                        Ok(()) => used_fast_path = true,
+                        Err(err) if err.message.contains("register limit") => {
+                            self.restore_array_compile_snapshot(builder, snapshot);
                         }
+                        Err(err) => return Err(err),
                     }
-                    self.emit(Instruction::abc(
-                        OpCode::NewArray,
-                        dst,
-                        start_reg,
-                        elems.len() as u8,
-                    ));
-                } else {
-                    let arr_reg = if dst < saved {
-                        self.alloc_temp(span)?
-                    } else {
-                        if dst >= self.next_reg {
-                            self.next_reg = dst + 1;
-                            if self.next_reg > self.max_regs {
-                                self.max_regs = self.next_reg;
-                            }
-                        }
-                        dst
-                    };
-                    let tmp = self.alloc_temp(span)?;
-                    self.emit(Instruction::abc(OpCode::NewArray, arr_reg, 0, 0));
-                    for el in elems {
-                        match el {
-                            ArrayElem::Hole => {
-                                self.emit(Instruction::abx(OpCode::LoadTdz, tmp, 0));
-                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
-                            }
-                            ArrayElem::Expr(e) => {
-                                self.compile_expr(*e, tmp, arena, builder)?;
-                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 1));
-                            }
-                            ArrayElem::Spread(e) => {
-                                self.compile_expr(*e, tmp, arena, builder)?;
-                                self.emit(Instruction::abc(OpCode::SpreadPush, arr_reg, tmp, 0));
-                            }
-                        }
-                    }
-                    if arr_reg != dst {
-                        self.emit(Instruction::abc(OpCode::Move, dst, arr_reg, 0));
-                    }
+                }
+                if !used_fast_path {
+                    self.compile_array_literal_slow(elems, dst, saved, arena, builder, span)?;
                 }
                 self.next_reg = saved;
             }
