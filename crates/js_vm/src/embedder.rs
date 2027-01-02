@@ -82,6 +82,29 @@ pub trait HostHooks {
     fn resolve_module(&mut self, _referrer: &str, _specifier: &str) -> Option<String> {
         None
     }
+
+    /// UTF-16-aware module loader hook. The default implementation converts
+    /// `referrer` and `specifier` lossily and delegates to [`Self::load_module`],
+    /// preserving compatibility with existing hosts. Hosts that need exact lone
+    /// surrogates in module specifiers can override this method.
+    fn load_module_utf16(
+        &mut self,
+        referrer: &[u16],
+        specifier: &[u16],
+    ) -> Result<(String, String), String> {
+        let referrer = String::from_utf16_lossy(referrer);
+        let specifier = String::from_utf16_lossy(specifier);
+        self.load_module(&referrer, &specifier)
+    }
+
+    /// UTF-16-aware module resolver hook. The default implementation converts
+    /// `referrer` and `specifier` lossily and delegates to
+    /// [`Self::resolve_module`].
+    fn resolve_module_utf16(&mut self, referrer: &[u16], specifier: &[u16]) -> Option<String> {
+        let referrer = String::from_utf16_lossy(referrer);
+        let specifier = String::from_utf16_lossy(specifier);
+        self.resolve_module(&referrer, &specifier)
+    }
     fn check_interrupt(&mut self) -> bool {
         false
     }

@@ -2196,6 +2196,13 @@ impl Runtime {
         result
     }
 
+    pub(crate) fn atom_utf16_units(&self, atom: AtomId) -> Vec<u16> {
+        self.atoms
+            .utf16_units(atom)
+            .map(|units| units.to_vec())
+            .unwrap_or_else(|| self.atoms.get(atom).encode_utf16().collect())
+    }
+
     pub fn value_to_prop_key(&mut self, val: JsValue) -> PropKey {
         if let Some(sym) = val.as_symbol() {
             PropKey::Symbol(sym)
@@ -2317,7 +2324,15 @@ impl Runtime {
         if !self.is_realm_alive(realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
-        match self.prepare_module(realm, referrer, specifier, source_override, dump_bc)? {
+        let referrer_units: Vec<u16> = referrer.encode_utf16().collect();
+        let specifier_units: Vec<u16> = specifier.encode_utf16().collect();
+        match self.prepare_module(
+            realm,
+            &referrer_units,
+            &specifier_units,
+            source_override,
+            dump_bc,
+        )? {
             ModuleResolution::Cached(namespace) => {
                 if let Some(reason) = self.module_rejection_reason(realm, namespace) {
                     return Err(VmError::Throw(reason));
@@ -2331,8 +2346,8 @@ impl Runtime {
     fn prepare_module(
         &mut self,
         realm: RealmId,
-        referrer: &str,
-        specifier: &str,
+        referrer_units: &[u16],
+        specifier_units: &[u16],
         source_override: Option<&str>,
         dump_bc: bool,
     ) -> Result<ModuleResolution, VmError> {
@@ -2340,16 +2355,19 @@ impl Runtime {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
         let (canonical_id, source) = if let Some(s) = source_override {
-            (specifier.to_string(), s.to_string())
+            (String::from_utf16_lossy(specifier_units), s.to_string())
         } else {
-            if let Some(resolved) = self.hooks.resolve_module(referrer, specifier) {
+            if let Some(resolved) = self
+                .hooks
+                .resolve_module_utf16(referrer_units, specifier_units)
+            {
                 if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&resolved) {
                     return Ok(ModuleResolution::Cached(cached));
                 }
             }
             let loaded = self
                 .hooks
-                .load_module(referrer, specifier)
+                .load_module_utf16(referrer_units, specifier_units)
                 .map_err(VmError::RuntimeError)?;
             if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&loaded.0) {
                 return Ok(ModuleResolution::Cached(cached));
@@ -7118,7 +7136,6 @@ impl Runtime {
                 OpCode::ImportAsync => {
                     try_vm!(realm, self.gc_safepoint());
                     let spec_val = self.regs[reg_base + inst.b() as usize];
-                    let spec = self.format_value(spec_val);
                     let promise_obj = alloc_promise(self, realm);
                     let p_val = JsValue::from_object(promise_obj);
                     let promise_root = self.push_root(p_val);
@@ -7127,18 +7144,34 @@ impl Runtime {
                         .last()
                         .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
+                    let referrer_units: Vec<u16> = referrer.encode_utf16().collect();
                     let outcome = (|| -> Result<(), VmError> {
-                        let resolution =
-                            match self.prepare_module(realm, &referrer, &spec, None, false) {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    let reason = self.vm_error_to_thrown(realm, e)?;
-                                    let reason_root = self.push_root(reason);
-                                    reject_promise(self, promise_obj, reason);
-                                    self.pop_roots(reason_root);
-                                    return Ok(());
-                                }
-                            };
+                        let spec_units = match self.value_to_js_string_units(realm, spec_val) {
+                            Ok(units) => units,
+                            Err(e) => {
+                                let reason = self.vm_error_to_thrown(realm, e)?;
+                                let reason_root = self.push_root(reason);
+                                reject_promise(self, promise_obj, reason);
+                                self.pop_roots(reason_root);
+                                return Ok(());
+                            }
+                        };
+                        let resolution = match self.prepare_module(
+                            realm,
+                            &referrer_units,
+                            &spec_units,
+                            None,
+                            false,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                let reason = self.vm_error_to_thrown(realm, e)?;
+                                let reason_root = self.push_root(reason);
+                                reject_promise(self, promise_obj, reason);
+                                self.pop_roots(reason_root);
+                                return Ok(());
+                            }
+                        };
                         let ns_obj = match resolution {
                             ModuleResolution::Cached(ns) => ns,
                             ModuleResolution::Fresh(prepared) => {
@@ -7235,16 +7268,17 @@ impl Runtime {
                     else {
                         unreachable!("ImportModule expects atom constant");
                     };
-                    let spec = self.atoms.get(spec_atom).to_string();
+                    let spec_units = self.atom_utf16_units(spec_atom);
                     let referrer = self
                         .module_stack
                         .last()
                         .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
+                    let referrer_units: Vec<u16> = referrer.encode_utf16().collect();
                     let current_ns = self.module_stack.last().map(|(_, ns, _)| *ns);
                     let resolution = try_vm!(
                         realm,
-                        self.prepare_module(realm, &referrer, &spec, None, false)
+                        self.prepare_module(realm, &referrer_units, &spec_units, None, false)
                     );
                     let dep_ns = match &resolution {
                         ModuleResolution::Cached(ns) => *ns,
@@ -9624,28 +9658,30 @@ fn numeric_mul(rt: &Runtime, lhs: JsValue, rhs: JsValue) -> JsValue {
 
 fn native_import_meta_resolve(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     this_val: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let spec = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_default();
-    let referrer = this_val
+    let spec_units = match args.first() {
+        Some(&v) => rt.value_to_js_string_units(realm, v)?,
+        None => Vec::new(),
+    };
+    let referrer_units = this_val
         .as_object()
         .map(|obj| {
             let url_atom = rt.atoms.intern("url");
             let v = rt.heap.get_property(obj, url_atom);
             if v.is_string() {
-                rt.format_value(v)
+                crate::string::js_string_utf16(rt, v).unwrap_or_default()
             } else {
-                String::new()
+                Vec::new()
             }
         })
         .unwrap_or_default();
-    let resolved = rt.hooks.resolve_module(&referrer, &spec).unwrap_or(spec);
-    Ok(rt.alloc_string_value(&resolved))
+    if let Some(resolved) = rt.hooks.resolve_module_utf16(&referrer_units, &spec_units) {
+        return Ok(rt.alloc_string_value(&resolved));
+    }
+    Ok(crate::string::alloc_js_string_utf16(rt, &spec_units))
 }
 
 #[cfg(test)]
