@@ -115,6 +115,25 @@ struct Local {
     is_cell: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstantKey {
+    Int(i32),
+    Float(u64),
+    Atom(AtomId),
+    BigInt(AtomId),
+}
+
+impl ConstantKey {
+    fn from_constant(c: Constant) -> Self {
+        match c {
+            Constant::Int(v) => Self::Int(v),
+            Constant::Float(v) => Self::Float(v.to_bits()),
+            Constant::Atom(v) => Self::Atom(v),
+            Constant::BigInt(v) => Self::BigInt(v),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum WithSource {
     Local(u16),
@@ -180,7 +199,12 @@ struct FnCompiler {
     pending_labels: Vec<AtomId>,
     code: Vec<Instruction>,
     constants: Vec<Constant>,
+    constant_indices: HashMap<ConstantKey, u16>,
     locals: Vec<Local>,
+    /// Indices into `locals` for each active name, in declaration order.
+    local_names: HashMap<AtomId, Vec<usize>>,
+    /// Active local index by slot, for O(1) slot metadata lookups.
+    local_slots: HashMap<u16, usize>,
     upvalues: Vec<UpvalueDesc>,
     upvalue_with_levels: Vec<usize>,
     /// Active with environments in lexical scope order, outermost first.
@@ -445,7 +469,10 @@ impl FnCompiler {
             pending_labels: Vec::new(),
             code: Vec::new(),
             constants: Vec::new(),
+            constant_indices: HashMap::new(),
             locals: Vec::new(),
+            local_names: HashMap::new(),
+            local_slots: HashMap::new(),
             upvalues: Vec::new(),
             upvalue_with_levels: Vec::new(),
             with_scopes: Vec::new(),
@@ -517,6 +544,8 @@ impl FnCompiler {
     ) {
         self.code.truncate(snapshot.code_len);
         self.constants.truncate(snapshot.constants_len);
+        self.constant_indices
+            .retain(|_, idx| usize::from(*idx) < snapshot.constants_len);
         self.ic_count = snapshot.ic_count;
         self.exception_handlers.truncate(snapshot.handlers_len);
         self.nested_protos.truncate(snapshot.nested_len);
@@ -656,23 +685,16 @@ impl FnCompiler {
     }
 
     fn add_const(&mut self, c: Constant, span: Span) -> Result<u16, CompileError> {
-        for (i, existing) in self.constants.iter().enumerate() {
-            let matched = match (existing, c) {
-                (Constant::Int(a), Constant::Int(b)) => *a == b,
-                (Constant::Float(a), Constant::Float(b)) => a.to_bits() == b.to_bits(),
-                (Constant::Atom(a), Constant::Atom(b)) => *a == b,
-                (Constant::BigInt(a), Constant::BigInt(b)) => *a == b,
-                _ => false,
-            };
-            if matched {
-                return Ok(i as u16);
-            }
+        let key = ConstantKey::from_constant(c);
+        if let Some(&idx) = self.constant_indices.get(&key) {
+            return Ok(idx);
         }
         let idx = u16::try_from(self.constants.len()).map_err(|_| CompileError {
             message: "constant pool exceeded u16::MAX".into(),
             span,
         })?;
         self.constants.push(c);
+        self.constant_indices.insert(key, idx);
         Ok(idx)
     }
 
@@ -847,11 +869,7 @@ impl FnCompiler {
     }
 
     fn local_slot_is_cell(&self, slot: u16) -> bool {
-        self.locals
-            .iter()
-            .rev()
-            .find(|l| l.slot == slot)
-            .is_some_and(|l| l.is_cell)
+        self.local_by_slot(slot).is_some_and(|l| l.is_cell)
     }
 
     fn emit_store_resolved(
@@ -1411,6 +1429,29 @@ impl FnCompiler {
         Ok(())
     }
 
+    fn push_local(&mut self, local: Local) {
+        let idx = self.locals.len();
+        debug_assert!(!self.local_slots.contains_key(&local.slot));
+        self.local_slots.insert(local.slot, idx);
+        self.local_names.entry(local.name).or_default().push(idx);
+        self.locals.push(local);
+    }
+
+    fn pop_local(&mut self) -> Option<Local> {
+        let local = self.locals.pop()?;
+        let idx = self.locals.len();
+        debug_assert_eq!(self.local_slots.get(&local.slot), Some(&idx));
+        self.local_slots.remove(&local.slot);
+        if let Some(indices) = self.local_names.get_mut(&local.name) {
+            debug_assert_eq!(indices.last(), Some(&idx));
+            indices.pop();
+            if indices.is_empty() {
+                self.local_names.remove(&local.name);
+            }
+        }
+        Some(local)
+    }
+
     fn end_scope(&mut self) {
         let depth = self.scope_depth;
         let mut first_captured: Option<u16> = None;
@@ -1428,7 +1469,7 @@ impl FnCompiler {
             self.emit(Instruction::abx(OpCode::CloseUpvalues, 0, first_slot));
         }
         for _ in 0..pop_count {
-            let local = self.locals.pop().unwrap();
+            let local = self.pop_local().unwrap();
             if let Ok(r) = u8::try_from(local.slot) {
                 if r + 1 == self.next_reg {
                     self.next_reg = r;
@@ -1462,16 +1503,19 @@ impl FnCompiler {
         span: Span,
     ) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
-        for local in self.locals.iter().rev() {
-            if local.scope_depth < depth {
-                break;
-            }
-            if local.name == name && !local.is_function_name {
-                return Ok(local.slot);
+        if let Some(indices) = self.local_names.get(&name) {
+            for &idx in indices.iter().rev() {
+                let local = &self.locals[idx];
+                if local.scope_depth < depth {
+                    break;
+                }
+                if !local.is_function_name {
+                    return Ok(local.slot);
+                }
             }
         }
         let slot = self.alloc_local_slot(span)?;
-        self.locals.push(Local {
+        self.push_local(Local {
             name,
             slot,
             scope_depth: depth,
@@ -1486,17 +1530,20 @@ impl FnCompiler {
 
     fn declare_param_tdz_local(&mut self, name: AtomId, span: Span) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
-        for local in self.locals.iter().rev() {
-            if local.scope_depth < depth {
-                break;
-            }
-            if local.name == name && !local.is_function_name {
-                return Ok(local.slot);
+        if let Some(indices) = self.local_names.get(&name) {
+            for &idx in indices.iter().rev() {
+                let local = &self.locals[idx];
+                if local.scope_depth < depth {
+                    break;
+                }
+                if !local.is_function_name {
+                    return Ok(local.slot);
+                }
             }
         }
         let slot = self.alloc_local_slot(span)?;
         let is_cell = self.binding_is_cell();
-        self.locals.push(Local {
+        self.push_local(Local {
             name,
             slot,
             scope_depth: depth,
@@ -1535,23 +1582,23 @@ impl FnCompiler {
         span: Span,
     ) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
-        for local in self.locals.iter().rev() {
-            if local.scope_depth < depth {
-                break;
-            }
-            if local.name == name
-                && !local.is_function_name
-                && self.arguments_slot != Some(local.slot)
-            {
-                return Err(CompileError {
-                    message: "duplicate lexical declaration in same scope".into(),
-                    span,
-                });
+        if let Some(indices) = self.local_names.get(&name) {
+            for &idx in indices.iter().rev() {
+                let local = &self.locals[idx];
+                if local.scope_depth < depth {
+                    break;
+                }
+                if !local.is_function_name && self.arguments_slot != Some(local.slot) {
+                    return Err(CompileError {
+                        message: "duplicate lexical declaration in same scope".into(),
+                        span,
+                    });
+                }
             }
         }
         let slot = self.alloc_local_slot(span)?;
         let is_cell = self.binding_is_cell();
-        self.locals.push(Local {
+        self.push_local(Local {
             name,
             slot,
             scope_depth: depth,
@@ -1570,28 +1617,14 @@ impl FnCompiler {
     }
 
     fn lookup_local_in_self(&self, name: AtomId) -> Option<(usize, u16, bool, bool)> {
-        for (i, local) in self.locals.iter().enumerate().rev() {
-            if local.name == name {
-                return Some((i, local.slot, local.is_const, local.is_cell));
-            }
-        }
-        None
+        let &i = self.local_names.get(&name)?.last()?;
+        let local = &self.locals[i];
+        Some((i, local.slot, local.is_const, local.is_cell))
     }
 
-    fn local_slot_is_function_name(&self, slot: u16) -> bool {
-        self.locals
-            .iter()
-            .rev()
-            .find(|l| l.slot == slot)
-            .is_some_and(|l| l.is_function_name)
-    }
-
-    fn local_slot_with_level(&self, slot: u16) -> usize {
-        self.locals
-            .iter()
-            .rev()
-            .find(|l| l.slot == slot)
-            .map_or(0, |l| l.with_level)
+    fn local_by_slot(&self, slot: u16) -> Option<&Local> {
+        let &idx = self.local_slots.get(&slot)?;
+        self.locals.get(idx)
     }
 
     fn add_upvalue(
@@ -1689,12 +1722,12 @@ impl FnCompiler {
     }
 
     fn resolve_var(&mut self, name: AtomId, span: Span) -> Result<ResolvedVar, CompileError> {
-        if let Some((_, slot, is_const, is_cell)) = self.lookup_local_in_self(name) {
+        if let Some((local_idx, slot, is_const, is_cell)) = self.lookup_local_in_self(name) {
+            let is_function_name = self.locals[local_idx].is_function_name;
+            let with_level = self.locals[local_idx].with_level;
             if name == AtomId::ARGUMENTS && self.arguments_slot == Some(slot) {
                 self.arguments_used = true;
             }
-            let is_function_name = self.local_slot_is_function_name(slot);
-            let with_level = self.local_slot_with_level(slot);
             return Ok(ResolvedVar::Local {
                 slot,
                 is_const,
@@ -3090,7 +3123,7 @@ impl FnCompiler {
         if is_named_expression {
             if let Some(name) = data.name {
                 let slot = child.alloc_local_slot(data.span)?;
-                child.locals.push(Local {
+                child.push_local(Local {
                     name,
                     slot,
                     scope_depth: 0,
@@ -3112,7 +3145,7 @@ impl FnCompiler {
         }
         if !data.is_arrow {
             let slot = child.alloc_local_slot(data.span)?;
-            child.locals.push(Local {
+            child.push_local(Local {
                 name: AtomId::ARGUMENTS,
                 slot,
                 scope_depth: 0,
@@ -4125,7 +4158,7 @@ impl FnCompiler {
                 }
                 self.begin_scope();
                 let slot = self.alloc_local_slot(stmt.span)?;
-                self.locals.push(Local {
+                self.push_local(Local {
                     name: AtomId::EMPTY,
                     slot,
                     scope_depth: self.scope_depth,
