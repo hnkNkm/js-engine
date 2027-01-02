@@ -9,10 +9,17 @@ use crate::value::JsValue;
 use crate::vm::Runtime;
 
 fn string_units(rt: &Runtime, val: JsValue) -> Vec<u16> {
-    match js_string_utf16(rt, val) {
-        Some(units) => units,
-        None => rt.format_value(val).encode_utf16().collect(),
+    if let Some(units) = js_string_utf16(rt, val) {
+        return units;
     }
+    if let Some(obj_id) = val.as_object() {
+        if let Some(string_val) = rt.string_wrapper_value(obj_id) {
+            if let Some(units) = js_string_utf16(rt, string_val) {
+                return units;
+            }
+        }
+    }
+    rt.format_value(val).encode_utf16().collect()
 }
 
 fn ensure_string_output(rt: &mut Runtime, byte_len: usize, message: &str) -> Result<(), VmError> {
@@ -440,6 +447,11 @@ fn proto_to_string(
 ) -> Result<JsValue, VmError> {
     if this.is_string() {
         return Ok(this);
+    }
+    if let Some(obj_id) = this.as_object() {
+        if let Some(string_val) = rt.string_wrapper_value(obj_id) {
+            return Ok(string_val);
+        }
     }
     let s = rt.format_value(this);
     Ok(rt.alloc_string_value(&s))

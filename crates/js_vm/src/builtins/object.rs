@@ -134,8 +134,11 @@ fn proto_to_string(
         let tag_key = PropKey::Symbol(crate::arena::SymbolId::TO_STRING_TAG);
         let tag_val = rt.get_object_prop_with_getter(realm, obj_id, tag_key)?;
         if tag_val.is_string() {
-            let s = rt.format_value(tag_val);
-            return Ok(rt.alloc_string_value(&format!("[object {s}]")));
+            let units = crate::string::js_string_utf16(rt, tag_val).unwrap_or_default();
+            let mut out: Vec<u16> = "[object ".encode_utf16().collect();
+            out.extend_from_slice(&units);
+            out.push(u16::from(b']'));
+            return Ok(crate::string::alloc_js_string_utf16(rt, &out));
         }
         if rt.string_wrapper_value(obj_id).is_some() {
             return Ok(rt.alloc_string_value("[object String]"));
@@ -281,6 +284,9 @@ fn proto_to_locale_string(
         None
     };
     let Some(obj_id) = target else {
+        if this.is_string() {
+            return Ok(this);
+        }
         return Ok(rt.alloc_string_value(&rt.format_value(this)));
     };
     let root = rt.push_root(this);

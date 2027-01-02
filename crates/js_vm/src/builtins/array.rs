@@ -176,9 +176,10 @@ fn static_from(
         }
         elems
     } else if src.is_string() {
-        let s = rt.format_value(src);
+        let units = crate::string::js_string_utf16(rt, src).unwrap_or_default();
         let mut out = Vec::new();
-        for ch in s.chars() {
+        let mut i = 0usize;
+        while i < units.len() {
             if let Err(err) = rt.alloc_work_step(&mut work) {
                 rt.pop_roots(root_start);
                 return Err(err);
@@ -190,11 +191,11 @@ fn static_from(
                     return Err(err);
                 }
             }
-            let mut buf = [0u8; 4];
-            let part = ch.encode_utf8(&mut buf);
-            let v = rt.alloc_string_value(part);
+            let width = crate::string::next_utf16_code_point_width(&units, i);
+            let v = crate::string::alloc_js_string_utf16(rt, &units[i..i + width]);
             rt.push_root(v);
             out.push(v);
+            i += width;
         }
         out
     } else {

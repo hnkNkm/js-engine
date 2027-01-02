@@ -1757,16 +1757,16 @@ pub(crate) fn own_property_keys(
             return res;
         }
         if rt.is_module_namespace(realm, obj_id) {
-            let mut names: Vec<String> = rt
+            let mut names: Vec<Vec<u16>> = rt
                 .heap
                 .own_all_atoms(obj_id)
                 .into_iter()
-                .map(|atom| rt.atoms.get(atom).to_string())
-                .filter(|name| !name.starts_with('\0'))
+                .map(|atom| rt.atom_utf16_units(atom))
+                .filter(|units| units.first() != Some(&0))
                 .collect();
-            names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            names.sort();
             for name in names {
-                let k = rt.alloc_string_value(&name);
+                let k = crate::string::alloc_js_string_utf16(rt, &name);
                 rt.push_root(k);
                 keys.push(k);
             }
@@ -1777,11 +1777,12 @@ pub(crate) fn own_property_keys(
             }
             let atoms = rt.heap.own_all_atoms(obj_id);
             for a in atoms {
-                let name = rt.atoms.get(a).to_string();
-                if name.starts_with('\0') {
+                let units = rt.atom_utf16_units(a);
+                if units.first() == Some(&0) {
                     continue;
                 }
                 if let Some(s) = string_val {
+                    let name = String::from_utf16_lossy(&units);
                     if name == "length"
                         || crate::heap::parse_canonical_index(&name)
                             .is_some_and(|idx| idx < rt.string_len_utf16(s))
@@ -1789,7 +1790,7 @@ pub(crate) fn own_property_keys(
                         continue;
                     }
                 }
-                let k = rt.alloc_string_value(&name);
+                let k = crate::string::alloc_js_string_utf16(rt, &units);
                 rt.push_root(k);
                 keys.push(k);
             }
@@ -1812,14 +1813,15 @@ pub(crate) fn own_property_keys(
         if let Some(p) = rt.heap.arrays.get(arr_id.0).props {
             let atoms = rt.heap.own_all_atoms(p);
             for a in atoms {
-                let name = rt.atoms.get(a).to_string();
-                if name.starts_with('\0') {
+                let units = rt.atom_utf16_units(a);
+                if units.first() == Some(&0) {
                     continue;
                 }
+                let name = String::from_utf16_lossy(&units);
                 if name == "length" || crate::heap::parse_canonical_index(&name).is_some() {
                     continue;
                 }
-                let k = rt.alloc_string_value(&name);
+                let k = crate::string::alloc_js_string_utf16(rt, &units);
                 rt.push_root(k);
                 keys.push(k);
             }
@@ -1868,14 +1870,14 @@ pub(crate) fn own_property_keys(
         if let Some(p) = backing {
             let atoms = rt.heap.own_all_atoms(p);
             for a in atoms {
-                let name = rt.atoms.get(a).to_string();
-                if name.starts_with('\0') {
+                let units = rt.atom_utf16_units(a);
+                if units.first() == Some(&0) {
                     continue;
                 }
-                if has_own_proto && name == "prototype" {
+                if has_own_proto && units == "prototype".encode_utf16().collect::<Vec<u16>>() {
                     continue;
                 }
-                let k = rt.alloc_string_value(&name);
+                let k = crate::string::alloc_js_string_utf16(rt, &units);
                 rt.push_root(k);
                 keys.push(k);
             }
@@ -1909,11 +1911,11 @@ pub(crate) fn own_property_keys(
             if let Some(p) = backing {
                 let atoms = rt.heap.own_all_atoms(p);
                 for a in atoms {
-                    if rt.atoms.get(a).starts_with('\0') {
+                    let units = rt.atom_utf16_units(a);
+                    if units.first() == Some(&0) {
                         continue;
                     }
-                    let s = rt.atoms.get(a).to_string();
-                    let k = rt.alloc_string_value(&s);
+                    let k = crate::string::alloc_js_string_utf16(rt, &units);
                     rt.push_root(k);
                     keys.push(k);
                 }

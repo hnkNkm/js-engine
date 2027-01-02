@@ -110,6 +110,22 @@ pub fn js_string_utf16(rt: &Runtime, val: JsValue) -> Option<Vec<u16>> {
     None
 }
 
+/// Returns the UTF-16 width (1 or 2 code units) of the code point starting at
+/// `idx`, preserving lone surrogates as width 1.
+pub fn next_utf16_code_point_width(units: &[u16], idx: usize) -> usize {
+    let Some(&unit) = units.get(idx) else {
+        return 1;
+    };
+    if (0xD800..=0xDBFF).contains(&unit) {
+        if let Some(&low) = units.get(idx + 1) {
+            if (0xDC00..=0xDFFF).contains(&low) {
+                return 2;
+            }
+        }
+    }
+    1
+}
+
 /// Allocates a JS string value from exact UTF-16 code units, preserving lone
 /// surrogates.
 pub fn alloc_js_string_utf16(rt: &mut Runtime, units: &[u16]) -> JsValue {

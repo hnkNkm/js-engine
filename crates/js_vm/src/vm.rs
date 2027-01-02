@@ -675,12 +675,45 @@ impl Runtime {
         self.heap.set_own_property(obj, atom, val);
     }
 
+    /// Reads a JS string value as exact UTF-16 code units, preserving lone
+    /// surrogates.
+    pub fn read_string_units(&self, val: JsValue) -> Option<Vec<u16>> {
+        crate::string::js_string_utf16(self, val)
+    }
+
+    /// Returns a UTF-8 display string for a JS string value. This is lossy for
+    /// lone surrogates; use [`Runtime::read_string_units`] for exact access.
     pub fn read_string_value(&self, val: JsValue) -> Option<String> {
+        self.read_string_units(val)
+            .map(|units| String::from_utf16_lossy(&units))
+    }
+
+    /// Converts `val` to a JS string value using exact UTF-16 units whenever
+    /// the conversion produces a string (including custom `toString` /
+    /// `Symbol.toPrimitive` results).
+    pub(crate) fn value_to_js_string(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+    ) -> Result<JsValue, VmError> {
         if val.is_string() {
-            Some(self.format_value(val))
-        } else {
-            None
+            return Ok(val);
         }
+        if val.is_object() {
+            let prim = self.to_primitive(realm, val, "string")?;
+            return self.value_to_js_string(realm, prim);
+        }
+        let s = self.format_value(val);
+        Ok(self.alloc_string_value(&s))
+    }
+
+    pub(crate) fn value_to_js_string_units(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+    ) -> Result<Vec<u16>, VmError> {
+        let string_val = self.value_to_js_string(realm, val)?;
+        Ok(crate::string::js_string_utf16(self, string_val).unwrap_or_default())
     }
 
     pub fn read_array_values(&self, val: JsValue) -> Option<Vec<JsValue>> {
@@ -2169,6 +2202,25 @@ impl Runtime {
         } else if val.is_string() {
             let units = crate::string::js_string_utf16(self, val).unwrap_or_default();
             PropKey::Atom(self.atoms.intern_utf16(&units))
+        } else if val.is_object() {
+            let realm = self.default_realm();
+            match self.to_primitive(realm, val, "string") {
+                Ok(prim) => {
+                    if let Some(sym) = prim.as_symbol() {
+                        PropKey::Symbol(sym)
+                    } else if prim.is_string() {
+                        let units = crate::string::js_string_utf16(self, prim).unwrap_or_default();
+                        PropKey::Atom(self.atoms.intern_utf16(&units))
+                    } else {
+                        let s = self.format_value(prim);
+                        PropKey::Atom(self.atoms.intern(&s))
+                    }
+                }
+                Err(_) => {
+                    let s = self.format_value(val);
+                    PropKey::Atom(self.atoms.intern(&s))
+                }
+            }
         } else {
             let s = self.format_value(val);
             PropKey::Atom(self.atoms.intern(&s))
@@ -5689,7 +5741,7 @@ impl Runtime {
                             ))
                         );
                     } else {
-                        self.regs[reg_base + a] = numeric_sub(lhs, rhs);
+                        self.regs[reg_base + a] = numeric_sub(self, lhs, rhs);
                     }
                 }
                 OpCode::Mul => {
@@ -5712,7 +5764,7 @@ impl Runtime {
                             ))
                         );
                     } else {
-                        self.regs[reg_base + a] = numeric_mul(lhs, rhs);
+                        self.regs[reg_base + a] = numeric_mul(self, lhs, rhs);
                     }
                 }
                 OpCode::Div => {
@@ -6491,12 +6543,18 @@ impl Runtime {
                             }
                             self.heap.arrays.get_mut(arr_id.0).extend_present(&cloned);
                         } else if item.is_string() {
-                            let s = self.format_value(item);
-                            for ch in s.chars() {
-                                let mut buf = [0u8; 4];
-                                let v = self.alloc_string_value(ch.encode_utf8(&mut buf));
+                            let units =
+                                crate::string::js_string_utf16(self, item).unwrap_or_default();
+                            let mut i = 0usize;
+                            while i < units.len() {
+                                let width = crate::string::next_utf16_code_point_width(&units, i);
+                                let v = crate::string::alloc_js_string_utf16(
+                                    self,
+                                    &units[i..i + width],
+                                );
                                 self.heap.write_barrier(v);
                                 self.heap.arrays.get_mut(arr_id.0).push_present(v);
+                                i += width;
                             }
                         } else {
                             let iter = try_vm!(realm, self.create_iterator(realm, item));
@@ -8241,11 +8299,9 @@ impl Runtime {
         if obj_val.is_string() {
             if let Some(idx) = key_val.as_int32() {
                 if idx >= 0 {
-                    let s = self.format_value(obj_val);
-                    let units: Vec<u16> = s.encode_utf16().collect();
+                    let units = crate::string::js_string_utf16(self, obj_val).unwrap_or_default();
                     if let Some(&u) = units.get(idx as usize) {
-                        let ch = String::from_utf16_lossy(&[u]);
-                        return Ok(self.alloc_string_value(&ch));
+                        return Ok(crate::string::alloc_js_string_utf16(self, &[u]));
                     }
                 }
                 return Ok(JsValue::UNDEFINED);
@@ -9305,6 +9361,9 @@ impl Runtime {
         None
     }
 
+    /// Returns a human-readable display/error string. String values are
+    /// converted lossily for lone surrogates; JS-semantic string operations
+    /// should use exact UTF-16 helpers instead.
     pub fn format_value(&self, v: JsValue) -> String {
         if v.is_undefined() {
             "undefined".into()
@@ -9537,7 +9596,7 @@ fn to_int32(rt: &Runtime, v: JsValue) -> i32 {
 }
 
 #[inline]
-fn numeric_sub(lhs: JsValue, rhs: JsValue) -> JsValue {
+fn numeric_sub(rt: &Runtime, lhs: JsValue, rhs: JsValue) -> JsValue {
     if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
         let diff = (x as i64) - (y as i64);
         if let Ok(i) = i32::try_from(diff) {
@@ -9545,11 +9604,11 @@ fn numeric_sub(lhs: JsValue, rhs: JsValue) -> JsValue {
         }
         return JsValue::from_f64(diff as f64);
     }
-    JsValue::from_number(lhs.to_number_lossy() - rhs.to_number_lossy())
+    JsValue::from_number(to_number_strict(rt, lhs) - to_number_strict(rt, rhs))
 }
 
 #[inline]
-fn numeric_mul(lhs: JsValue, rhs: JsValue) -> JsValue {
+fn numeric_mul(rt: &Runtime, lhs: JsValue, rhs: JsValue) -> JsValue {
     if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
         let prod = (x as i64) * (y as i64);
         if let Ok(i) = i32::try_from(prod) {
@@ -9560,7 +9619,7 @@ fn numeric_mul(lhs: JsValue, rhs: JsValue) -> JsValue {
         }
         return JsValue::from_f64(prod as f64);
     }
-    JsValue::from_number(lhs.to_number_lossy() * rhs.to_number_lossy())
+    JsValue::from_number(to_number_strict(rt, lhs) * to_number_strict(rt, rhs))
 }
 
 fn native_import_meta_resolve(

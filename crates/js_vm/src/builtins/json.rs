@@ -33,10 +33,42 @@ fn json_parse(
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let src = args
-        .first()
-        .map(|&v| rt.format_value(v))
-        .unwrap_or_else(|| "undefined".into());
+    let input_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let src = if input_val.is_string() {
+        // Replace lone surrogates in the raw input with JSON `\uXXXX` escapes
+        // so the byte-oriented parser can preserve exact UTF-16 code units.
+        let units = js_string_utf16(rt, input_val).unwrap_or_default();
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..=0xDBFF).contains(&u) {
+                if let Some(&low) = units.get(i + 1) {
+                    if (0xDC00..=0xDFFF).contains(&low) {
+                        let cp = 0x10000 + (((u - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(&format!("\\u{u:04X}"));
+                i += 1;
+            } else if (0xDC00..=0xDFFF).contains(&u) {
+                out.push_str(&format!("\\u{u:04X}"));
+                i += 1;
+            } else {
+                if let Some(ch) = char::from_u32(u as u32) {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+        }
+        out
+    } else {
+        rt.format_value(input_val)
+    };
     let mut parser = JsonParser {
         bytes: src.as_bytes(),
         src: &src,

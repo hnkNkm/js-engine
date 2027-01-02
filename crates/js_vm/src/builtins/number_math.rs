@@ -148,17 +148,59 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, AtomId::MATH, JsValue::from_object(math_obj));
 }
 
+fn parse_radix_uint(s: &str, radix: u32) -> f64 {
+    if s.is_empty() {
+        return f64::NAN;
+    }
+    let mut acc = 0.0f64;
+    for ch in s.chars() {
+        let Some(d) = ch.to_digit(radix) else {
+            return f64::NAN;
+        };
+        acc = acc * f64::from(radix) + f64::from(d);
+    }
+    acc
+}
+
+fn parse_js_numeric_string(t: &str) -> f64 {
+    if t.is_empty() {
+        return 0.0;
+    }
+    match t {
+        "Infinity" | "+Infinity" => return f64::INFINITY,
+        "-Infinity" => return f64::NEG_INFINITY,
+        _ => {}
+    }
+    if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return parse_radix_uint(rest, 16);
+    }
+    if let Some(rest) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
+        return parse_radix_uint(rest, 2);
+    }
+    if let Some(rest) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
+        return parse_radix_uint(rest, 8);
+    }
+    let mut has_digit = false;
+    for ch in t.chars() {
+        match ch {
+            '0'..='9' => has_digit = true,
+            '+' | '-' | '.' | 'e' | 'E' => {}
+            _ => return f64::NAN,
+        }
+    }
+    if !has_digit {
+        return f64::NAN;
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
 pub fn to_number_strict(rt: &Runtime, v: JsValue) -> f64 {
     if let Some(n) = v.as_number() {
         n
     } else if v.is_string() {
         let s = rt.format_value(v);
         let t = s.trim();
-        if t.is_empty() {
-            0.0
-        } else {
-            t.parse::<f64>().unwrap_or(f64::NAN)
-        }
+        parse_js_numeric_string(t)
     } else {
         v.to_number_lossy()
     }
