@@ -60,6 +60,48 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::LoadImportMeta => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} r{}", op.name(), inst.a());
             }
+            OpCode::FinalizeModule => {
+                let mode = if inst.bx() != 0 { "partial" } else { "full" };
+                let _ = writeln!(out, "  {pc:04}  {:<18} {mode}", op.name());
+            }
+            OpCode::NewCell => {
+                let kind = if inst.bx() != 0 { "tdz" } else { "undefined" };
+                let _ = writeln!(out, "  {pc:04}  {:<18} r{}, {kind}", op.name(), inst.a());
+            }
+            OpCode::RegisterStarExport => {
+                let c = format_const(proto.constants.get(inst.bx() as usize), atoms);
+                let _ = writeln!(out, "  {pc:04}  {:<18} k[{}] ({})", op.name(), inst.bx(), c);
+            }
+            OpCode::ImportBinding => {
+                let extra = proto.code[pc + 1];
+                let c = format_const(proto.constants.get(extra.prop_const_idx() as usize), atoms);
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} r{}, ns=r{}, {}",
+                    op.name(),
+                    inst.a(),
+                    inst.b(),
+                    c
+                );
+                pc += 1;
+            }
+            OpCode::RegisterReExport => {
+                let extra = proto.code[pc + 1];
+                let exported = format_const(proto.constants.get(inst.bx() as usize), atoms);
+                let spec =
+                    format_const(proto.constants.get(extra.prop_const_idx() as usize), atoms);
+                let imported =
+                    format_const(proto.constants.get(extra.prop_ic_slot() as usize), atoms);
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} {}, from {} as {}",
+                    op.name(),
+                    exported,
+                    spec,
+                    imported
+                );
+                pc += 1;
+            }
             OpCode::CloseUpvalues | OpCode::LoadTdzWide | OpCode::CheckTdzWide => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} slot[{}]", op.name(), inst.bx());
             }
@@ -147,7 +189,10 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::Await
             | OpCode::Yield
             | OpCode::ImportAsync
-            | OpCode::InitTemplateObject => {
+            | OpCode::InitTemplateObject
+            | OpCode::GetCell
+            | OpCode::SetCell
+            | OpCode::InitCell => {
                 let _ = writeln!(
                     out,
                     "  {pc:04}  {:<18} r{}, r{}",

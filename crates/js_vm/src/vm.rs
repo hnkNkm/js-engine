@@ -19,12 +19,12 @@ use crate::builtins::generator::{make_iter_result, set_generator_completed, Resu
 use crate::builtins::install_default_builtins;
 use crate::builtins::number_math::to_number_strict;
 use crate::builtins::promise::{
-    alloc_promise, attach_reaction, promise_realm, promise_resolve_value, reject_promise,
-    resolve_promise, PromiseReaction, PromiseState,
+    alloc_promise, attach_reaction, fulfill_promise, promise_realm, promise_resolve_value,
+    reject_promise, resolve_promise, PromiseReaction, PromiseState,
 };
 use crate::embedder::{
     GlobalLexicalBinding, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,
-    RealmData, StdoutHostHooks, VmError,
+    ModuleExportEntry, ModuleRecord, RealmData, StdoutHostHooks, VmError,
 };
 use crate::gc::{GcNode, TraceSink, Tracer};
 use crate::heap::{
@@ -56,6 +56,8 @@ struct CallFrame {
     is_top: bool,
     is_construct: bool,
     is_super_construct: bool,
+    module_ns: Option<ObjectId>,
+    module_entry_initial: bool,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +75,18 @@ enum GcPhase {
     Idle,
     Marking(Tracer),
     Sweeping(SweepState),
+}
+
+struct PreparedModule {
+    namespace: ObjectId,
+    chunk: BytecodeChunk,
+    canonical_id: String,
+    import_meta: ObjectId,
+}
+
+enum ModuleResolution {
+    Cached(ObjectId),
+    Fresh(PreparedModule),
 }
 
 pub struct Runtime {
@@ -202,6 +216,8 @@ impl Runtime {
             global_object,
             global_lexicals: HashMap::new(),
             module_cache: HashMap::new(),
+            module_records: HashMap::new(),
+            cell_exports: HashMap::new(),
             promise_rejection_tracker: JsValue::UNDEFINED,
             destroyed: false,
         };
@@ -243,6 +259,8 @@ impl Runtime {
         data.destroyed = true;
         data.global_lexicals.clear();
         data.module_cache.clear();
+        data.module_records.clear();
+        data.cell_exports.clear();
         data.promise_rejection_tracker = JsValue::UNDEFINED;
         true
     }
@@ -1123,6 +1141,8 @@ impl Runtime {
             is_top: true,
             is_construct: false,
             is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
         });
 
         let root_mark = self.push_root(JsValue::from_object(gen_id));
@@ -1185,50 +1205,76 @@ impl Runtime {
         if !self.is_realm_alive(snap.realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
-        let max_regs = snap.regs.len();
-        let reg_base = self.regs.len();
-        self.regs.extend_from_slice(&snap.regs);
-        let base_depth = self.frames.len();
-        self.frames.push(CallFrame {
-            proto_id: snap.proto_id,
-            func_val: snap.func_val,
-            realm: snap.realm,
-            pc: snap.pc,
-            reg_base,
-            max_regs,
-            ret_reg: 0,
-            this_val: snap.this_val,
-            new_target: JsValue::UNDEFINED,
-            upvalues: snap.upvalues,
-            raw_args: Vec::new(),
-            async_promise: Some(snap.promise),
-            active_generator: None,
-            is_top: true,
-            is_construct: false,
-            is_super_construct: false,
+        let module_context = snap.module_ns.and_then(|ns| {
+            self.realms
+                .get(snap.realm.0 as usize)
+                .and_then(|rd| rd.module_records.get(&ns))
+                .map(|record| (record.canonical_id.clone(), ns, record.import_meta))
         });
-        if is_reject {
-            if let Err(err) =
-                self.handle_exception(base_depth, snap.realm, VmError::Throw(settled_val))
-            {
-                let reason = self.vm_error_to_thrown(snap.realm, err)?;
-                reject_promise(self, snap.promise, reason);
+        if snap.module_ns.is_some() && module_context.is_none() {
+            return Err(VmError::RuntimeError(
+                "module context is no longer available".into(),
+            ));
+        }
+        if let Some((canonical_id, namespace, import_meta)) = module_context {
+            self.module_stack
+                .push((canonical_id, namespace, import_meta));
+        }
+        let result = (|| -> Result<(), VmError> {
+            let max_regs = snap.regs.len();
+            let reg_base = self.regs.len();
+            self.regs.extend_from_slice(&snap.regs);
+            let base_depth = self.frames.len();
+            self.frames.push(CallFrame {
+                proto_id: snap.proto_id,
+                func_val: snap.func_val,
+                realm: snap.realm,
+                pc: snap.pc,
+                reg_base,
+                max_regs,
+                ret_reg: 0,
+                this_val: snap.this_val,
+                new_target: JsValue::UNDEFINED,
+                upvalues: snap.upvalues.clone(),
+                raw_args: Vec::new(),
+                async_promise: Some(snap.promise),
+                active_generator: None,
+                is_top: true,
+                is_construct: false,
+                is_super_construct: false,
+                module_ns: snap.module_ns,
+                module_entry_initial: false,
+            });
+            if is_reject {
+                if let Err(err) =
+                    self.handle_exception(base_depth, snap.realm, VmError::Throw(settled_val))
+                {
+                    let reason = self.vm_error_to_thrown(snap.realm, err)?;
+                    reject_promise(self, snap.promise, reason);
+                    return Ok(());
+                }
+            } else {
+                self.regs[reg_base + snap.resume_reg] = settled_val;
+            }
+            if self.frames.len() <= base_depth {
                 return Ok(());
             }
-        } else {
-            self.regs[reg_base + snap.resume_reg] = settled_val;
-        }
-        let res = self.run_loop(base_depth);
-        if let Err(err) = res {
-            match err {
-                VmError::Interrupted | VmError::OutOfMemory => return Err(err),
-                other => {
-                    let reason = self.vm_error_to_thrown(snap.realm, other)?;
-                    reject_promise(self, snap.promise, reason);
+            let res = self.run_loop(base_depth);
+            if let Err(err) = res {
+                match err {
+                    VmError::Interrupted | VmError::OutOfMemory => return Err(err),
+                    other => {
+                        let reason = self.vm_error_to_thrown(snap.realm, other)?;
+                        reject_promise(self, snap.promise, reason);
+                    }
                 }
             }
+            Ok(())
+        })();
+        if snap.module_ns.is_some() {
+            self.module_stack.pop();
         }
-        Ok(())
+        result
     }
 
     pub fn value_to_prop_key(&mut self, val: JsValue) -> PropKey {
@@ -1330,47 +1376,55 @@ impl Runtime {
         if !self.is_realm_alive(realm) {
             return Err(VmError::RuntimeError("realm has been destroyed".into()));
         }
+        match self.prepare_module(realm, referrer, specifier, source_override, dump_bc)? {
+            ModuleResolution::Cached(namespace) => {
+                if let Some(reason) = self.module_rejection_reason(realm, namespace) {
+                    return Err(VmError::Throw(reason));
+                }
+                Ok(namespace)
+            }
+            ModuleResolution::Fresh(prepared) => self.run_prepared_module(realm, prepared),
+        }
+    }
+
+    fn prepare_module(
+        &mut self,
+        realm: RealmId,
+        referrer: &str,
+        specifier: &str,
+        source_override: Option<&str>,
+        dump_bc: bool,
+    ) -> Result<ModuleResolution, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
         let (canonical_id, source) = if let Some(s) = source_override {
             (specifier.to_string(), s.to_string())
         } else {
             if let Some(resolved) = self.hooks.resolve_module(referrer, specifier) {
                 if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&resolved) {
-                    return Ok(cached);
+                    return Ok(ModuleResolution::Cached(cached));
                 }
             }
-            self.hooks
+            let loaded = self
+                .hooks
                 .load_module(referrer, specifier)
-                .map_err(VmError::RuntimeError)?
-        };
-        if source_override.is_none() {
-            if let Some(&cached) = self.realms[realm.0 as usize]
-                .module_cache
-                .get(&canonical_id)
-            {
-                return Ok(cached);
+                .map_err(VmError::RuntimeError)?;
+            if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&loaded.0) {
+                return Ok(ModuleResolution::Cached(cached));
             }
-        }
+            loaded
+        };
+        let chunk = self
+            .compile_module(&source, dump_bc)
+            .map_err(VmError::SyntaxError)?;
         let object_proto = self.realms[realm.0 as usize].object_proto;
-        let exports_obj = self.heap.alloc_object(Some(object_proto));
-        // Insert before execution so cyclic imports resolve to the shared namespace object.
-        self.realms[realm.0 as usize]
-            .module_cache
-            .insert(canonical_id.clone(), exports_obj);
-
-        let chunk = match self.compile_module(&source, dump_bc) {
-            Ok(c) => c,
-            Err(e) => {
-                self.realms[realm.0 as usize]
-                    .module_cache
-                    .remove(&canonical_id);
-                return Err(VmError::SyntaxError(e));
-            }
-        };
-
+        // Module namespace objects have a null [[Prototype]].
+        let namespace = self.heap.alloc_object(None);
+        let ns_root = self.push_root(JsValue::from_object(namespace));
         let import_meta_obj = self.heap.alloc_object(Some(object_proto));
         let meta_root = self.push_root(JsValue::from_object(import_meta_obj));
         let url_val = self.alloc_string_value(&canonical_id);
-        self.push_root(url_val);
         self.heap
             .set_own_property(import_meta_obj, self.atoms.intern("url"), url_val);
         let resolve_atom = self.atoms.intern("resolve");
@@ -1383,19 +1437,423 @@ impl Runtime {
             JsValue::from_native_fn(resolve_fn),
         );
         self.pop_roots(meta_root);
+        self.pop_roots(ns_root);
 
+        let record = ModuleRecord {
+            namespace,
+            canonical_id: canonical_id.clone(),
+            import_meta: import_meta_obj,
+            exports: HashMap::new(),
+            star_specifiers: Vec::new(),
+            imports_by_spec: HashMap::new(),
+            resolved_exports: HashMap::new(),
+            eval_promise: None,
+            finalized: false,
+        };
+        self.heap.write_barrier(JsValue::from_object(namespace));
+        self.heap
+            .write_barrier(JsValue::from_object(import_meta_obj));
+        {
+            let realm_data = &mut self.realms[realm.0 as usize];
+            let old = realm_data
+                .module_cache
+                .insert(canonical_id.clone(), namespace);
+            if let Some(old_ns) = old {
+                if old_ns != namespace {
+                    realm_data.module_records.remove(&old_ns);
+                    realm_data.cell_exports.retain(|_, list| {
+                        list.retain(|(ns, _)| *ns != old_ns);
+                        !list.is_empty()
+                    });
+                }
+            }
+            realm_data.module_records.insert(namespace, record);
+        }
+        Ok(ModuleResolution::Fresh(PreparedModule {
+            namespace,
+            chunk,
+            canonical_id,
+            import_meta: import_meta_obj,
+        }))
+    }
+
+    fn module_rejection_reason(&self, realm: RealmId, namespace: ObjectId) -> Option<JsValue> {
+        let record = self
+            .realms
+            .get(realm.0 as usize)?
+            .module_records
+            .get(&namespace)?;
+        let promise = record.eval_promise?;
+        let ex = self.heap.objects.get(promise.0).exotic;
+        if ex == ObjectRecord::NO_EXOTIC {
+            return None;
+        }
+        match self.heap.exotics.get(ex) {
+            ExoticData::Promise(rec) => match rec.state {
+                PromiseState::Rejected(reason) => Some(reason),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn module_eval_promise_state(
+        &self,
+        realm: RealmId,
+        namespace: ObjectId,
+    ) -> Option<(ObjectId, PromiseState)> {
+        let record = self
+            .realms
+            .get(realm.0 as usize)?
+            .module_records
+            .get(&namespace)?;
+        let promise = record.eval_promise?;
+        let ex = self.heap.objects.get(promise.0).exotic;
+        if ex == ObjectRecord::NO_EXOTIC {
+            return Some((
+                promise,
+                PromiseState::Fulfilled(JsValue::from_object(namespace)),
+            ));
+        }
+        match self.heap.exotics.get(ex) {
+            ExoticData::Promise(rec) => Some((promise, rec.state.clone())),
+            _ => None,
+        }
+    }
+
+    fn new_binding_cell(&mut self, initial: JsValue) -> ObjectId {
+        let cell = self.heap.alloc_object(None);
+        self.heap
+            .set_own_property(cell, AtomId::CELL_VALUE, initial);
+        cell
+    }
+
+    #[inline]
+    fn binding_cell_get(&self, cell: ObjectId) -> JsValue {
+        self.heap.get_property(cell, AtomId::CELL_VALUE)
+    }
+
+    fn binding_cell_set(&mut self, realm: RealmId, cell: ObjectId, value: JsValue) {
+        self.heap.set_own_property(cell, AtomId::CELL_VALUE, value);
+        let mirrors = self
+            .realms
+            .get(realm.0 as usize)
+            .and_then(|rd| rd.cell_exports.get(&cell))
+            .cloned();
+        if let Some(mirrors) = mirrors {
+            for (namespace, name) in mirrors {
+                self.heap
+                    .force_set_own_property_value(namespace, name.into(), value);
+            }
+        }
+    }
+
+    fn resolve_module_export_cell(
+        &self,
+        realm: RealmId,
+        module_ns: ObjectId,
+        name: AtomId,
+        visited: &mut Vec<(ObjectId, AtomId)>,
+    ) -> Option<ObjectId> {
+        if visited.contains(&(module_ns, name)) {
+            return None;
+        }
+        visited.push((module_ns, name));
+        let rec = self
+            .realms
+            .get(realm.0 as usize)?
+            .module_records
+            .get(&module_ns)?;
+        if rec.finalized {
+            return rec.resolved_exports.get(&name).copied();
+        }
+        if let Some(entry) = rec.exports.get(&name) {
+            return match entry {
+                ModuleExportEntry::Local { cell } => Some(*cell),
+                ModuleExportEntry::Specifier {
+                    specifier,
+                    name: target_name,
+                } => rec.imports_by_spec.get(specifier).and_then(|&target_ns| {
+                    self.resolve_module_export_cell(realm, target_ns, *target_name, visited)
+                }),
+                ModuleExportEntry::Ambiguous => None,
+            };
+        }
+        for &spec in &rec.star_specifiers {
+            if let Some(&target_ns) = rec.imports_by_spec.get(&spec) {
+                if target_ns == module_ns {
+                    continue;
+                }
+                if let Some(cell) = self.resolve_module_export_cell(realm, target_ns, name, visited)
+                {
+                    return Some(cell);
+                }
+            }
+        }
+        None
+    }
+
+    fn module_import_cell(
+        &self,
+        realm: RealmId,
+        module_ns: ObjectId,
+        name: AtomId,
+    ) -> Result<ObjectId, VmError> {
+        let Some(rec) = self
+            .realms
+            .get(realm.0 as usize)
+            .and_then(|rd| rd.module_records.get(&module_ns))
+        else {
+            return Err(VmError::SyntaxError(
+                "Cannot import binding from a non-module namespace".into(),
+            ));
+        };
+        let cell = if rec.finalized {
+            rec.resolved_exports.get(&name).copied()
+        } else {
+            let mut visited = Vec::new();
+            self.resolve_module_export_cell(realm, module_ns, name, &mut visited)
+        };
+        cell.ok_or_else(|| {
+            VmError::SyntaxError(format!(
+                "The requested module does not provide an export named '{}'",
+                self.atoms.get(name)
+            ))
+        })
+    }
+
+    fn collect_effective_exports(
+        &self,
+        realm: RealmId,
+        module_ns: ObjectId,
+        visiting: &mut Vec<ObjectId>,
+    ) -> HashMap<AtomId, ObjectId> {
+        let Some(rec) = self
+            .realms
+            .get(realm.0 as usize)
+            .and_then(|r| r.module_records.get(&module_ns))
+        else {
+            return HashMap::new();
+        };
+        if rec.finalized {
+            return rec.resolved_exports.clone();
+        }
+        if visiting.contains(&module_ns) {
+            return HashMap::new();
+        }
+        visiting.push(module_ns);
+        let mut out: HashMap<AtomId, ObjectId> = HashMap::new();
+        let mut direct_names: Vec<AtomId> = Vec::new();
+        for (&name, entry) in &rec.exports {
+            direct_names.push(name);
+            match entry {
+                ModuleExportEntry::Local { cell } => {
+                    out.insert(name, *cell);
+                }
+                ModuleExportEntry::Specifier {
+                    specifier,
+                    name: imported,
+                } => {
+                    if let Some(&target_ns) = rec.imports_by_spec.get(specifier) {
+                        let mut visited = Vec::new();
+                        if let Some(cell) = self.resolve_module_export_cell(
+                            realm,
+                            target_ns,
+                            *imported,
+                            &mut visited,
+                        ) {
+                            out.insert(name, cell);
+                        }
+                    }
+                }
+                ModuleExportEntry::Ambiguous => {}
+            }
+        }
+        let mut ambiguous: Vec<AtomId> = Vec::new();
+        for &spec in &rec.star_specifiers {
+            let Some(&target_ns) = rec.imports_by_spec.get(&spec) else {
+                continue;
+            };
+            if target_ns == module_ns {
+                continue;
+            }
+            let target_map = self.collect_effective_exports(realm, target_ns, visiting);
+            for (name, cell) in target_map {
+                if name == AtomId::DEFAULT
+                    || direct_names.contains(&name)
+                    || ambiguous.contains(&name)
+                {
+                    continue;
+                }
+                if let Some(existing) = out.get(&name) {
+                    if *existing != cell {
+                        out.remove(&name);
+                        ambiguous.push(name);
+                    }
+                } else {
+                    out.insert(name, cell);
+                }
+            }
+        }
+        visiting.pop();
+        out
+    }
+
+    fn finalize_current_module(&mut self, realm: RealmId, partial: bool) -> Result<(), VmError> {
+        let Some(&(_, module_ns, _)) = self.module_stack.last() else {
+            return Err(VmError::SyntaxError(
+                "export statement outside module".into(),
+            ));
+        };
+        let Some(rec) = self
+            .realms
+            .get(realm.0 as usize)
+            .and_then(|r| r.module_records.get(&module_ns))
+            .cloned()
+        else {
+            return Err(VmError::RuntimeError("missing module record".into()));
+        };
+        let mut resolved: HashMap<AtomId, ObjectId> = HashMap::new();
+        for (&name, entry) in &rec.exports {
+            match entry {
+                ModuleExportEntry::Local { cell } => {
+                    resolved.insert(name, *cell);
+                }
+                ModuleExportEntry::Specifier {
+                    specifier,
+                    name: imported,
+                } => {
+                    if partial {
+                        continue;
+                    }
+                    let Some(&target_ns) = rec.imports_by_spec.get(specifier) else {
+                        return Err(VmError::SyntaxError(format!(
+                            "cannot resolve module specifier for re-export '{}'",
+                            self.atoms.get(name)
+                        )));
+                    };
+                    let mut visited = Vec::new();
+                    let Some(cell) =
+                        self.resolve_module_export_cell(realm, target_ns, *imported, &mut visited)
+                    else {
+                        return Err(VmError::SyntaxError(format!(
+                            "The requested module does not provide an export named '{}'",
+                            self.atoms.get(*imported)
+                        )));
+                    };
+                    resolved.insert(name, cell);
+                }
+                ModuleExportEntry::Ambiguous => {}
+            }
+        }
+        if !partial {
+            let direct_names: Vec<AtomId> = rec.exports.keys().copied().collect();
+            let mut ambiguous: Vec<AtomId> = Vec::new();
+            let mut visiting = vec![module_ns];
+            for &spec in &rec.star_specifiers {
+                let Some(&target_ns) = rec.imports_by_spec.get(&spec) else {
+                    return Err(VmError::SyntaxError(
+                        "cannot resolve export * source module".into(),
+                    ));
+                };
+                if target_ns == module_ns {
+                    continue;
+                }
+                let target_map = self.collect_effective_exports(realm, target_ns, &mut visiting);
+                for (name, cell) in target_map {
+                    if name == AtomId::DEFAULT
+                        || direct_names.contains(&name)
+                        || ambiguous.contains(&name)
+                    {
+                        continue;
+                    }
+                    if let Some(existing) = resolved.get(&name) {
+                        if *existing != cell {
+                            resolved.remove(&name);
+                            ambiguous.push(name);
+                        }
+                    } else {
+                        resolved.insert(name, cell);
+                    }
+                }
+            }
+            for &cell in resolved.values() {
+                self.heap.write_barrier(JsValue::from_object(cell));
+            }
+            if let Some(r) = self
+                .realms
+                .get_mut(realm.0 as usize)
+                .and_then(|rd| rd.module_records.get_mut(&module_ns))
+            {
+                r.resolved_exports = resolved.clone();
+                r.finalized = true;
+            }
+        }
+        let mut names: Vec<AtomId> = resolved.keys().copied().collect();
+        names.sort_by(|a, b| self.atoms.get(*a).cmp(self.atoms.get(*b)));
+        for name in names {
+            if self.heap.has_own_property(module_ns, name.into()) {
+                continue;
+            }
+            let cell = resolved[&name];
+            let initial = self.binding_cell_get(cell);
+            self.heap.set_own_property_with_flags(
+                module_ns,
+                name.into(),
+                initial,
+                PropertyFlags(PropertyFlags::ENUMERABLE),
+            );
+            if let Some(realm_data) = self.realms.get_mut(realm.0 as usize) {
+                realm_data
+                    .cell_exports
+                    .entry(cell)
+                    .or_default()
+                    .push((module_ns, name));
+            }
+            self.heap.write_barrier(JsValue::from_object(cell));
+            self.heap.write_barrier(JsValue::from_object(module_ns));
+        }
+        let tag_val = self.alloc_string_value("Module");
+        self.heap.set_own_property_with_flags(
+            module_ns,
+            PropKey::Symbol(SymbolId::TO_STRING_TAG),
+            tag_val,
+            PropertyFlags::NON_ENUM_CONST,
+        );
+        self.heap.prevent_extensions(module_ns);
+        Ok(())
+    }
+
+    fn run_prepared_module(
+        &mut self,
+        realm: RealmId,
+        prepared: PreparedModule,
+    ) -> Result<ObjectId, VmError> {
+        let PreparedModule {
+            namespace,
+            chunk,
+            canonical_id,
+            import_meta,
+        } = prepared;
         self.module_stack
-            .push((canonical_id.clone(), exports_obj, import_meta_obj));
-        let res = self.execute_chunk_with_this(realm, chunk, JsValue::UNDEFINED);
+            .push((canonical_id.clone(), namespace, import_meta));
+        let res = self.execute_module_chunk(realm, namespace, chunk, JsValue::UNDEFINED);
         self.module_stack.pop();
-
         match res {
-            Ok(_) => Ok(exports_obj),
-            Err(e) => {
-                self.realms[realm.0 as usize]
-                    .module_cache
-                    .remove(&canonical_id);
-                Err(e)
+            Ok(()) => Ok(namespace),
+            Err(err) => {
+                {
+                    let realm_data = &mut self.realms[realm.0 as usize];
+                    if realm_data.module_cache.get(&canonical_id) == Some(&namespace) {
+                        realm_data.module_cache.remove(&canonical_id);
+                    }
+                    realm_data.module_records.remove(&namespace);
+                    realm_data.cell_exports.retain(|_, list| {
+                        list.retain(|(ns, _)| *ns != namespace);
+                        !list.is_empty()
+                    });
+                }
+                Err(err)
             }
         }
     }
@@ -1494,6 +1952,8 @@ impl Runtime {
             is_top: true,
             is_construct: false,
             is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
         });
 
         let result = self.run_loop(self.frames.len() - 1);
@@ -1505,6 +1965,81 @@ impl Runtime {
             }
         }
         result
+    }
+
+    fn execute_module_chunk(
+        &mut self,
+        realm: RealmId,
+        namespace: ObjectId,
+        chunk: BytecodeChunk,
+        this_val: JsValue,
+    ) -> Result<(), VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
+        if self.frames.is_empty() {
+            self.fuel = self.max_fuel;
+            self.interrupt.clear();
+        }
+        let base_proto_id = self.heap.protos.len() as u32;
+        let entry_local = chunk.entry_proto;
+        for mut proto in chunk.protos {
+            for nested in &mut proto.nested_protos {
+                *nested += base_proto_id;
+            }
+            self.heap.register_proto(proto);
+        }
+        let entry_proto_id = base_proto_id + entry_local;
+        self.precheck_global_declarations(realm, entry_proto_id)?;
+        let max_regs = self.heap.protos[entry_proto_id as usize].max_regs as usize;
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        self.gc_safepoint()?;
+        let eval_promise = alloc_promise(self, realm);
+        let promise_root = self.push_root(JsValue::from_object(eval_promise));
+        if let Some(record) = self
+            .realms
+            .get_mut(realm.0 as usize)
+            .and_then(|rd| rd.module_records.get_mut(&namespace))
+        {
+            record.eval_promise = Some(eval_promise);
+        }
+        self.heap.write_barrier(JsValue::from_object(eval_promise));
+        self.frames.push(CallFrame {
+            proto_id: entry_proto_id,
+            func_val: JsValue::UNDEFINED,
+            realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val,
+            new_target: JsValue::UNDEFINED,
+            upvalues: Vec::new(),
+            raw_args: Vec::new(),
+            async_promise: Some(eval_promise),
+            active_generator: None,
+            is_top: true,
+            is_construct: false,
+            is_super_construct: false,
+            module_ns: Some(namespace),
+            module_entry_initial: true,
+        });
+        let result = self.run_loop(self.frames.len() - 1);
+        self.pop_roots(promise_root);
+        if result.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while !self.frames.is_empty() && self.frames.last().unwrap().reg_base >= reg_base {
+                self.frames.pop();
+            }
+        }
+        result.map(|_| ())
     }
 
     fn precheck_global_declarations(&self, realm: RealmId, proto_id: u32) -> Result<(), VmError> {
@@ -1546,9 +2081,12 @@ impl Runtime {
                     }
                     pc += 1;
                 }
-                OpCode::GetProp | OpCode::SetProp | OpCode::NewRegExp | OpCode::DefineAccessor => {
-                    pc += 2
-                }
+                OpCode::GetProp
+                | OpCode::SetProp
+                | OpCode::NewRegExp
+                | OpCode::DefineAccessor
+                | OpCode::ImportBinding
+                | OpCode::RegisterReExport => pc += 2,
                 _ => pc += 1,
             }
         }
@@ -1680,6 +2218,8 @@ impl Runtime {
             is_top: true,
             is_construct: false,
             is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
         });
         let res = self.run_loop(target_depth);
         if let Some(p) = async_promise {
@@ -1915,6 +2455,11 @@ impl Runtime {
                 combined.extend_from_slice(args);
                 self.call_value(realm, target, bound_this, &combined)
             }
+            NativeKind::ModuleImportFulfill { promise } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                fulfill_promise(self, promise, val);
+                Ok(JsValue::UNDEFINED)
+            }
         }
     }
 
@@ -2084,6 +2629,9 @@ impl Runtime {
             if let Some(g) = frame.active_generator {
                 tracer.mark_object(g);
             }
+            if let Some(ns) = frame.module_ns {
+                tracer.mark_object(ns);
+            }
         }
 
         for &(_, uv) in &self.open_upvalues {
@@ -2138,6 +2686,33 @@ impl Runtime {
             tracer.mark_value(realm.promise_rejection_tracker);
             for &mod_obj in realm.module_cache.values() {
                 tracer.mark_object(mod_obj);
+            }
+            for record in realm.module_records.values() {
+                tracer.mark_object(record.namespace);
+                tracer.mark_object(record.import_meta);
+                if let Some(p) = record.eval_promise {
+                    tracer.mark_object(p);
+                }
+                for entry in record.exports.values() {
+                    match entry {
+                        ModuleExportEntry::Local { cell } => {
+                            tracer.mark_object(*cell);
+                        }
+                        ModuleExportEntry::Specifier { .. } | ModuleExportEntry::Ambiguous => {}
+                    }
+                }
+                for &target in record.imports_by_spec.values() {
+                    tracer.mark_object(target);
+                }
+                for &cell in record.resolved_exports.values() {
+                    tracer.mark_object(cell);
+                }
+            }
+            for (&cell, mirrors) in &realm.cell_exports {
+                tracer.mark_object(cell);
+                for &(namespace, _) in mirrors {
+                    tracer.mark_object(namespace);
+                }
             }
         }
 
@@ -2397,6 +2972,9 @@ impl Runtime {
                 tracer.mark_value(snap.func_val);
                 tracer.mark_value(snap.this_val);
                 tracer.mark_object(snap.promise);
+                if let Some(ns) = snap.module_ns {
+                    tracer.mark_object(ns);
+                }
                 for &v in &snap.regs {
                     tracer.mark_value(v);
                 }
@@ -2472,6 +3050,9 @@ impl Runtime {
                         for &arg in bound_args {
                             tracer.mark_value(arg);
                         }
+                    }
+                    NativeKind::ModuleImportFulfill { promise } => {
+                        tracer.mark_object(*promise);
                     }
                 }
             }
@@ -2718,6 +3299,11 @@ impl Runtime {
             }
             return Ok(JsValue::UNDEFINED);
         }
+        if val.is_tdz() {
+            return Err(VmError::ReferenceError(
+                "cannot access lexical variable before initialization".into(),
+            ));
+        }
         Ok(val)
     }
 
@@ -2936,6 +3522,9 @@ impl Runtime {
             }
             if let Some(p) = popped.async_promise {
                 reject_promise(self, p, thrown);
+                if popped.module_entry_initial {
+                    return Err(VmError::Throw(thrown));
+                }
                 if popped.is_top || self.frames.len() <= base_depth {
                     return Ok(());
                 }
@@ -3095,8 +3684,40 @@ impl Runtime {
             is_top: false,
             is_construct,
             is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
         });
         Ok(None)
+    }
+
+    fn suspend_awaiting_promise(
+        &mut self,
+        frame_idx: usize,
+        resume_reg: u8,
+        target_p: ObjectId,
+    ) -> Result<(bool, usize, ObjectId), VmError> {
+        let async_p = self.frames[frame_idx]
+            .async_promise
+            .ok_or_else(|| VmError::SyntaxError("await outside async function".into()))?;
+        let reg_base = self.frames[frame_idx].reg_base;
+        self.close_upvalues_from(reg_base);
+        let popped = self.frames.pop().unwrap();
+        let saved_regs = self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
+        self.regs.truncate(popped.reg_base);
+        let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
+            proto_id: popped.proto_id,
+            func_val: popped.func_val,
+            realm: popped.realm,
+            pc: popped.pc,
+            resume_reg: resume_reg as usize,
+            regs: saved_regs,
+            this_val: popped.this_val,
+            upvalues: popped.upvalues,
+            promise: async_p,
+            module_ns: popped.module_ns,
+        });
+        attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
+        Ok((popped.is_top, popped.ret_reg, async_p))
     }
 
     fn run_loop(&mut self, base_depth: usize) -> Result<JsValue, VmError> {
@@ -4478,39 +5099,24 @@ impl Runtime {
                 }
                 OpCode::Await => {
                     let awaited = self.regs[reg_base + inst.b() as usize];
-                    let promise_obj = self.frames[frame_idx].async_promise;
-                    let async_p = try_vm!(
-                        realm,
-                        promise_obj.ok_or_else(|| {
-                            VmError::SyntaxError("await outside async function".into())
-                        })
-                    );
+                    if self.frames[frame_idx].async_promise.is_none() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError("await outside async function".into()))
+                        );
+                    }
                     let target_p = promise_resolve_value(self, realm, awaited)?;
                     let target_root = self.push_root(JsValue::from_object(target_p));
-                    self.close_upvalues_from(reg_base);
-                    let popped = self.frames.pop().unwrap();
-                    let saved_regs =
-                        self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
-                    self.regs.truncate(popped.reg_base);
-
-                    let frame_id = self.heap.alloc_async_frame(SuspendedAsyncFrame {
-                        proto_id: popped.proto_id,
-                        func_val: popped.func_val,
-                        realm: popped.realm,
-                        pc: popped.pc,
-                        resume_reg: a,
-                        regs: saved_regs,
-                        this_val: popped.this_val,
-                        upvalues: popped.upvalues,
-                        promise: async_p,
-                    });
-                    attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
+                    let (is_top_call, ret_reg, async_p) = try_vm!(
+                        realm,
+                        self.suspend_awaiting_promise(frame_idx, a as u8, target_p)
+                    );
                     self.pop_roots(target_root);
 
-                    if popped.is_top || self.frames.len() <= base_depth {
+                    if is_top_call || self.frames.len() <= base_depth {
                         return Ok(JsValue::from_object(async_p));
                     }
-                    self.regs[popped.ret_reg] = JsValue::from_object(async_p);
+                    self.regs[ret_reg] = JsValue::from_object(async_p);
                 }
                 OpCode::Jump => {
                     let offset = inst.sbx() as isize;
@@ -4643,7 +5249,11 @@ impl Runtime {
                         set_generator_completed(self, gen_id);
                     }
                     if let Some(p) = popped.async_promise {
-                        resolve_promise(self, p, ret_val)?;
+                        if let Some(ns) = popped.module_ns {
+                            fulfill_promise(self, p, JsValue::from_object(ns));
+                        } else {
+                            resolve_promise(self, p, ret_val)?;
+                        }
                         ret_val = JsValue::from_object(p);
                     } else if (popped.is_construct || popped.is_super_construct)
                         && !ret_val.is_object()
@@ -4714,20 +5324,63 @@ impl Runtime {
                         .last()
                         .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
-                    let outcome = match self.eval_module(realm, &referrer, &spec, None, false) {
-                        Ok(ns_obj) => {
-                            resolve_promise(self, promise_obj, JsValue::from_object(ns_obj))
-                        }
-                        Err(e) => match self.vm_error_to_thrown(realm, e) {
-                            Ok(reason) => {
-                                let reason_root = self.push_root(reason);
-                                reject_promise(self, promise_obj, reason);
-                                self.pop_roots(reason_root);
-                                Ok(())
+                    let outcome = (|| -> Result<(), VmError> {
+                        let resolution =
+                            match self.prepare_module(realm, &referrer, &spec, None, false) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let reason = self.vm_error_to_thrown(realm, e)?;
+                                    let reason_root = self.push_root(reason);
+                                    reject_promise(self, promise_obj, reason);
+                                    self.pop_roots(reason_root);
+                                    return Ok(());
+                                }
+                            };
+                        let ns_obj = match resolution {
+                            ModuleResolution::Cached(ns) => ns,
+                            ModuleResolution::Fresh(prepared) => {
+                                match self.run_prepared_module(realm, prepared) {
+                                    Ok(ns) => ns,
+                                    Err(e) => {
+                                        let reason = self.vm_error_to_thrown(realm, e)?;
+                                        let reason_root = self.push_root(reason);
+                                        reject_promise(self, promise_obj, reason);
+                                        self.pop_roots(reason_root);
+                                        return Ok(());
+                                    }
+                                }
                             }
-                            Err(uncatchable) => Err(uncatchable),
-                        },
-                    };
+                        };
+                        match self.module_eval_promise_state(realm, ns_obj) {
+                            Some((promise, PromiseState::Pending)) => {
+                                let fulfill_fn = self.heap.register_native_kind(
+                                    AtomId::EMPTY,
+                                    NativeKind::ModuleImportFulfill {
+                                        promise: promise_obj,
+                                    },
+                                );
+                                attach_reaction(
+                                    self,
+                                    promise,
+                                    PromiseReaction::Callback {
+                                        on_fulfill: JsValue::from_native_fn(fulfill_fn),
+                                        on_reject: JsValue::UNDEFINED,
+                                        target: Some(promise_obj),
+                                    },
+                                );
+                            }
+                            Some((_, PromiseState::Fulfilled(value))) => {
+                                fulfill_promise(self, promise_obj, value);
+                            }
+                            Some((_, PromiseState::Rejected(reason))) => {
+                                reject_promise(self, promise_obj, reason);
+                            }
+                            None => {
+                                fulfill_promise(self, promise_obj, JsValue::from_object(ns_obj));
+                            }
+                        }
+                        Ok(())
+                    })();
                     self.pop_roots(promise_root);
                     outcome?;
                     self.regs[reg_base + a] = p_val;
@@ -4783,11 +5436,51 @@ impl Runtime {
                         .last()
                         .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
-                    let ns_obj = try_vm!(
+                    let current_ns = self.module_stack.last().map(|(_, ns, _)| *ns);
+                    let resolution = try_vm!(
                         realm,
-                        self.eval_module(realm, &referrer, &spec, None, false)
+                        self.prepare_module(realm, &referrer, &spec, None, false)
                     );
-                    self.regs[reg_base + a] = JsValue::from_object(ns_obj);
+                    let dep_ns = match &resolution {
+                        ModuleResolution::Cached(ns) => *ns,
+                        ModuleResolution::Fresh(prepared) => prepared.namespace,
+                    };
+                    if let Some(cur_ns) = current_ns {
+                        if let Some(record) = self
+                            .realms
+                            .get_mut(realm.0 as usize)
+                            .and_then(|rd| rd.module_records.get_mut(&cur_ns))
+                        {
+                            record.imports_by_spec.insert(spec_atom, dep_ns);
+                        }
+                        self.heap.write_barrier(JsValue::from_object(dep_ns));
+                    }
+                    let dep_ns = match resolution {
+                        ModuleResolution::Cached(ns) => ns,
+                        ModuleResolution::Fresh(prepared) => {
+                            try_vm!(realm, self.run_prepared_module(realm, prepared))
+                        }
+                    };
+                    self.regs[reg_base + a] = JsValue::from_object(dep_ns);
+                    let is_ancestor = self.module_stack.iter().any(|(_, ns, _)| *ns == dep_ns);
+                    if !is_ancestor {
+                        match self.module_eval_promise_state(realm, dep_ns) {
+                            Some((promise, PromiseState::Pending)) => {
+                                let (is_top_call, ret_reg, async_p) = try_vm!(
+                                    realm,
+                                    self.suspend_awaiting_promise(frame_idx, a as u8, promise)
+                                );
+                                if is_top_call || self.frames.len() <= base_depth {
+                                    return Ok(JsValue::from_object(async_p));
+                                }
+                                self.regs[ret_reg] = JsValue::from_object(async_p);
+                            }
+                            Some((_, PromiseState::Rejected(reason))) => {
+                                try_vm!(realm, Err(VmError::Throw(reason)));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 OpCode::ExportBinding => {
                     let Constant::Atom(export_atom) =
@@ -4795,9 +5488,27 @@ impl Runtime {
                     else {
                         unreachable!("ExportBinding expects atom constant");
                     };
-                    let val = self.regs[reg_base + a];
+                    let cell_val = self.regs[reg_base + a];
+                    let Some(cell) = cell_val.as_object() else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "export binding must reference a cell".into()
+                            ))
+                        );
+                        continue;
+                    };
                     if let Some(&(_, exports_obj, _)) = self.module_stack.last() {
-                        self.heap.set_own_property(exports_obj, export_atom, val);
+                        if let Some(record) = self
+                            .realms
+                            .get_mut(realm.0 as usize)
+                            .and_then(|rd| rd.module_records.get_mut(&exports_obj))
+                        {
+                            record
+                                .exports
+                                .insert(export_atom, ModuleExportEntry::Local { cell });
+                        }
+                        self.heap.write_barrier(JsValue::from_object(cell));
                     } else {
                         try_vm!(
                             realm,
@@ -4806,6 +5517,152 @@ impl Runtime {
                             ))
                         );
                     }
+                }
+                OpCode::NewCell => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let initial = if inst.bx() != 0 {
+                        JsValue::TDZ
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    let cell = self.new_binding_cell(initial);
+                    self.regs[reg_base + a] = JsValue::from_object(cell);
+                }
+                OpCode::GetCell => {
+                    let cell_val = self.regs[reg_base + inst.b() as usize];
+                    let Some(cell) = cell_val.as_object() else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError("invalid module binding cell".into()))
+                        );
+                        continue;
+                    };
+                    let val = self.binding_cell_get(cell);
+                    if val.is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "cannot access lexical variable before initialization".into()
+                            ))
+                        );
+                        continue;
+                    }
+                    self.regs[reg_base + a] = val;
+                }
+                OpCode::SetCell | OpCode::InitCell => {
+                    let cell_val = self.regs[reg_base + a];
+                    let src = self.regs[reg_base + inst.b() as usize];
+                    let Some(cell) = cell_val.as_object() else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError("invalid module binding cell".into()))
+                        );
+                        continue;
+                    };
+                    if op == OpCode::SetCell && self.binding_cell_get(cell).is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "cannot assign lexical variable before initialization".into()
+                            ))
+                        );
+                        continue;
+                    }
+                    self.binding_cell_set(realm, cell, src);
+                }
+                OpCode::ImportBinding => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let Constant::Atom(imported_atom) = self.heap.protos[proto_id as usize]
+                        .constants[extra.prop_const_idx() as usize]
+                    else {
+                        unreachable!("ImportBinding expects atom constant");
+                    };
+                    let ns_val = self.regs[reg_base + inst.b() as usize];
+                    let Some(ns_obj) = ns_val.as_object() else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(
+                                "import target is not a module namespace".into()
+                            ))
+                        );
+                        continue;
+                    };
+                    let cell =
+                        try_vm!(realm, self.module_import_cell(realm, ns_obj, imported_atom));
+                    self.regs[reg_base + a] = JsValue::from_object(cell);
+                }
+                OpCode::RegisterReExport => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let Constant::Atom(exported_atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("RegisterReExport expects atom constant");
+                    };
+                    let Constant::Atom(specifier_atom) = self.heap.protos[proto_id as usize]
+                        .constants[extra.prop_const_idx() as usize]
+                    else {
+                        unreachable!("RegisterReExport expects specifier atom constant");
+                    };
+                    let Constant::Atom(imported_atom) = self.heap.protos[proto_id as usize]
+                        .constants[extra.prop_ic_slot() as usize]
+                    else {
+                        unreachable!("RegisterReExport expects imported atom constant");
+                    };
+                    if let Some(&(_, module_ns, _)) = self.module_stack.last() {
+                        if let Some(record) = self
+                            .realms
+                            .get_mut(realm.0 as usize)
+                            .and_then(|rd| rd.module_records.get_mut(&module_ns))
+                        {
+                            record.exports.insert(
+                                exported_atom,
+                                ModuleExportEntry::Specifier {
+                                    specifier: specifier_atom,
+                                    name: imported_atom,
+                                },
+                            );
+                        }
+                    } else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(
+                                "export statement outside module".into()
+                            ))
+                        );
+                        continue;
+                    }
+                }
+                OpCode::RegisterStarExport => {
+                    let Constant::Atom(spec_atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("RegisterStarExport expects atom constant");
+                    };
+                    if let Some(&(_, module_ns, _)) = self.module_stack.last() {
+                        if let Some(record) = self
+                            .realms
+                            .get_mut(realm.0 as usize)
+                            .and_then(|rd| rd.module_records.get_mut(&module_ns))
+                        {
+                            if !record.star_specifiers.contains(&spec_atom) {
+                                record.star_specifiers.push(spec_atom);
+                            }
+                        }
+                    } else {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(
+                                "export statement outside module".into()
+                            ))
+                        );
+                        continue;
+                    }
+                }
+                OpCode::FinalizeModule => {
+                    let partial = inst.bx() != 0;
+                    try_vm!(realm, self.finalize_current_module(realm, partial));
                 }
             }
         }
@@ -5052,13 +5909,25 @@ impl Runtime {
             }
             if let Some(offset) = self.heap.feedback[proto_id as usize][ic_slot].lookup(rec.shape) {
                 self.heap.ic_hits += 1;
-                return Ok(self.heap.prop_slots.get(rec.slots.0).values[offset as usize]);
+                let val = self.heap.prop_slots.get(rec.slots.0).values[offset as usize];
+                if val.is_tdz() {
+                    return Err(VmError::ReferenceError(
+                        "cannot access lexical variable before initialization".into(),
+                    ));
+                }
+                return Ok(val);
             }
             self.heap.ic_misses += 1;
             if let Some(entry) = self.heap.shapes.lookup_entry(rec.shape, pk) {
                 if !entry.flags.is_accessor() {
+                    let val = self.heap.prop_slots.get(rec.slots.0).values[entry.offset as usize];
+                    if val.is_tdz() {
+                        return Err(VmError::ReferenceError(
+                            "cannot access lexical variable before initialization".into(),
+                        ));
+                    }
                     self.heap.feedback[proto_id as usize][ic_slot].insert(rec.shape, entry.offset);
-                    return Ok(self.heap.prop_slots.get(rec.slots.0).values[entry.offset as usize]);
+                    return Ok(val);
                 }
             }
             return self.get_object_prop_with_getter(realm, obj_id, pk);

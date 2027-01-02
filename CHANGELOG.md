@@ -19,8 +19,14 @@ lightweight custom browser. The workspace contains `js_common`, `js_syntax`, `js
   public/static/`#private` fields, methods, getters/setters, and `#field in obj`.
 - **Strict mode**: `"use strict"` directives, module/class strictness, parser context
   validation and early errors, strict `this`/assignment/`delete` semantics.
-- **ES modules**: lexical module scope, `import`/`export`, re-exports, cyclic imports and
-  module cache, dynamic `import()`, and `import.meta`.
+- **ES modules**: lexical module scope, live imported bindings (named, default,
+  namespace), `export *`, `export * as ns`, named re-exports, live `export default`
+  function/class bindings, immutable namespace objects (`Symbol.toStringTag = "Module"`,
+  non-extensible, TDZ-aware, live data properties), cyclic
+  imports without deadlock, module cache and evaluation promises, dynamic `import()`,
+  `import.meta`, and top-level `await` with microtask resumption (static importers await
+  pending async dependencies). Curated module compliance cases cover live bindings,
+  re-exports/star ambiguity, namespace immutability, TLA, dynamic import, and early errors.
 - **Functions and concurrency**: closures with open/closed upvalues, `arguments`,
   generators (`function*`, `yield`, `yield*`, `.next`/`.return`/`.throw`), `async`/`await`
   and `Promise` reactions driven by an explicit embedder-drained microtask queue.
@@ -62,8 +68,13 @@ lightweight custom browser. The workspace contains `js_common`, `js_syntax`, `js
   interned `AtomTable` are non-GC metadata and grow monotonically. Destroying a realm
   reclaims objects, native functions, and symbols, but not this metadata; bounding it
   would require a generation/compaction redesign.
-- Imported module bindings are copied property values, not live bindings. Top-level
-  `await` is not supported; `await` is only valid inside async functions.
+- Module namespaces are implemented as non-extensible objects with null prototypes and
+  live enumerable non-writable/non-configurable data properties mirrored from binding
+  cells; `export *` names are appended after local exports, so own-key enumeration order
+  is definition order rather than the specification's sorted order. Ambiguous `export *`
+  names are excluded. Assignments to imported bindings are rejected at compile time as
+  `SyntaxError`s. Experimental link-time resolution of cyclic re-exports/stars that are
+  still being instantiated is best-effort.
 - There is no JIT and no `unsafe` in the engine core; hot-path performance relies on the
   bytecode interpreter, `Shape` caching, and the 4-way PIC.
 - The engine core performs no OS I/O, timers, or thread management. Embedders must inject

@@ -516,6 +516,10 @@ fn run_single_inner(path: &Path, config: &RunConfig) -> (Outcome, Vec<String>) {
             .unwrap_or_else(|_| path.to_string_lossy().into_owned());
         rt.eval_module(realm, "", &canonical, Some(&exec_source), false)
             .and_then(|_| rt.drain_microtasks(realm).map(|_| JsValue::UNDEFINED))
+            .and_then(|_| {
+                rt.eval_module(realm, "", &canonical, None, false)
+                    .map(|_| JsValue::UNDEFINED)
+            })
     } else {
         rt.eval_script(realm, &exec_source, false)
             .and_then(|v| rt.drain_microtasks(realm).map(|_| v))

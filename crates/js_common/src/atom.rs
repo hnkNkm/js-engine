@@ -91,6 +91,7 @@ impl AtomId {
     pub const HAS_INSTANCE: Self = Self(82);
     pub const IS_CONCAT_SPREADABLE: Self = Self(83);
     pub const ASYNC_ITERATOR: Self = Self(84);
+    pub const CELL_VALUE: Self = Self(85);
 }
 
 pub struct WellKnownAtoms;
@@ -182,6 +183,7 @@ impl WellKnownAtoms {
         (AtomId::HAS_INSTANCE, "hasInstance"),
         (AtomId::IS_CONCAT_SPREADABLE, "isConcatSpreadable"),
         (AtomId::ASYNC_ITERATOR, "asyncIterator"),
+        (AtomId::CELL_VALUE, "\0cell"),
     ];
 }
 

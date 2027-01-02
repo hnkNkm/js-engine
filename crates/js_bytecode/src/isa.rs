@@ -104,6 +104,14 @@ pub enum OpCode {
     DeclareGlobalLexical = 92,
     InitGlobalLexical = 93,
     DeleteGlobal = 94,
+    NewCell = 95,
+    GetCell = 96,
+    SetCell = 97,
+    InitCell = 98,
+    ImportBinding = 99,
+    RegisterReExport = 100,
+    RegisterStarExport = 101,
+    FinalizeModule = 102,
 }
 
 impl OpCode {
@@ -205,6 +213,14 @@ impl OpCode {
             92 => Self::DeclareGlobalLexical,
             93 => Self::InitGlobalLexical,
             94 => Self::DeleteGlobal,
+            95 => Self::NewCell,
+            96 => Self::GetCell,
+            97 => Self::SetCell,
+            98 => Self::InitCell,
+            99 => Self::ImportBinding,
+            100 => Self::RegisterReExport,
+            101 => Self::RegisterStarExport,
+            102 => Self::FinalizeModule,
             _ => return None,
         })
     }
@@ -307,6 +323,14 @@ impl OpCode {
             Self::DeclareGlobalLexical => "DECLARE_GLOBAL_LEXICAL",
             Self::InitGlobalLexical => "INIT_GLOBAL_LEXICAL",
             Self::DeleteGlobal => "DELETE_GLOBAL",
+            Self::NewCell => "NEW_CELL",
+            Self::GetCell => "GET_CELL",
+            Self::SetCell => "SET_CELL",
+            Self::InitCell => "INIT_CELL",
+            Self::ImportBinding => "IMPORT_BINDING",
+            Self::RegisterReExport => "REGISTER_REEXPORT",
+            Self::RegisterStarExport => "REGISTER_STAR_EXPORT",
+            Self::FinalizeModule => "FINALIZE_MODULE",
         }
     }
 }
@@ -453,10 +477,12 @@ mod tests {
         assert_eq!(OpCode::from_u8(92), Some(OpCode::DeclareGlobalLexical));
         assert_eq!(OpCode::from_u8(93), Some(OpCode::InitGlobalLexical));
         assert_eq!(OpCode::from_u8(94), Some(OpCode::DeleteGlobal));
-        assert_eq!(OpCode::from_u8(95), None);
+        assert_eq!(OpCode::from_u8(95), Some(OpCode::NewCell));
+        assert_eq!(OpCode::from_u8(102), Some(OpCode::FinalizeModule));
+        assert_eq!(OpCode::from_u8(103), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=94u8 {
+        for v in 0..=102u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());
@@ -469,5 +495,13 @@ mod tests {
         assert_eq!(OpCode::InitTemplateObject.name(), "INIT_TEMPLATE_OBJ");
         assert_eq!(OpCode::InitGlobalLexical.name(), "INIT_GLOBAL_LEXICAL");
         assert_eq!(OpCode::DeleteGlobal.name(), "DELETE_GLOBAL");
+        assert_eq!(OpCode::NewCell.name(), "NEW_CELL");
+        assert_eq!(OpCode::GetCell.name(), "GET_CELL");
+        assert_eq!(OpCode::SetCell.name(), "SET_CELL");
+        assert_eq!(OpCode::InitCell.name(), "INIT_CELL");
+        assert_eq!(OpCode::ImportBinding.name(), "IMPORT_BINDING");
+        assert_eq!(OpCode::RegisterReExport.name(), "REGISTER_REEXPORT");
+        assert_eq!(OpCode::RegisterStarExport.name(), "REGISTER_STAR_EXPORT");
+        assert_eq!(OpCode::FinalizeModule.name(), "FINALIZE_MODULE");
     }
 }

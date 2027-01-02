@@ -154,6 +154,30 @@ pub struct GlobalLexicalBinding {
     pub is_const: bool,
 }
 
+/// A module export table entry. Local exports point directly at the binding
+/// cell; re-exports are symbolic (`specifier` is resolved through the module's
+/// `imports_by_spec` table) and become live cells at module finalization.
+#[derive(Clone, Debug)]
+pub enum ModuleExportEntry {
+    Local { cell: ObjectId },
+    Specifier { specifier: AtomId, name: AtomId },
+    Ambiguous,
+}
+
+/// Per-module state stored in `RealmData::module_records` and rooted by GC.
+#[derive(Clone, Debug)]
+pub struct ModuleRecord {
+    pub namespace: ObjectId,
+    pub canonical_id: String,
+    pub import_meta: ObjectId,
+    pub exports: HashMap<AtomId, ModuleExportEntry>,
+    pub star_specifiers: Vec<AtomId>,
+    pub imports_by_spec: HashMap<AtomId, ObjectId>,
+    pub resolved_exports: HashMap<AtomId, ObjectId>,
+    pub eval_promise: Option<ObjectId>,
+    pub finalized: bool,
+}
+
 #[derive(Debug)]
 pub struct RealmData {
     pub id: RealmId,
@@ -192,6 +216,10 @@ pub struct RealmData {
     /// but not yet initialized.
     pub global_lexicals: HashMap<AtomId, GlobalLexicalBinding>,
     pub module_cache: HashMap<String, ObjectId>,
+    pub module_records: HashMap<ObjectId, ModuleRecord>,
+    /// Reverse map from a binding cell to the (namespace, export name) data
+    /// properties that mirror its value.
+    pub cell_exports: HashMap<ObjectId, Vec<(ObjectId, AtomId)>>,
     pub promise_rejection_tracker: JsValue,
     /// Set by `Runtime::destroy_realm`. Destroyed realms are skipped by GC
     /// root scanning and their slot can be reused by `Runtime::create_realm`.

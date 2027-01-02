@@ -394,8 +394,14 @@ pub enum StmtKind {
     ExportNamed {
         decl: Option<StmtId>,
         specifiers: Vec<ExportSpecifier>,
+        source: Option<AtomId>,
+    },
+    ExportAll {
+        exported: Option<AtomId>,
+        source: AtomId,
     },
     ExportDefault(ExprId),
+    ExportDefaultDecl(StmtId),
 }
 
 #[derive(Debug, Default)]

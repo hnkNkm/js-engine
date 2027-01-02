@@ -54,7 +54,7 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (75ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (90ケース)
 ```
 
 ---
@@ -146,7 +146,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 - ゼロコスト例外テーブル (`ExceptionHandler`) による `try / catch / finally` 実装。
 - Lua方式の **Open / Closed Upvalue** クロージャ、`SuspendedAsyncFrame` による `async / await`。
-- レキシカルに隔離された **ES Modules** (`compile_module` + `ImportModule` / `ExportBinding` + `module_cache` による循環参照対応)。
+- レキシカルに隔離された **ES Modules** (`compile_module` + cell ベース live binding (`NewCell` / `GetCell` / `SetCell` / `InitCell`) + `ImportModule` / `ImportBinding` / `ExportBinding` / `RegisterReExport` / `RegisterStarExport` / `FinalizeModule` + `module_cache` / `module_records` による循環参照対応)。名前付き再エクスポート・`export *` / `export * as`・不変 namespace (`Symbol.toStringTag = "Module"`・非拡張・データプロパティを cell から同期) を実装し、top-level `await` は `SuspendedAsyncFrame` と `MicrotaskQueue` で中断・再開する。module 評価 Promise は namespace で解決され、静的 importer は未完了の非同期依存を待機し、動的 `import()` は評価 Promise に連鎖する。循環参照では実行中スタック上の module を待機せず、未初期化 lexical export の読み出しは TDZ `ReferenceError` を返す。
 - **正規表現エンジン** (`crates/js_vm/src/regexp.rs`): 通常パターンは AST からの前方ワンパスコンパイル + 入力位置ごとの定数世代重複排除 + 非アンカー検索の開始位置同時シードにより `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。後方参照 (`\1`…, `\k<name>`) と後読み (`(?<=...)`/`(?<!...)`) を含むパターンはステップ上限付きバックトラッカで実行し、上限超過時は `RangeError` を返す。
 
 ### 6.3 Fuel ベースの中断制御（ブラウザフリーズ防止）
@@ -168,7 +168,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - `NativeKind` の子（`PromiseSettler` の promise/guard、`PromiseAllStep` / `PromiseAllSettledStep` の配列・remaining・target、`PromiseAnyRejectStep` の配列・remaining・reject、`PromiseFinally` の callback/target、`PromiseFinallyPass` の target/value、`Bound` の target/this/args）と `backing_object` は native 関数エントリのマーク時にトレースされる。`call_native` は実行中の native 関数値を root する。
 - Native 関数エントリは未マークならスイープされ、dead スロットは不活性プレースホルダへクリアしたうえで free-list 再利用される。呼び出し・プロパティ参照・`format_value` は dead/freed ID を安全に扱う（`TypeError` / `undefined` / `[Function]`）。
 - 通常の symbol は値・microtask・オブジェクトのプロパティスロット・生存オブジェクトの `Shape` の symbol キーからマークされ、到達不能なら回収される。well-known symbol と `Symbol.for` レジストリは `scan_roots` で常にマークされる。
-- `RealmData.destroyed` が立った Realm は `scan_roots` から除外され、`global_lexicals` / `module_cache` / `promise_rejection_tracker` はクリアされる。`Runtime::destroy_realm(realm)` はデフォルト Realm (`RealmId(0)`)・不明・破棄済み Realm に対して `false` を返し、破棄済み Realm は `create_realm()` がスロット再利用する。既に `MicrotaskQueue` に積まれたジョブは Realm 情報を持たないため自動除去されない（必要なら呼び出し側でドレインしてから破棄する）。
+- `RealmData.destroyed` が立った Realm は `scan_roots` から除外され、`global_lexicals` / `module_cache` / `module_records` / `cell_exports` / `promise_rejection_tracker` はクリアされる。モジュールの binding cell・namespace・import_meta・評価 Promise、`cell_exports` の逆引き参照、`SuspendedAsyncFrame` / `CallFrame` の `module_ns` は GC ルートとしてトレースされる。`NativeKind::ModuleImportFulfill` は対象 import Promise をトレースする。`Runtime::destroy_realm(realm)` はデフォルト Realm (`RealmId(0)`)・不明・破棄済み Realm に対して `false` を返し、破棄済み Realm は `create_realm()` がスロット再利用する。既に `MicrotaskQueue` に積まれたジョブは Realm 情報を持たないため自動除去されない（必要なら呼び出し側でドレインしてから破棄する）。
 
 ### 7.3 ブラウザ DOM 循環参照の回収 (`HostTrace`)
 `HostObject` トレイトの `fn trace(&self, tracer: &mut dyn TraceSink)` により、`DOM Element -> JS Closure -> Outer Scope -> DOM Element` の言語境界をまたぐ循環参照も確実に回収する。
@@ -179,7 +179,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 
 ### 8.1 Embedder 境界 (`js_vm::embedder` / `js_ffi`)
 - **`Runtime` / `Realm`**: スレッド単位のランタイムと独立したグローバル/プロトタイプ/モジュールキャッシュ空間。`create_realm()` / `destroy_realm(realm)` / `is_realm_alive(realm)` を提供し、破棄済み Realm のスロットは再利用される（`RealmId` インデックスは詰めない）。破棄後は `get_global` が `undefined`、`eval_script` / `eval_module` / `drain_microtasks` がエラーを返す。
-- **`HostHooks`**: `console_log`, `now_millis`, `load_module(referrer, specifier)` を注入可能。
+- **`HostHooks`**: `console_log`, `now_millis`, `resolve_module(referrer, specifier)`, `load_module(referrer, specifier)` を注入可能。
 - **`HostObject` / `HostTrace`**: 外部オブジェクト連携とGCトレース。
 - **`MicrotaskQueue`**: `Promise` および `async`/`await` を HTML Event Loop から駆動 (`drain_microtasks`)。
 - **`js_ffi` C ABI**: `include/js_engine.h` が公開ヘッダ（opaque `js_runtime_t`/`JsRuntimeHandle`、バージョン/ABI マクロ、`JS_ERR_*` ステータス、所有権・スレッド規約）。エクスポート関数: `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`。全エントリは `catch_unwind` でパニックを `JS_ERR_PANIC` に変換し、`Runtime::format_error` によるエラー詳細を保持する。モジュール評価はインラインソースオーバーライド（デフォルト `StdoutHostHooks`、ローダー未設定）に対応。
@@ -222,4 +222,9 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - `Proxy` の全13 trap (`get`/`set`/`has`/`deleteProperty`/`ownKeys`/`getOwnPropertyDescriptor`/`defineProperty`/`getPrototypeOf`/`setPrototypeOf`/`isExtensible`/`preventExtensions`/`apply`/`construct`) を実装し、receiver 引数と `null`/`undefined` trap の target フォールバック、非設定可能/非拡張 target に対する仕様の不変条件（`ownKeys` の重複・欠落・余分、`getOwnPropertyDescriptor` の互換性、`apply`/`construct` の呼び出し可能性・コンストラクタ性など）を `TypeError` で強制。`Reflect.*` は Proxy trap を経由し、`revoke` 済み Proxy では全操作が `TypeError`。
    - `Object.keys`/`values`/`entries`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`getOwnPropertyDescriptor(s)`/`defineProperty`/`assign`/`isExtensible`/`preventExtensions`/`getPrototypeOf`/`setPrototypeOf` と `JSON.stringify` が Proxy の `ownKeys`/`getOwnPropertyDescriptor`/`get`/`set`/`defineProperty` 等を尊重。
    - `structuredClone` は `transfer` で ArrayBuffer をコピーせず移動し元バッファと参照ビューを切断（`byteLength`/`length` を0化）、Error の `name`/`message`/`stack`/`cause`/独自列挙プロパティ（および AggregateError の `errors`）を保持、Map/Set/Date/RegExp/TypedArray/DataView/ArrayBuffer/配列/プレーンオブジェクト/循環を複製し、関数/シンボル/WeakMap/WeakSet/WeakRef/Promise/Proxy/HtmlDda を `TypeError` で拒否。
-   - `stage18_proxy_clone.rs` と Test262 ケース (`built-ins/Proxy/{traps-and-invariants,enumeration-and-json}.js`, `built-ins/structuredClone/{transfer,types-and-errors}.js`) で検証。同梱 Test262 準拠スイートは82ケース。既知の制約として `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap 非対応。
+   - `stage18_proxy_clone.rs` と Test262 ケース (`built-ins/Proxy/{traps-and-invariants,enumeration-and-json}.js`, `built-ins/structuredClone/{transfer,types-and-errors}.js`) で検証。同梱 Test262 準拠スイートは90ケース。既知の制約として `for...in` とオブジェクトスプレッド (`CopyProps`) は VM オペコード側のため Proxy trap 非対応。
+12. **高度な ES Modules 機能（完了）**:
+   - module トップレベル宣言を cell ベース binding (`NewCell` / `GetCell` / `SetCell` / `InitCell`) にし、named / default / namespace import を live binding 化。`export default function/class` の名前付き binding も live。`export *` (default 除外・曖昧名除外・local export 優先)、`export * as ns`、名前付き再エクスポート (`export { a as b } from`) と imported binding の再エクスポートを実装。
+   - namespace は null prototype・非拡張・`Symbol.toStringTag = "Module"` で、export ごとの列挙可能・非書込・非設定データプロパティを cell 更新と同期する (直接 `heap.get_property` からも最新値)。未初期化 lexical export の参照は TDZ `ReferenceError`。ローカル export は依存評価前に部分 finalize して TDZ を維持し、import 解決後に star / re-export を追加して完全 finalize する。
+   - module entry proto を async 対応にし、top-level `await` を既存の `SuspendedAsyncFrame` / `MicrotaskQueue` で再開。`eval_module` / `compile_module` の公開シグネチャは維持し、`eval_module` は namespace を同期返却 (再開は `drain_microtasks`)。module 評価 Promise は namespace で resolve され、静的 importer は pending な依存 Promise を待機、循環中スタック上の module は待機せず、動的 `import()` は評価 Promise に連鎖する。async module の reject は cache 参照・importer・dynamic import に伝播する。
+   - module 早期エラー (module 常時 strict、script での `import`/`export`/top-level `await`、非 async 関数内 `await`、top-level `new.target`、重複 export 名、import binding への代入、未定義 local export) を検証。`stage17_modules_advanced.rs` と Test262 モジュールケース (live bindings / re-exports / namespace / top-level await / dynamic import / negative) で検証。既知の制約: `export *` を含む namespace の own-key 列挙順は定義順 (local export が先) であり規格のソート順ではない。namespace プロパティは非書込データプロパティとして公開され、descriptor の `writable: true` は再現しない。

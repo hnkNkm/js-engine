@@ -195,7 +195,7 @@ pub(crate) fn promise_resolve_value(
     Ok(p)
 }
 
-fn fulfill_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
+pub(crate) fn fulfill_promise(rt: &mut Runtime, promise: ObjectId, value: JsValue) {
     rt.heap.write_barrier(value);
     let ex = rt.heap.objects.get(promise.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {

@@ -109,6 +109,7 @@ pub struct SuspendedAsyncFrame {
     pub this_val: JsValue,
     pub upvalues: Vec<UpvalueId>,
     pub promise: ObjectId,
+    pub module_ns: Option<ObjectId>,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +153,9 @@ pub enum NativeKind {
         target: JsValue,
         bound_this: JsValue,
         bound_args: Vec<JsValue>,
+    },
+    ModuleImportFulfill {
+        promise: ObjectId,
     },
 }
 
@@ -752,6 +756,27 @@ impl Heap {
             slots.values[offset as usize] = value;
         }
         self.objects.get_mut(obj_id.0).shape = next_shape;
+        true
+    }
+
+    /// Updates an existing own data property value, ignoring its writable flag.
+    /// Used internally to keep module namespace data properties synchronized
+    /// with live binding cells.
+    pub fn force_set_own_property_value(
+        &mut self,
+        obj_id: ObjectId,
+        key: PropKey,
+        value: JsValue,
+    ) -> bool {
+        self.write_barrier(value);
+        let rec = *self.objects.get(obj_id.0);
+        let Some(entry) = self.shapes.lookup_entry(rec.shape, key) else {
+            return false;
+        };
+        if entry.flags.is_accessor() {
+            return false;
+        }
+        self.prop_slots.get_mut(rec.slots.0).values[entry.offset as usize] = value;
         true
     }
 

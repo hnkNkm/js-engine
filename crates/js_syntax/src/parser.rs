@@ -65,6 +65,8 @@ pub struct Parser<'a> {
     in_function: bool,
     in_async: bool,
     in_generator: bool,
+    in_class_initializer: bool,
+    new_target_allowed: bool,
     top_level: bool,
     legacy_octal: Vec<Span>,
 }
@@ -91,6 +93,8 @@ impl<'a> Parser<'a> {
             in_function: false,
             in_async: false,
             in_generator: false,
+            in_class_initializer: false,
+            new_target_allowed: false,
             top_level: false,
             legacy_octal: Vec::new(),
         }
@@ -212,6 +216,9 @@ impl<'a> Parser<'a> {
         self.validate_scope_legacy()?;
         let strict = self.strict;
         Validator::new(self.arena, self.atoms, strict).validate_stmts(&body)?;
+        if self.is_module {
+            self.validate_module_exports(&body)?;
+        }
         Ok(Program {
             body,
             is_strict: strict,
@@ -527,11 +534,29 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_function_decl(&mut self, is_async: bool, start: Span) -> Result<StmtId, ParseError> {
+        self.parse_function_decl_opt(is_async, start, true)
+    }
+
+    fn parse_function_decl_opt(
+        &mut self,
+        is_async: bool,
+        start: Span,
+        require_name: bool,
+    ) -> Result<StmtId, ParseError> {
         self.expect(TokenKind::Function, "expected 'function'")?;
         let is_generator = self.eat(TokenKind::Star);
-        let (name, _) = self.expect_ident("expected function name")?;
-        let data =
-            self.parse_function_params_and_body(Some(name), start, is_async, is_generator)?;
+        let name = if let TokenKind::Ident(atom) = self.cur().kind {
+            self.advance();
+            Some(atom)
+        } else if require_name {
+            return Err(ParseError {
+                message: "expected function name".into(),
+                span: self.cur().span,
+            });
+        } else {
+            None
+        };
+        let data = self.parse_function_params_and_body(name, start, is_async, is_generator)?;
         let span = data.span;
         Ok(self.arena.alloc_stmt(StmtKind::FunctionDecl(data), span))
     }
@@ -582,10 +607,12 @@ impl<'a> Parser<'a> {
         let saved_in_function = self.in_function;
         let saved_in_async = self.in_async;
         let saved_in_generator = self.in_generator;
+        let saved_new_target = self.new_target_allowed;
         let saved_legacy = std::mem::take(&mut self.legacy_octal);
         self.in_function = true;
         self.in_async = is_async;
         self.in_generator = is_generator;
+        self.new_target_allowed = true;
         let result = (|| -> Result<FunctionData, ParseError> {
             let params = self.parse_param_list()?;
             let (body, use_strict_directive) = self.parse_function_body_block()?;
@@ -619,8 +646,87 @@ impl<'a> Parser<'a> {
         self.in_function = saved_in_function;
         self.in_async = saved_in_async;
         self.in_generator = saved_in_generator;
+        self.new_target_allowed = saved_new_target;
         self.legacy_octal = saved_legacy;
         result
+    }
+
+    fn expect_module_name(&mut self, message: &str) -> Result<(AtomId, Span), ParseError> {
+        match self.cur().kind {
+            TokenKind::Ident(atom) => {
+                let tok = self.advance();
+                Ok((atom, tok.span))
+            }
+            TokenKind::Default => {
+                let tok = self.advance();
+                Ok((AtomId::DEFAULT, tok.span))
+            }
+            _ => Err(ParseError {
+                message: message.into(),
+                span: self.cur().span,
+            }),
+        }
+    }
+
+    fn validate_module_exports(&self, body: &[StmtId]) -> Result<(), ParseError> {
+        let mut exported: Vec<(AtomId, Span)> = Vec::new();
+        for &stmt_id in body {
+            let stmt = self.arena.stmt(stmt_id);
+            match &stmt.kind {
+                StmtKind::ExportNamed {
+                    decl, specifiers, ..
+                } => {
+                    if let Some(decl_id) = decl {
+                        let decl_stmt = self.arena.stmt(*decl_id);
+                        let mut names = Vec::new();
+                        match &decl_stmt.kind {
+                            StmtKind::VarDecl { decls, .. } => {
+                                for d in decls {
+                                    collect_binding_names(&d.pattern, &mut names);
+                                }
+                            }
+                            StmtKind::FunctionDecl(data) => {
+                                if let Some(name) = data.name {
+                                    names.push(name);
+                                }
+                            }
+                            StmtKind::ClassDecl(data) => {
+                                if let Some(name) = data.name {
+                                    names.push(name);
+                                }
+                            }
+                            _ => {}
+                        }
+                        for name in names {
+                            exported.push((name, decl_stmt.span));
+                        }
+                    }
+                    for spec in specifiers {
+                        exported.push((spec.exported, stmt.span));
+                    }
+                }
+                StmtKind::ExportAll {
+                    exported: Some(name),
+                    ..
+                } => exported.push((*name, stmt.span)),
+                StmtKind::ExportAll { exported: None, .. } => {}
+                StmtKind::ExportDefault(_) | StmtKind::ExportDefaultDecl(_) => {
+                    exported.push((AtomId::DEFAULT, stmt.span));
+                }
+                _ => {}
+            }
+        }
+        let mut seen: Vec<AtomId> = Vec::new();
+        for (name, span) in exported {
+            if seen.contains(&name) {
+                return Err(ParseError {
+                    message: format!("Duplicate export of '{}'", self.atoms.get(name)),
+                    span,
+                });
+            }
+            seen.push(name);
+        }
+        Ok(())
     }
 
     fn parse_import(&mut self) -> Result<StmtId, ParseError> {
@@ -650,11 +756,18 @@ impl<'a> Parser<'a> {
                 specifiers.push(ImportSpecifier::Namespace(local));
             } else if self.eat(TokenKind::LBrace) {
                 while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
-                    let (imported, _) = self.expect_ident("expected imported binding name")?;
+                    let (imported, imported_span) =
+                        self.expect_module_name("expected imported binding name")?;
                     let local = if self.is_ident_text(self.cur(), "as") {
                         self.advance();
                         self.expect_ident("expected local binding name")?.0
                     } else {
+                        if imported == AtomId::DEFAULT {
+                            return Err(ParseError {
+                                message: "expected local binding name for 'default'".into(),
+                                span: imported_span,
+                            });
+                        }
                         imported
                     };
                     specifiers.push(ImportSpecifier::Named { imported, local });
@@ -694,6 +807,31 @@ impl<'a> Parser<'a> {
     fn parse_export(&mut self) -> Result<StmtId, ParseError> {
         let start = self.advance().span;
         if self.eat(TokenKind::Default) {
+            let is_async_fn = self.is_ident_text(self.cur(), "async")
+                && self.peek_at(1).kind == TokenKind::Function
+                && !self.peek_at(1).had_newline_before;
+            if self.check(TokenKind::Function) || is_async_fn {
+                let fstart = if is_async_fn {
+                    let s = self.cur().span;
+                    self.advance();
+                    s
+                } else {
+                    self.cur().span
+                };
+                let inner = self.parse_function_decl_opt(is_async_fn, fstart, false)?;
+                let end = self.arena.stmt(inner).span;
+                return Ok(self
+                    .arena
+                    .alloc_stmt(StmtKind::ExportDefaultDecl(inner), start.merge(end)));
+            }
+            if self.check(TokenKind::Class) {
+                let data = self.parse_class(false)?;
+                let span = data.span;
+                let inner = self.arena.alloc_stmt(StmtKind::ClassDecl(data), span);
+                return Ok(self
+                    .arena
+                    .alloc_stmt(StmtKind::ExportDefaultDecl(inner), start.merge(span)));
+            }
             let expr = self.parse_assignment()?;
             let end = self.arena.expr(expr).span;
             self.eat_semicolon_asi();
@@ -701,13 +839,39 @@ impl<'a> Parser<'a> {
                 .arena
                 .alloc_stmt(StmtKind::ExportDefault(expr), start.merge(end)));
         }
+        if self.eat(TokenKind::Star) {
+            let exported = if self.is_ident_text(self.cur(), "as") {
+                self.advance();
+                Some(self.expect_module_name("expected namespace export name")?.0)
+            } else {
+                None
+            };
+            if !self.is_ident_text(self.cur(), "from") {
+                return Err(ParseError {
+                    message: "expected 'from' in export *".into(),
+                    span: self.cur().span,
+                });
+            }
+            self.advance();
+            let TokenKind::String(source) = self.cur().kind else {
+                return Err(ParseError {
+                    message: "expected module specifier string".into(),
+                    span: self.cur().span,
+                });
+            };
+            let end = self.advance().span;
+            self.eat_semicolon_asi();
+            return Ok(self
+                .arena
+                .alloc_stmt(StmtKind::ExportAll { exported, source }, start.merge(end)));
+        }
         if self.eat(TokenKind::LBrace) {
             let mut specifiers = Vec::new();
             while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
-                let (local, _) = self.expect_ident("expected export binding name")?;
+                let (local, _) = self.expect_module_name("expected export binding name")?;
                 let exported = if self.is_ident_text(self.cur(), "as") {
                     self.advance();
-                    self.expect_ident("expected exported alias name")?.0
+                    self.expect_module_name("expected exported alias name")?.0
                 } else {
                     local
                 };
@@ -719,11 +883,34 @@ impl<'a> Parser<'a> {
             let end = self
                 .expect(TokenKind::RBrace, "expected '}' in export")?
                 .span;
+            let source = if self.is_ident_text(self.cur(), "from") {
+                self.advance();
+                let TokenKind::String(src) = self.cur().kind else {
+                    return Err(ParseError {
+                        message: "expected module specifier string".into(),
+                        span: self.cur().span,
+                    });
+                };
+                let src_end = self.advance().span;
+                self.eat_semicolon_asi();
+                let span = start.merge(src_end);
+                return Ok(self.arena.alloc_stmt(
+                    StmtKind::ExportNamed {
+                        decl: None,
+                        specifiers,
+                        source: Some(src),
+                    },
+                    span,
+                ));
+            } else {
+                None
+            };
             self.eat_semicolon_asi();
             return Ok(self.arena.alloc_stmt(
                 StmtKind::ExportNamed {
                     decl: None,
                     specifiers,
+                    source,
                 },
                 start.merge(end),
             ));
@@ -734,6 +921,7 @@ impl<'a> Parser<'a> {
             StmtKind::ExportNamed {
                 decl: Some(decl),
                 specifiers: Vec::new(),
+                source: None,
             },
             start.merge(end),
         ))
@@ -789,13 +977,19 @@ impl<'a> Parser<'a> {
                 let saved_in_function = self.in_function;
                 let saved_in_async = self.in_async;
                 let saved_in_generator = self.in_generator;
+                let saved_class_init = self.in_class_initializer;
+                let saved_new_target = self.new_target_allowed;
                 self.in_function = false;
                 self.in_async = false;
                 self.in_generator = false;
+                self.in_class_initializer = true;
+                self.new_target_allowed = false;
                 let block = self.parse_block();
                 self.in_function = saved_in_function;
                 self.in_async = saved_in_async;
                 self.in_generator = saved_in_generator;
+                self.in_class_initializer = saved_class_init;
+                self.new_target_allowed = saved_new_target;
                 static_items.push(ClassStaticItem::Block(block?));
                 continue;
             }
@@ -871,13 +1065,19 @@ impl<'a> Parser<'a> {
                     let saved_in_function = self.in_function;
                     let saved_in_async = self.in_async;
                     let saved_in_generator = self.in_generator;
+                    let saved_class_init = self.in_class_initializer;
+                    let saved_new_target = self.new_target_allowed;
                     self.in_function = false;
                     self.in_async = false;
                     self.in_generator = false;
+                    self.in_class_initializer = true;
+                    self.new_target_allowed = false;
                     let init = self.parse_assignment();
                     self.in_function = saved_in_function;
                     self.in_async = saved_in_async;
                     self.in_generator = saved_in_generator;
+                    self.in_class_initializer = saved_class_init;
+                    self.new_target_allowed = saved_new_target;
                     Some(init?)
                 } else {
                     None
@@ -1269,6 +1469,7 @@ impl<'a> Parser<'a> {
         let saved_in_function = self.in_function;
         let saved_in_async = self.in_async;
         let saved_in_generator = self.in_generator;
+        let saved_new_target = self.new_target_allowed;
         let saved_legacy = std::mem::take(&mut self.legacy_octal);
         let mut is_async = false;
         if self.is_ident_text(self.cur(), "async")
@@ -1362,6 +1563,7 @@ impl<'a> Parser<'a> {
         self.in_function = saved_in_function;
         self.in_async = saved_in_async;
         self.in_generator = saved_in_generator;
+        self.new_target_allowed = saved_new_target;
         self.legacy_octal = saved_legacy;
         match parsed {
             Ok(Some(data)) => {
@@ -1515,9 +1717,12 @@ impl<'a> Parser<'a> {
     fn parse_unary(&mut self) -> Result<ExprId, ParseError> {
         let start = self.cur().span;
         if self.check(TokenKind::Await) {
-            if !self.in_async {
+            let top_level_await = self.is_module && !self.in_function && !self.in_class_initializer;
+            if !self.in_async && !top_level_await {
                 return Err(ParseError {
-                    message: "await is only valid in async functions".into(),
+                    message:
+                        "await is only valid in async functions and at the top level of modules"
+                            .into(),
                     span: start,
                 });
             }
@@ -1943,6 +2148,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::New if self.peek_at(1).kind == TokenKind::Dot => {
                 let start = self.advance().span;
+                if !self.new_target_allowed {
+                    return Err(ParseError {
+                        message: "new.target is only valid inside functions".into(),
+                        span: start,
+                    });
+                }
                 self.advance(); // '.'
                 let tok = self.cur();
                 if let TokenKind::Ident(atom) = tok.kind {
@@ -2669,16 +2880,24 @@ impl<'a> Validator<'a> {
                 }
                 Ok(())
             }
-            StmtKind::ExportNamed { decl, specifiers } => {
+            StmtKind::ExportNamed {
+                decl,
+                specifiers,
+                source,
+            } => {
                 if let Some(decl) = decl {
                     self.validate_stmt(*decl)?;
                 }
                 for spec in specifiers {
-                    self.check_reference_name(spec.local, span)?;
+                    if source.is_none() {
+                        self.check_reference_name(spec.local, span)?;
+                    }
                 }
                 Ok(())
             }
+            StmtKind::ExportAll { .. } => Ok(()),
             StmtKind::ExportDefault(expr) => self.validate_expr(*expr),
+            StmtKind::ExportDefaultDecl(inner) => self.validate_stmt(*inner),
         }
     }
 
@@ -3154,10 +3373,16 @@ mod tests {
             ImportSpecifier::Named { imported, local }
                 if atoms.get(*imported) == "a" && atoms.get(*local) == "b"
         ));
-        let StmtKind::ExportNamed { decl, specifiers } = &arena.stmt(program.body[1]).kind else {
+        let StmtKind::ExportNamed {
+            decl,
+            specifiers,
+            source,
+        } = &arena.stmt(program.body[1]).kind
+        else {
             panic!("expected named export");
         };
         assert!(decl.is_none());
+        assert!(source.is_none());
         assert_eq!(specifiers.len(), 1);
         assert_eq!(atoms.get(specifiers[0].local), "b");
         assert_eq!(atoms.get(specifiers[0].exported), "c");
@@ -3180,10 +3405,16 @@ mod tests {
         };
         assert!(specifiers.is_empty());
         assert_eq!(atoms.get(*source), "side");
-        let StmtKind::ExportNamed { decl, specifiers } = &arena.stmt(program.body[2]).kind else {
+        let StmtKind::ExportNamed {
+            decl,
+            specifiers,
+            source,
+        } = &arena.stmt(program.body[2]).kind
+        else {
             panic!("expected exported declaration");
         };
         assert!(specifiers.is_empty());
+        assert!(source.is_none());
         let decl_id = decl.expect("missing exported declaration");
         let StmtKind::VarDecl {
             kind: VarKind::Const,
@@ -3195,6 +3426,125 @@ mod tests {
         assert_eq!(decls.len(), 1);
         let init = decls[0].init.expect("missing initializer");
         assert!(matches!(&arena.expr(init).kind, ExprKind::Int(2)));
+    }
+
+    #[test]
+    fn parses_reexports_export_star_and_default_declarations() {
+        let (program, arena, atoms) = parse_module_src(
+            r#"
+            import def, { default as d, a as b } from "m";
+            export * from "a";
+            export * as all from "c";
+            export { x, y as z, default as d2 } from "b";
+            export default function f() { return 1; }
+            "#,
+        );
+        assert_eq!(program.body.len(), 5);
+        let StmtKind::Import { specifiers, .. } = &arena.stmt(program.body[0]).kind else {
+            panic!("expected import");
+        };
+        assert_eq!(specifiers.len(), 3);
+        assert!(matches!(&specifiers[0], ImportSpecifier::Default(a) if atoms.get(*a) == "def"));
+        assert!(matches!(
+            &specifiers[1],
+            ImportSpecifier::Named { imported, local }
+                if *imported == AtomId::DEFAULT && atoms.get(*local) == "d"
+        ));
+        assert!(matches!(
+            &specifiers[2],
+            ImportSpecifier::Named { imported, local }
+                if atoms.get(*imported) == "a" && atoms.get(*local) == "b"
+        ));
+
+        let StmtKind::ExportAll { exported, source } = &arena.stmt(program.body[1]).kind else {
+            panic!("expected export *");
+        };
+        assert!(exported.is_none());
+        assert_eq!(atoms.get(*source), "a");
+
+        let StmtKind::ExportAll {
+            exported: Some(all),
+            source,
+        } = &arena.stmt(program.body[2]).kind
+        else {
+            panic!("expected export * as");
+        };
+        assert_eq!(atoms.get(*all), "all");
+        assert_eq!(atoms.get(*source), "c");
+
+        let StmtKind::ExportNamed {
+            decl,
+            specifiers,
+            source: Some(source),
+        } = &arena.stmt(program.body[3]).kind
+        else {
+            panic!("expected named re-export");
+        };
+        assert!(decl.is_none());
+        assert_eq!(atoms.get(*source), "b");
+        assert_eq!(specifiers.len(), 3);
+        assert_eq!(atoms.get(specifiers[0].local), "x");
+        assert_eq!(atoms.get(specifiers[1].exported), "z");
+        assert_eq!(specifiers[2].local, AtomId::DEFAULT);
+        assert_eq!(atoms.get(specifiers[2].exported), "d2");
+
+        let StmtKind::ExportDefaultDecl(inner) = &arena.stmt(program.body[4]).kind else {
+            panic!("expected default function declaration");
+        };
+        let StmtKind::FunctionDecl(data) = &arena.stmt(*inner).kind else {
+            panic!("expected function declaration");
+        };
+        assert_eq!(data.name.map(|a| atoms.get(a)), Some("f"));
+
+        let (program, arena, _) = parse_module_src("export default class {}");
+        assert_eq!(program.body.len(), 1);
+        let StmtKind::ExportDefaultDecl(inner) = &arena.stmt(program.body[0]).kind else {
+            panic!("expected default class declaration");
+        };
+        let StmtKind::ClassDecl(data) = &arena.stmt(*inner).kind else {
+            panic!("expected class declaration");
+        };
+        assert!(data.name.is_none());
+
+        let (program, arena, _) = parse_module_src("export default function () {}");
+        assert_eq!(program.body.len(), 1);
+        let StmtKind::ExportDefaultDecl(inner) = &arena.stmt(program.body[0]).kind else {
+            panic!("expected default function declaration");
+        };
+        let StmtKind::FunctionDecl(data) = &arena.stmt(*inner).kind else {
+            panic!("expected function declaration");
+        };
+        assert!(data.name.is_none());
+
+        let (program, arena, _) = parse_module_src(
+            r#"
+            export const x = await Promise.resolve(1);
+            async function f() { await 1; }
+            function g() { return () => new.target; }
+            "#,
+        );
+        assert_eq!(program.body.len(), 3);
+        assert!(matches!(
+            &arena.stmt(program.body[0]).kind,
+            StmtKind::ExportNamed { .. }
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_module_await_new_target_and_duplicate_exports() {
+        let _ = parse_err("await 1;");
+        for src in [
+            "function f() { await 1; }",
+            "class C { static { await 1; } }",
+            "export const x = 1; export { x };",
+            "export default 1; export default 2;",
+            "export * as ns from \"a\"; export const ns = 1;",
+            "new.target;",
+            "const f = () => new.target;",
+            "class C { x = new.target; }",
+        ] {
+            let _ = parse_module_err(src);
+        }
     }
 
     #[test]
