@@ -2991,14 +2991,33 @@ impl FnCompiler {
                 target,
                 iterable,
                 body,
+                is_await,
             } => {
+                // Limitation: iterator close (`return()`) on abrupt exit
+                // (break/continue/throw/return) is not implemented for either
+                // sync or async for-of; the loop simply jumps out.
                 self.begin_scope();
                 let iter_reg = self.alloc_temp(stmt.span)?;
                 let val_reg = self.alloc_temp(stmt.span)?;
                 let done_reg = self.alloc_temp(stmt.span)?;
+                let awaited_reg = if *is_await {
+                    Some(self.alloc_temp(stmt.span)?)
+                } else {
+                    None
+                };
+                let tmp_reg = if *is_await {
+                    Some(self.alloc_temp(stmt.span)?)
+                } else {
+                    None
+                };
                 let obj_reg = self.alloc_temp(stmt.span)?;
                 self.compile_expr(*iterable, obj_reg, arena, builder)?;
-                self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
+                let get_iter_op = if *is_await {
+                    OpCode::GetAsyncIterator
+                } else {
+                    OpCode::GetIterator
+                };
+                self.emit(Instruction::abc(get_iter_op, iter_reg, obj_reg, 0));
                 self.next_reg = obj_reg;
 
                 let labels = std::mem::take(&mut self.pending_labels);
@@ -3012,13 +3031,37 @@ impl FnCompiler {
                     continue_jumps: Vec::new(),
                 });
 
-                self.emit(Instruction::abc(
-                    OpCode::IteratorNext,
-                    val_reg,
-                    done_reg,
-                    iter_reg,
-                ));
-                let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                let exit_jmp;
+                if *is_await {
+                    let awaited_reg = awaited_reg.unwrap();
+                    let tmp_reg = tmp_reg.unwrap();
+                    let done_const = self.add_const(Constant::Atom(AtomId::DONE), stmt.span)?;
+                    let done_ic = self.alloc_ic_slot(stmt.span)?;
+                    let value_const = self.add_const(Constant::Atom(AtomId::VALUE), stmt.span)?;
+                    let value_ic = self.alloc_ic_slot(stmt.span)?;
+                    self.emit(Instruction::abc(
+                        OpCode::CallIteratorNext,
+                        tmp_reg,
+                        iter_reg,
+                        0,
+                    ));
+                    self.emit(Instruction::abc(OpCode::Await, awaited_reg, tmp_reg, 0));
+                    self.emit(Instruction::abc(OpCode::RequireObject, awaited_reg, 0, 0));
+                    self.emit(Instruction::abc(OpCode::GetProp, done_reg, awaited_reg, 0));
+                    self.emit(Instruction::prop_extra(done_const, done_ic));
+                    exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                    self.emit(Instruction::abc(OpCode::GetProp, tmp_reg, awaited_reg, 0));
+                    self.emit(Instruction::prop_extra(value_const, value_ic));
+                    self.emit(Instruction::abc(OpCode::Await, val_reg, tmp_reg, 0));
+                } else {
+                    self.emit(Instruction::abc(
+                        OpCode::IteratorNext,
+                        val_reg,
+                        done_reg,
+                        iter_reg,
+                    ));
+                    exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                }
 
                 self.begin_scope();
                 if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
@@ -3454,32 +3497,81 @@ impl FnCompiler {
             ExprKind::Yield { arg, delegate } => {
                 let saved = self.next_reg;
                 if *delegate {
-                    let iter_reg = self.alloc_temp(span)?;
-                    let val_reg = self.alloc_temp(span)?;
-                    let done_reg = self.alloc_temp(span)?;
-                    let recv_reg = self.alloc_temp(span)?;
-                    let obj_reg = self.alloc_temp(span)?;
-                    if let Some(expr_id) = arg {
-                        self.compile_expr(*expr_id, obj_reg, arena, builder)?;
+                    if self.is_async && self.is_generator {
+                        // Limitation: like sync yield*, received next/throw/return
+                        // values are not forwarded to the delegated iterator; this
+                        // loop only iterates (async or sync) and awaits yielded values.
+                        let iter_reg = self.alloc_temp(span)?;
+                        let awaited_reg = self.alloc_temp(span)?;
+                        let val_reg = self.alloc_temp(span)?;
+                        let done_reg = self.alloc_temp(span)?;
+                        let recv_reg = self.alloc_temp(span)?;
+                        let obj_reg = self.alloc_temp(span)?;
+                        if let Some(expr_id) = arg {
+                            self.compile_expr(*expr_id, obj_reg, arena, builder)?;
+                        } else {
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
+                        }
+                        let done_const = self.add_const(Constant::Atom(AtomId::DONE), span)?;
+                        let done_ic = self.alloc_ic_slot(span)?;
+                        let value_const = self.add_const(Constant::Atom(AtomId::VALUE), span)?;
+                        let value_ic = self.alloc_ic_slot(span)?;
+                        self.emit(Instruction::abc(
+                            OpCode::GetAsyncIterator,
+                            iter_reg,
+                            obj_reg,
+                            0,
+                        ));
+                        let loop_start = self.code.len();
+                        self.emit(Instruction::abc(
+                            OpCode::CallIteratorNext,
+                            awaited_reg,
+                            iter_reg,
+                            0,
+                        ));
+                        self.emit(Instruction::abc(OpCode::Await, awaited_reg, awaited_reg, 0));
+                        self.emit(Instruction::abc(OpCode::RequireObject, awaited_reg, 0, 0));
+                        self.emit(Instruction::abc(OpCode::GetProp, done_reg, awaited_reg, 0));
+                        self.emit(Instruction::prop_extra(done_const, done_ic));
+                        self.emit(Instruction::abc(OpCode::GetProp, val_reg, awaited_reg, 0));
+                        self.emit(Instruction::prop_extra(value_const, value_ic));
+                        let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                        self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
+                        let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                        self.patch_jump(back_jmp, loop_start, span)?;
+                        let end_pc = self.code.len();
+                        self.patch_jump(exit_jmp, end_pc, span)?;
+                        if dst != val_reg {
+                            self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+                        }
                     } else {
-                        self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
-                    }
-                    self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
-                    let loop_start = self.code.len();
-                    self.emit(Instruction::abc(
-                        OpCode::IteratorNext,
-                        val_reg,
-                        done_reg,
-                        iter_reg,
-                    ));
-                    let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
-                    self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
-                    let back_jmp = self.emit_jump(OpCode::Jump, 0);
-                    self.patch_jump(back_jmp, loop_start, span)?;
-                    let end_pc = self.code.len();
-                    self.patch_jump(exit_jmp, end_pc, span)?;
-                    if dst != val_reg {
-                        self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+                        let iter_reg = self.alloc_temp(span)?;
+                        let val_reg = self.alloc_temp(span)?;
+                        let done_reg = self.alloc_temp(span)?;
+                        let recv_reg = self.alloc_temp(span)?;
+                        let obj_reg = self.alloc_temp(span)?;
+                        if let Some(expr_id) = arg {
+                            self.compile_expr(*expr_id, obj_reg, arena, builder)?;
+                        } else {
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
+                        }
+                        self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
+                        let loop_start = self.code.len();
+                        self.emit(Instruction::abc(
+                            OpCode::IteratorNext,
+                            val_reg,
+                            done_reg,
+                            iter_reg,
+                        ));
+                        let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                        self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
+                        let back_jmp = self.emit_jump(OpCode::Jump, 0);
+                        self.patch_jump(back_jmp, loop_start, span)?;
+                        let end_pc = self.code.len();
+                        self.patch_jump(exit_jmp, end_pc, span)?;
+                        if dst != val_reg {
+                            self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
+                        }
                     }
                 } else {
                     let val_reg = self.alloc_temp(span)?;

@@ -57,7 +57,8 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::Return
             | OpCode::LoadArguments
             | OpCode::LoadNewTarget
-            | OpCode::LoadImportMeta => {
+            | OpCode::LoadImportMeta
+            | OpCode::RequireObject => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} r{}", op.name(), inst.a());
             }
             OpCode::FinalizeModule => {
@@ -183,6 +184,8 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::SpreadPush
             | OpCode::CopyProps
             | OpCode::GetIterator
+            | OpCode::GetAsyncIterator
+            | OpCode::CallIteratorNext
             | OpCode::SetClassProto
             | OpCode::GetSuperProp
             | OpCode::SuperConstruct

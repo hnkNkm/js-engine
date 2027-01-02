@@ -112,6 +112,9 @@ pub enum OpCode {
     RegisterReExport = 100,
     RegisterStarExport = 101,
     FinalizeModule = 102,
+    GetAsyncIterator = 103,
+    CallIteratorNext = 104,
+    RequireObject = 105,
 }
 
 impl OpCode {
@@ -221,6 +224,9 @@ impl OpCode {
             100 => Self::RegisterReExport,
             101 => Self::RegisterStarExport,
             102 => Self::FinalizeModule,
+            103 => Self::GetAsyncIterator,
+            104 => Self::CallIteratorNext,
+            105 => Self::RequireObject,
             _ => return None,
         })
     }
@@ -331,6 +337,9 @@ impl OpCode {
             Self::RegisterReExport => "REGISTER_REEXPORT",
             Self::RegisterStarExport => "REGISTER_STAR_EXPORT",
             Self::FinalizeModule => "FINALIZE_MODULE",
+            Self::GetAsyncIterator => "GET_ASYNC_ITERATOR",
+            Self::CallIteratorNext => "CALL_ITER_NEXT",
+            Self::RequireObject => "REQUIRE_OBJECT",
         }
     }
 }
@@ -479,10 +488,13 @@ mod tests {
         assert_eq!(OpCode::from_u8(94), Some(OpCode::DeleteGlobal));
         assert_eq!(OpCode::from_u8(95), Some(OpCode::NewCell));
         assert_eq!(OpCode::from_u8(102), Some(OpCode::FinalizeModule));
-        assert_eq!(OpCode::from_u8(103), None);
+        assert_eq!(OpCode::from_u8(103), Some(OpCode::GetAsyncIterator));
+        assert_eq!(OpCode::from_u8(104), Some(OpCode::CallIteratorNext));
+        assert_eq!(OpCode::from_u8(105), Some(OpCode::RequireObject));
+        assert_eq!(OpCode::from_u8(106), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=102u8 {
+        for v in 0..=105u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());
@@ -503,5 +515,8 @@ mod tests {
         assert_eq!(OpCode::RegisterReExport.name(), "REGISTER_REEXPORT");
         assert_eq!(OpCode::RegisterStarExport.name(), "REGISTER_STAR_EXPORT");
         assert_eq!(OpCode::FinalizeModule.name(), "FINALIZE_MODULE");
+        assert_eq!(OpCode::GetAsyncIterator.name(), "GET_ASYNC_ITERATOR");
+        assert_eq!(OpCode::CallIteratorNext.name(), "CALL_ITER_NEXT");
+        assert_eq!(OpCode::RequireObject.name(), "REQUIRE_OBJECT");
     }
 }

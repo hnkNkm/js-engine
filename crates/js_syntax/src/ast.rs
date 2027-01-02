@@ -366,6 +366,7 @@ pub enum StmtKind {
         target: BindingPattern,
         iterable: ExprId,
         body: StmtId,
+        is_await: bool,
     },
     Switch {
         discriminant: ExprId,

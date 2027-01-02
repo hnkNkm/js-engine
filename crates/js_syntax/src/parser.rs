@@ -1215,6 +1215,21 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Result<StmtId, ParseError> {
         let start = self.advance().span;
+        let is_await = if self.check(TokenKind::Await) {
+            let await_tok = self.advance();
+            let top_level_await = self.is_module && !self.in_function && !self.in_class_initializer;
+            if !self.in_async && !top_level_await {
+                return Err(ParseError {
+                    message:
+                        "for await is only valid in async functions and at the top level of modules"
+                            .into(),
+                    span: await_tok.span,
+                });
+            }
+            true
+        } else {
+            false
+        };
         self.expect(TokenKind::LParen, "expected '(' after 'for'")?;
 
         let saved_pos = self.pos;
@@ -1232,6 +1247,12 @@ impl<'a> Parser<'a> {
             ) {
                 if let Ok(pattern) = self.parse_binding_pattern() {
                     if self.eat(TokenKind::In) {
+                        if is_await {
+                            return Err(ParseError {
+                                message: "for await loop cannot use 'in'".into(),
+                                span: self.prev().span,
+                            });
+                        }
                         if let BindingPattern::Ident(name) = pattern {
                             let object = self.parse_expression()?;
                             self.expect(TokenKind::RParen, "expected ')' after for-in")?;
@@ -1259,6 +1280,7 @@ impl<'a> Parser<'a> {
                                 target: pattern,
                                 iterable,
                                 body,
+                                is_await,
                             },
                             start.merge(end),
                         ));
@@ -1268,6 +1290,12 @@ impl<'a> Parser<'a> {
             self.pos = saved_pos;
         } else if matches!(self.cur().kind, TokenKind::Ident(_)) {
             if self.peek_at(1).kind == TokenKind::In {
+                if is_await {
+                    return Err(ParseError {
+                        message: "for await loop cannot use 'in'".into(),
+                        span: self.peek_at(1).span,
+                    });
+                }
                 let (name, _) = self.expect_ident("expected loop variable")?;
                 self.advance();
                 let object = self.parse_expression()?;
@@ -1297,10 +1325,18 @@ impl<'a> Parser<'a> {
                         target: BindingPattern::Ident(name),
                         iterable,
                         body,
+                        is_await,
                     },
                     start.merge(end),
                 ));
             }
+        }
+
+        if is_await {
+            return Err(ParseError {
+                message: "for await requires a for-of loop".into(),
+                span: start,
+            });
         }
 
         let init = match self.cur().kind {
@@ -2865,6 +2901,7 @@ impl<'a> Validator<'a> {
                 target,
                 iterable,
                 body,
+                ..
             } => {
                 if var_kind.is_some() {
                     self.validate_binding(target, span)?;

@@ -615,6 +615,8 @@ pub struct RealmData {
     pub bigint_proto: ObjectId,
     pub function_proto: ObjectId,
     pub generator_proto: ObjectId,
+    pub async_iterator_proto: ObjectId,
+    pub async_generator_proto: ObjectId,
     pub date_proto: ObjectId,
     pub promise_proto: ObjectId,
     pub regexp_proto: ObjectId,

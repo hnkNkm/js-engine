@@ -148,7 +148,13 @@ fn proto_to_string(
                 crate::heap::ExoticData::Error { .. } => "[object Error]",
                 crate::heap::ExoticData::Date(_) => "[object Date]",
                 crate::heap::ExoticData::Promise(_) => "[object Promise]",
-                crate::heap::ExoticData::Generator(_) => "[object Generator]",
+                crate::heap::ExoticData::Generator(gen) => {
+                    if gen.is_async {
+                        "[object AsyncGenerator]"
+                    } else {
+                        "[object Generator]"
+                    }
+                }
                 crate::heap::ExoticData::RegExp(_) => "[object RegExp]",
                 crate::heap::ExoticData::Map(_) => "[object Map]",
                 crate::heap::ExoticData::Set(_) => "[object Set]",

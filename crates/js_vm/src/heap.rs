@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use js_bytecode::FunctionProto;
@@ -11,6 +12,7 @@ use crate::arena::{
 };
 use crate::bigint::JsBigInt;
 use crate::builtins::collections::{MapRecord, SetRecord};
+use crate::builtins::generator::ResumeMode;
 use crate::builtins::promise::PromiseRecord;
 use crate::builtins::typed_array::TypedArrayRecord;
 use crate::embedder::{HostObject, VmError};
@@ -55,17 +57,27 @@ pub enum GeneratorStatus {
 }
 
 #[derive(Clone, Debug)]
+pub struct AsyncGeneratorRequest {
+    pub promise: ObjectId,
+    pub mode: ResumeMode,
+    pub arg: JsValue,
+}
+
+#[derive(Clone, Debug)]
 pub struct GeneratorState {
     pub status: GeneratorStatus,
     pub proto_id: u32,
     pub func_val: JsValue,
     pub realm: RealmId,
+    pub is_async: bool,
     pub pc: usize,
     pub resume_reg: usize,
     pub regs: Vec<JsValue>,
     pub this_val: JsValue,
     pub upvalues: Vec<UpvalueId>,
     pub raw_args: Vec<JsValue>,
+    pub requests: VecDeque<AsyncGeneratorRequest>,
+    pub current_request: Option<ObjectId>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +110,12 @@ pub enum ExoticData {
     HtmlDda,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspendedAsyncKind {
+    Await,
+    Yield,
+}
+
 #[derive(Clone, Debug)]
 pub struct SuspendedAsyncFrame {
     pub proto_id: u32,
@@ -108,8 +126,13 @@ pub struct SuspendedAsyncFrame {
     pub regs: Vec<JsValue>,
     pub this_val: JsValue,
     pub upvalues: Vec<UpvalueId>,
-    pub promise: ObjectId,
+    pub raw_args: Vec<JsValue>,
+    /// Settlement promise for async functions/modules; `None` for async
+    /// generator frames (which settle `current_request` instead).
+    pub promise: Option<ObjectId>,
     pub module_ns: Option<ObjectId>,
+    pub generator_id: Option<ObjectId>,
+    pub kind: SuspendedAsyncKind,
 }
 
 #[derive(Clone, Debug)]

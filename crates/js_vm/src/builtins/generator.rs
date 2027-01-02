@@ -8,6 +8,7 @@ use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
+#[derive(Clone, Copy, Debug)]
 pub enum ResumeMode {
     Next(JsValue),
     Return(JsValue),
@@ -15,7 +16,14 @@ pub enum ResumeMode {
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let gen_proto = rt.realms[realm.0 as usize].generator_proto;
+    let (gen_proto, async_iter_proto, async_gen_proto) = {
+        let r = &rt.realms[realm.0 as usize];
+        (
+            r.generator_proto,
+            r.async_iterator_proto,
+            r.async_generator_proto,
+        )
+    };
     define_method(rt, gen_proto, "next", gen_next);
     define_method(rt, gen_proto, "return", gen_return);
     define_method(rt, gen_proto, "throw", gen_throw);
@@ -28,6 +36,22 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_native_fn(iter_fn),
         PropertyFlags::BUILTIN_METHOD,
     );
+
+    // %AsyncIteratorPrototype%[@@asyncIterator]() { return this; }
+    let async_iter_atom = rt.atoms.intern("asyncIterator");
+    let async_iter_fn = rt
+        .heap
+        .register_native_fn(async_iter_atom, gen_self_iterator);
+    rt.heap.set_own_property_with_flags(
+        async_iter_proto,
+        SymbolId::ASYNC_ITERATOR.into(),
+        JsValue::from_native_fn(async_iter_fn),
+        PropertyFlags::BUILTIN_METHOD,
+    );
+
+    define_method(rt, async_gen_proto, "next", async_gen_next);
+    define_method(rt, async_gen_proto, "return", async_gen_return);
+    define_method(rt, async_gen_proto, "throw", async_gen_throw);
 }
 
 fn gen_self_iterator(
@@ -46,14 +70,35 @@ fn require_generator(this: JsValue, rt: &Runtime) -> Result<ObjectId, VmError> {
         ));
     };
     let ex = rt.heap.objects.get(obj_id.0).exotic;
-    if ex != ObjectRecord::NO_EXOTIC && matches!(rt.heap.exotics.get(ex), ExoticData::Generator(_))
-    {
-        Ok(obj_id)
-    } else {
-        Err(VmError::TypeError(
-            "Method called on non-Generator object".into(),
-        ))
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::Generator(gen) = rt.heap.exotics.get(ex) {
+            if !gen.is_async {
+                return Ok(obj_id);
+            }
+        }
     }
+    Err(VmError::TypeError(
+        "Method called on non-Generator object".into(),
+    ))
+}
+
+fn require_async_generator(this: JsValue, rt: &Runtime) -> Result<ObjectId, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(
+            "Method called on incompatible receiver".into(),
+        ));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::Generator(gen) = rt.heap.exotics.get(ex) {
+            if gen.is_async {
+                return Ok(obj_id);
+            }
+        }
+    }
+    Err(VmError::TypeError(
+        "Method called on non-AsyncGenerator object".into(),
+    ))
 }
 
 pub fn make_iter_result(rt: &mut Runtime, realm: RealmId, value: JsValue, done: bool) -> JsValue {
@@ -96,6 +141,39 @@ fn gen_throw(
     let gen_id = require_generator(this, rt)?;
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     rt.resume_generator(realm, gen_id, ResumeMode::Throw(arg))
+}
+
+fn async_gen_next(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let gen_id = require_async_generator(this, rt)?;
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    rt.async_generator_enqueue(realm, gen_id, ResumeMode::Next(arg), arg)
+}
+
+fn async_gen_return(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let gen_id = require_async_generator(this, rt)?;
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    rt.async_generator_enqueue(realm, gen_id, ResumeMode::Return(arg), arg)
+}
+
+fn async_gen_throw(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let gen_id = require_async_generator(this, rt)?;
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    rt.async_generator_enqueue(realm, gen_id, ResumeMode::Throw(arg), arg)
 }
 
 pub fn set_generator_completed(rt: &mut Runtime, gen_id: ObjectId) {
