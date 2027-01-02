@@ -3334,6 +3334,9 @@ impl Runtime {
         if !self.is_constructor_value(callee) {
             return Err(VmError::TypeError("value is not a constructor".into()));
         }
+        if !self.is_constructor_value(new_target) {
+            return Err(VmError::TypeError("new.target is not a constructor".into()));
+        }
         if let Some(host_id) = callee.as_host_object() {
             return self.host_construct_object(realm, host_id, args, new_target);
         }
@@ -3366,7 +3369,8 @@ impl Runtime {
             for &arg in args {
                 self.push_root(arg);
             }
-            let outcome = self.call_native(nf_id, realm, JsValue::UNDEFINED, args, true);
+            let outcome =
+                self.call_native(nf_id, realm, JsValue::UNDEFINED, args, true, new_target);
             self.pop_roots(root_mark);
             return outcome;
         }
@@ -3492,7 +3496,7 @@ impl Runtime {
             return self.host_call_object(realm, host_id, this_val, args);
         }
         if let Some(nf_id) = callee.as_native_fn() {
-            return self.call_native(nf_id, realm, this_val, args, false);
+            return self.call_native(nf_id, realm, this_val, args, false, JsValue::UNDEFINED);
         }
         if let Some(obj_id) = callee.as_object() {
             if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
@@ -5613,7 +5617,7 @@ impl Runtime {
                     );
                 }
             }
-            let v = self.call_native(nf_id, realm, this_val, &args, is_construct)?;
+            let v = self.call_native(nf_id, realm, this_val, &args, is_construct, new_target)?;
             return Ok(Some(v));
         }
         if let Some(obj_id) = callee.as_object() {
@@ -7529,6 +7533,14 @@ impl Runtime {
                             Some(fid)
                         }
                     });
+                    if owner_fid.is_some_and(|fid| self.heap.functions.get(fid.0).super_is_null) {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Super constructor is not a constructor".into()
+                            ))
+                        );
+                    }
                     let super_ctor = owner_fid.and_then(|fid| {
                         let backing = self.heap.functions.get(fid.0).backing_object?;
                         let s = self.heap.objects.get(backing.0).shape;
@@ -8913,13 +8925,9 @@ impl Runtime {
     fn for_in_prototype(&mut self, realm: RealmId, value: JsValue) -> Result<JsValue, VmError> {
         let r = &self.realms[realm.0 as usize];
         if let Some(arr_id) = value.as_array() {
-            if let Some(props) = self.heap.arrays.get(arr_id.0).props {
-                let shape = self.heap.objects.get(props.0).shape;
-                if let Some(proto) = self.heap.shapes.get(shape).prototype {
-                    return Ok(JsValue::from_object(proto));
-                }
-            }
-            return Ok(JsValue::from_object(r.array_proto));
+            return Ok(JsValue::from_object(
+                self.array_prototype(realm, arr_id).unwrap_or(r.array_proto),
+            ));
         }
         if value.is_string() {
             return Ok(JsValue::from_object(r.string_proto));
@@ -10177,6 +10185,39 @@ impl Runtime {
     }
 
     pub(crate) fn prototype_from_constructor(
+        &mut self,
+        realm: RealmId,
+        ctor: JsValue,
+        default_proto: ObjectId,
+    ) -> Result<ObjectId, VmError> {
+        Ok(self
+            .get_ctor_prototype(realm, ctor)?
+            .unwrap_or(default_proto))
+    }
+
+    /// Returns the prototype used for property lookup on an array exotic.
+    /// Array subclasses store their prototype on the backing object; plain
+    /// arrays fall back to the realm's intrinsic Array.prototype.
+    pub(crate) fn array_prototype(&self, realm: RealmId, arr_id: ArrayId) -> Option<ObjectId> {
+        if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+            let shape = self.heap.objects.get(props.0).shape;
+            if let Some(proto) = self.heap.shapes.get(shape).prototype {
+                return Some(proto);
+            }
+        }
+        Some(self.realms[realm.0 as usize].array_proto)
+    }
+
+    pub(crate) fn set_array_prototype(&mut self, arr_id: ArrayId, prototype: Option<ObjectId>) {
+        if let Some(props) = self.heap.arrays.get(arr_id.0).props {
+            self.heap.set_object_prototype(props, prototype);
+        } else {
+            self.heap
+                .ensure_array_backing_object_with_proto(arr_id, prototype);
+        }
+    }
+
+    pub(crate) fn get_ctor_prototype(
         &mut self,
         realm: RealmId,
         ctor: JsValue,

@@ -97,6 +97,146 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, AtomId::ARRAY, ctor_val);
 }
 
+fn species_getter(
+    _rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Ok(this)
+}
+
+fn array_ctor_prototype(rt: &mut Runtime, realm: RealmId) -> Result<ObjectId, VmError> {
+    let default_proto = rt.realms[realm.0 as usize].array_proto;
+    if !rt.is_native_construct_call() {
+        return Ok(default_proto);
+    }
+    let new_target = rt.native_new_target();
+    if new_target.is_undefined() {
+        return Ok(default_proto);
+    }
+    rt.prototype_from_constructor(realm, new_target, default_proto)
+}
+
+fn array_with_proto(
+    rt: &mut Runtime,
+    realm: RealmId,
+    elements: Vec<JsValue>,
+    proto: ObjectId,
+) -> JsValue {
+    let arr = rt.heap.alloc_array(elements);
+    if proto != rt.realms[realm.0 as usize].array_proto {
+        rt.heap
+            .ensure_array_backing_object_with_proto(arr, Some(proto));
+    }
+    JsValue::from_array(arr)
+}
+
+fn array_species_constructor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+) -> Result<Option<JsValue>, VmError> {
+    if this.as_array().is_none() {
+        return Ok(None);
+    }
+    let ctor = rt.get_value_prop_with_getter_key(realm, this, AtomId::CONSTRUCTOR.into())?;
+    if ctor.is_undefined() {
+        return Ok(None);
+    }
+    let is_object = ctor.is_object()
+        || ctor.is_array()
+        || ctor.is_function()
+        || ctor.as_host_object().is_some();
+    if !is_object {
+        return Err(VmError::TypeError(
+            "Array constructor property is not an object".into(),
+        ));
+    }
+    let root = rt.push_root(ctor);
+    let species =
+        rt.get_value_prop_with_getter_key(realm, ctor, PropKey::Symbol(SymbolId::SPECIES));
+    rt.pop_roots(root);
+    let species = species?;
+    if species.is_nullish() {
+        return Ok(None);
+    }
+    if !rt.is_constructor_value(species) {
+        return Err(VmError::TypeError(
+            "Array species is not a constructor".into(),
+        ));
+    }
+    Ok(Some(species))
+}
+
+fn fill_array_species_result(
+    rt: &mut Runtime,
+    realm: RealmId,
+    result: JsValue,
+    values: Vec<JsValue>,
+) -> Result<(), VmError> {
+    if let Some(arr_id) = result.as_array() {
+        for &v in &values {
+            rt.heap.write_barrier(v);
+        }
+        let arr = rt.heap.arrays.get_mut(arr_id.0);
+        arr.elements = values;
+        arr.holes.clear();
+        return Ok(());
+    }
+    let Some(obj_id) = rt.ensure_define_target(realm, result) else {
+        return Err(VmError::TypeError(
+            "Array species constructor did not return an object".into(),
+        ));
+    };
+    for (i, v) in values.into_iter().enumerate() {
+        rt.heap.write_barrier(v);
+        let atom = rt.atoms.intern(&i.to_string());
+        rt.heap.set_own_property_with_flags(
+            obj_id,
+            atom.into(),
+            v,
+            PropertyFlags(
+                PropertyFlags::WRITABLE | PropertyFlags::ENUMERABLE | PropertyFlags::CONFIGURABLE,
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn create_array_with_species(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    values: Vec<JsValue>,
+) -> Result<JsValue, VmError> {
+    let Some(ctor) = array_species_constructor(rt, realm, this)? else {
+        return Ok(JsValue::from_array(rt.heap.alloc_array(values)));
+    };
+    create_array_from_ctor(rt, realm, ctor, values)
+}
+
+fn create_array_from_ctor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    ctor: JsValue,
+    values: Vec<JsValue>,
+) -> Result<JsValue, VmError> {
+    if !rt.is_constructor_value(ctor) {
+        return Ok(JsValue::from_array(rt.heap.alloc_array(values)));
+    }
+    let root = rt.push_root(ctor);
+    for &v in &values {
+        rt.push_root(v);
+    }
+    let len_val = JsValue::from_int32(values.len() as i32);
+    let result = rt.construct_value(realm, ctor, &[len_val]);
+    rt.pop_roots(root);
+    let result = result?;
+    fill_array_species_result(rt, realm, result, values)?;
+    Ok(result)
+}
+
 fn check_array_len(len: usize, message: &str) -> Result<usize, VmError> {
     let bytes = len
         .checked_mul(std::mem::size_of::<JsValue>())

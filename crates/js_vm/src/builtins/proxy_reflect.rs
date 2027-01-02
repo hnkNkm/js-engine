@@ -2826,7 +2826,6 @@ fn construct_value(
     rt.construct_value_with_new_target(realm, target, args, new_target)
 }
 
-
 fn reflect_construct(
     rt: &mut Runtime,
     realm: RealmId,
