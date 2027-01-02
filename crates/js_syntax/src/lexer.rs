@@ -15,6 +15,9 @@ pub struct Lexer<'src, 'atom> {
     pos: usize,
     atoms: &'atom mut AtomTable,
     template_braces: Vec<usize>,
+    paren_stack: Vec<bool>,
+    pending_header_paren: bool,
+    prev_token: Option<TokenKind>,
     can_start_regex: bool,
     next_legacy_octal: bool,
     next_use_strict_literal: bool,
@@ -29,6 +32,9 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             pos: 0,
             atoms,
             template_braces: Vec::new(),
+            paren_stack: Vec::new(),
+            pending_header_paren: false,
+            prev_token: None,
             can_start_regex: true,
             next_legacy_octal: false,
             next_use_strict_literal: false,
@@ -470,7 +476,27 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             }
         };
 
-        self.can_start_regex = matches!(
+        let header_keyword = (match kind {
+            TokenKind::If | TokenKind::For | TokenKind::While => true,
+            TokenKind::Await => matches!(self.prev_token, Some(TokenKind::For)),
+            TokenKind::Ident(atom) => !self.next_escaped_ident && self.atoms.get(atom) == "with",
+            _ => false,
+        }) && !matches!(
+            self.prev_token,
+            Some(TokenKind::Dot | TokenKind::QuestionDot)
+        );
+        let header_open = self.pending_header_paren && kind == TokenKind::LParen;
+        let header_close = if kind == TokenKind::LParen {
+            self.paren_stack.push(header_open);
+            false
+        } else if kind == TokenKind::RParen {
+            self.paren_stack.pop().unwrap_or(false)
+        } else {
+            false
+        };
+        self.pending_header_paren = header_keyword;
+
+        let mut can_start_regex = matches!(
             kind,
             TokenKind::LParen
                 | TokenKind::LBracket
@@ -535,6 +561,11 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 | TokenKind::TemplateHead { .. }
                 | TokenKind::TemplateMiddle { .. }
         );
+        if kind == TokenKind::RParen && header_close {
+            can_start_regex = true;
+        }
+        self.can_start_regex = can_start_regex;
+        self.prev_token = Some(kind);
 
         let mut token = Token::with_flags(
             kind,
