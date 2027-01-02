@@ -3037,6 +3037,7 @@ impl FnCompiler {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_function_proto_with_fields(
         &mut self,
         data: &FunctionData,
