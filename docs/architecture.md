@@ -170,7 +170,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - **`HostHooks`**: `console_log`, `now_millis`, `load_module(referrer, specifier)` を注入可能。
 - **`HostObject` / `HostTrace`**: 外部オブジェクト連携とGCトレース。
 - **`MicrotaskQueue`**: `Promise` および `async`/`await` を HTML Event Loop から駆動 (`drain_microtasks`)。
-- **`js_ffi` C ABI**: `js_runtime_new`, `js_runtime_free`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_drain_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`。
+- **`js_ffi` C ABI**: `include/js_engine.h` が公開ヘッダ（opaque `js_runtime_t`/`JsRuntimeHandle`、バージョン/ABI マクロ、`JS_ERR_*` ステータス、所有権・スレッド規約）。エクスポート関数: `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`。全エントリは `catch_unwind` でパニックを `JS_ERR_PANIC` に変換し、`Runtime::format_error` によるエラー詳細を保持する。モジュール評価はインラインソースオーバーライド（デフォルト `StdoutHostHooks`、ローダー未設定）に対応。
 
 ### 8.2 全4マイルストーン実装状況
 1. **Milestone 1（完了）**: 6クレート基盤、`JsValue`(NaN-boxing + 6B SSO)、`AstArena`、Lexer/Parser、32bitレジスタBytecode + Disassembler、クロージャ/Upvalue、`Shape` + IC、Tri-color GC + `HostTrace` + `--stress-gc`、`InterruptHandle`、`js_ffi`、`js_cli`。

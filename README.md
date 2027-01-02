@@ -91,6 +91,19 @@ fn run() -> Result<(), VmError> {
 
 ---
 
+## C ABI (`js_ffi` / `include/js_engine.h`)
+
+`js_ffi` は `rlib` / `staticlib` / `cdylib` を提供し、`include/js_engine.h` に C ABI を定義しています。ランタイムはスレッド単位（単一スレッド）で、実行中の割り込みのみ `js_runtime_interrupt` / `js_runtime_clear_interrupt` を別スレッドから呼べます。
+
+- 基本: `js_runtime_new` / `js_runtime_free`（所有権は呼び出し側）、`js_engine_abi_version`、`js_runtime_last_error` / `js_runtime_clear_error`。
+- 評価: `js_runtime_eval_int32`、`js_runtime_eval_to_utf8`（結果を UTF-8 バッファへ、マイクロタスク消化込み）、`js_runtime_eval_module_utf8`（インラインソースのみ。デフォルト `StdoutHostHooks` はローダー未設定）。
+- 制御・制限: `js_runtime_drain_microtasks`、`js_runtime_has_pending_microtasks`、`js_runtime_gc_step`、`js_runtime_set_max_heap_objects`、`js_runtime_set_max_heap_bytes`、`js_runtime_set_max_call_stack_depth`、`js_runtime_set_max_fuel`、`js_runtime_interrupt`、`js_runtime_clear_interrupt`。
+- ステータス: `JS_OK (0)`, `JS_ERR_INVALID_ARG (-1)`, `JS_ERR_JS_ERROR (-2)`, `JS_ERR_NOT_NUMERIC (-3)`, `JS_ERR_BUFFER_TOO_SMALL (-4)`, `JS_ERR_PANIC (-5)`。詳細は `js_runtime_last_error` で取得できます。
+
+C ヘッダの構文チェックは CI で `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c` を実行して検証します。
+
+---
+
 ## 開発・テスト・実行
 
 ```sh
@@ -99,6 +112,7 @@ nix develop
 
 # フォーマット・全テスト・Clippy・DOM組み込みサンプル
 cargo fmt --all -- --check
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
 cargo test --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p js_vm --example browser_dom

@@ -67,7 +67,7 @@ UTF-8 source
 - `HostObject` (`crates/js_vm/src/embedder.rs`): `type_name`, optional `prototype`, `get_prop`, `set_prop`, and mandatory `trace(&self, &mut dyn TraceSink)` for stored JS references. Host objects are held as `Rc<RefCell<dyn HostObject>>`; use `alloc_shared_host_object`, `with_host_object`, `with_host_object_mut`.
 
 ### C ABI (`js_ffi`)
-`crates/js_ffi/src/lib.rs` exposes `extern "C"` functions: `js_runtime_new`, `js_runtime_free`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_drain_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`. Pointer validation and `unsafe` are confined here.
+`include/js_engine.h` is the public C header (opaque `js_runtime_t`/`JsRuntimeHandle`, version/ABI macros, `JS_ERR_*` status codes, ownership/threading docs). `crates/js_ffi/src/lib.rs` implements the `extern "C"` surface: `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`. All entry points validate null pointers, store formatted errors via `Runtime::format_error`, and contain panics with `catch_unwind` (returning `JS_ERR_PANIC = -5`). Module evaluation uses inline source override with the default `StdoutHostHooks` (no loader). `crates/js_ffi/tests/c_smoke.c` is syntax-checked in CI against the header. Pointer validation and `unsafe` are confined here.
 
 ## Key Directories
 
@@ -82,6 +82,8 @@ UTF-8 source
 | `crates/js_vm/examples/browser_dom.rs` | Reference embedder: DOM-like `HostObject`s, prototypes, `instanceof`, events, promises, GC tracing. |
 | `crates/js_cli/src/main.rs` | Standalone CLI/REPL, `CliHostHooks` file module loader, execution flags. |
 | `crates/js_ffi/src/lib.rs` | C ABI (`rlib`/`staticlib`/`cdylib`) + inline ABI tests; sole `unsafe` site. |
+| `include/js_engine.h` | Public C header (`js_runtime_t`, ABI/version macros, `JS_ERR_*` codes, threading/ownership docs). |
+| `crates/js_ffi/tests/c_smoke.c` | C header syntax-check consumer compiled with `cc -fsyntax-only` in CI. |
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
 | `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (61 `.js` files under `built-ins/` and `language/`). |
 | `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
@@ -208,7 +210,7 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
   - `crates/js_bytecode/src/{isa.rs,compiler.rs}` — inline unit tests (10 tests: ISA encoding, compiler/upvalues/modules/errors, script lexical redeclaration checks, module `var` locality, disassembler).
   - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage12_global_environment.rs`; `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations.
   - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
-  - `crates/js_ffi/src/lib.rs` — 2 inline C ABI tests.
+  - `crates/js_ffi/src/lib.rs` — inline C ABI tests (ABI version, errors, limits, interrupts, module eval, null/invalid UTF-8 handling); `crates/js_ffi/tests/c_smoke.c` is header-checked via `cc`.
   - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
   - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (61 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 55`.
   - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.

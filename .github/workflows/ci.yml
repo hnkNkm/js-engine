@@ -14,6 +14,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - run: cargo fmt --all -- --check
+      - run: cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
       - run: cargo test --workspace --all-targets
       - run: cargo run -p js_vm --example browser_dom
       - run: cargo clippy --workspace --all-targets -- -D warnings
