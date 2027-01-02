@@ -336,6 +336,14 @@ impl<'a> Parser<'a> {
         result
     }
 
+    fn is_labelled_function_stmt(&self, stmt_id: StmtId) -> bool {
+        match &self.arena.stmt(stmt_id).kind {
+            StmtKind::FunctionDecl(_) => true,
+            StmtKind::Labeled { body, .. } => self.is_labelled_function_stmt(*body),
+            _ => false,
+        }
+    }
+
     fn parse_sub_statement(&mut self) -> Result<StmtId, ParseError> {
         if self.check(TokenKind::Let) {
             if self.peek_at(1).kind == TokenKind::LBracket {
@@ -389,14 +397,29 @@ impl<'a> Parser<'a> {
             return self.parse_function_decl(true, start);
         }
 
-        if self.is_ident_text(self.cur(), "with")
-            && self.peek_at(1).kind == TokenKind::LParen
-            && self.strict
-        {
-            return Err(ParseError {
-                message: "'with' statements are not allowed in strict mode".into(),
-                span: self.cur().span,
-            });
+        if self.is_ident_text(self.cur(), "with") && self.peek_at(1).kind == TokenKind::LParen {
+            if self.strict {
+                return Err(ParseError {
+                    message: "'with' statements are not allowed in strict mode".into(),
+                    span: self.cur().span,
+                });
+            }
+            let start = self.advance().span;
+            self.expect(TokenKind::LParen, "expected '(' after 'with'")?;
+            let object = self.parse_expression()?;
+            self.expect(TokenKind::RParen, "expected ')' after with expression")?;
+            let body = self.parse_sub_statement()?;
+            if self.is_labelled_function_stmt(body) {
+                return Err(ParseError {
+                    message: "Function declarations are not allowed in a with statement body"
+                        .into(),
+                    span: self.arena.stmt(body).span,
+                });
+            }
+            let end = self.arena.stmt(body).span;
+            return Ok(self
+                .arena
+                .alloc_stmt(StmtKind::With { object, body }, start.merge(end)));
         }
 
         if let TokenKind::Ident(label) = self.cur().kind {
@@ -3237,6 +3260,10 @@ impl<'a> RedeclarationValidator<'a> {
                 self.visit_expr(*test, strict)?;
                 self.validate_nested_stmt(*body, strict)
             }
+            StmtKind::With { object, body } => {
+                self.visit_expr(*object, strict)?;
+                self.validate_nested_stmt(*body, strict)
+            }
             StmtKind::For {
                 init,
                 test,
@@ -3885,6 +3912,10 @@ impl<'a> Validator<'a> {
             }
             StmtKind::While { test, body } | StmtKind::DoWhile { test, body } => {
                 self.validate_expr(*test)?;
+                self.validate_stmt(*body)
+            }
+            StmtKind::With { object, body } => {
+                self.validate_expr(*object)?;
                 self.validate_stmt(*body)
             }
             StmtKind::For {

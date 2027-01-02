@@ -109,8 +109,34 @@ struct Local {
     scope_depth: u32,
     is_const: bool,
     is_function_name: bool,
+    /// Number of active with environments when this binding was created.
+    with_level: usize,
     is_captured: bool,
     is_cell: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WithSource {
+    Local(u16),
+    Upvalue(u16),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WithScope {
+    source: WithSource,
+}
+
+struct WithResolution {
+    obj_reg: u8,
+    flag_reg: u8,
+    saved_next_reg: u8,
+}
+
+#[derive(Clone)]
+struct FinallyCtx {
+    stmt: StmtId,
+    loop_level: usize,
+    with_scopes: Vec<WithScope>,
 }
 
 #[derive(Clone, Copy)]
@@ -152,6 +178,9 @@ struct FnCompiler {
     constants: Vec<Constant>,
     locals: Vec<Local>,
     upvalues: Vec<UpvalueDesc>,
+    upvalue_with_levels: Vec<usize>,
+    /// Active with environments in lexical scope order, outermost first.
+    with_scopes: Vec<WithScope>,
     nested_protos: Vec<u32>,
     exception_handlers: Vec<ExceptionHandler>,
     scope_depth: u32,
@@ -161,7 +190,7 @@ struct FnCompiler {
     max_spill_slot: u16,
     ic_count: u16,
     loops: Vec<LoopCtx>,
-    finally_stack: Vec<(StmtId, usize)>,
+    finally_stack: Vec<FinallyCtx>,
     enclosing: Option<Box<FnCompiler>>,
     last_script_value_reg: Option<u8>,
     depth: usize,
@@ -180,18 +209,22 @@ struct ArrayCompileSnapshot {
     captured: Vec<bool>,
 }
 
+type UpvalueResolution = (u16, bool, bool, bool, usize);
+
 enum ResolvedVar {
     Local {
         slot: u16,
         is_const: bool,
         is_cell: bool,
         is_function_name: bool,
+        with_level: usize,
     },
     Upvalue {
         index: u16,
         is_const: bool,
         is_cell: bool,
         is_function_name: bool,
+        with_level: usize,
     },
     Global,
 }
@@ -205,6 +238,24 @@ impl ResolvedVar {
             | ResolvedVar::Upvalue {
                 is_function_name, ..
             } => *is_function_name,
+            ResolvedVar::Global => false,
+        }
+    }
+
+    fn with_level(&self) -> usize {
+        match self {
+            ResolvedVar::Local { with_level, .. } | ResolvedVar::Upvalue { with_level, .. } => {
+                *with_level
+            }
+            ResolvedVar::Global => 0,
+        }
+    }
+
+    fn is_const(&self) -> bool {
+        match self {
+            ResolvedVar::Local { is_const, .. } | ResolvedVar::Upvalue { is_const, .. } => {
+                *is_const
+            }
             ResolvedVar::Global => false,
         }
     }
@@ -331,6 +382,9 @@ fn collect_hoisted_var_names(stmt_id: StmtId, arena: &AstArena, out: &mut Vec<(A
         StmtKind::Labeled { body, .. } => {
             collect_hoisted_var_names(*body, arena, out);
         }
+        StmtKind::With { body, .. } => {
+            collect_hoisted_var_names(*body, arena, out);
+        }
         StmtKind::ExportNamed {
             decl: Some(inner), ..
         } => {
@@ -387,6 +441,8 @@ impl FnCompiler {
             constants: Vec::new(),
             locals: Vec::new(),
             upvalues: Vec::new(),
+            upvalue_with_levels: Vec::new(),
+            with_scopes: Vec::new(),
             nested_protos: Vec::new(),
             exception_handlers: Vec::new(),
             scope_depth: 0,
@@ -459,6 +515,7 @@ impl FnCompiler {
         self.exception_handlers.truncate(snapshot.handlers_len);
         self.nested_protos.truncate(snapshot.nested_len);
         self.upvalues.truncate(snapshot.upvalues_len);
+        self.upvalue_with_levels.truncate(snapshot.upvalues_len);
         builder.protos.truncate(snapshot.protos_len);
         self.next_reg = snapshot.next_reg;
         self.max_regs = snapshot.max_regs;
@@ -737,6 +794,7 @@ impl FnCompiler {
                 is_cell,
                 is_const: _,
                 is_function_name: _,
+                with_level: _,
             } => {
                 if is_cell {
                     if let Ok(cell_reg) = u8::try_from(slot) {
@@ -758,6 +816,7 @@ impl FnCompiler {
                 is_cell,
                 is_const: _,
                 is_function_name: _,
+                with_level: _,
             } => {
                 if is_cell {
                     let saved = self.next_reg;
@@ -808,6 +867,7 @@ impl FnCompiler {
                 is_cell,
                 is_const: _,
                 is_function_name: _,
+                with_level: _,
             } => {
                 if is_cell {
                     self.emit_set_cell_slot(slot, src, checked, span)?;
@@ -820,6 +880,7 @@ impl FnCompiler {
                 is_cell,
                 is_const: _,
                 is_function_name: _,
+                with_level: _,
             } => {
                 if is_cell {
                     let saved = self.next_reg;
@@ -871,6 +932,448 @@ impl FnCompiler {
             return Ok(());
         }
         self.emit_store_resolved(src, name, var, true, span)
+    }
+
+    fn emit_get_prop_atom(
+        &mut self,
+        dst: u8,
+        obj_reg: u8,
+        atom: AtomId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let c = self.add_const(Constant::Atom(atom), span)?;
+        self.emit(Instruction::abc(
+            OpCode::WithGetBindingValue,
+            dst,
+            obj_reg,
+            0,
+        ));
+        self.emit(Instruction::prop_extra(c, 0));
+        Ok(())
+    }
+
+    fn emit_set_prop_atom(
+        &mut self,
+        obj_reg: u8,
+        val_reg: u8,
+        atom: AtomId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let c = self.add_const(Constant::Atom(atom), span)?;
+        let ic = self.alloc_ic_slot(span)?;
+        self.emit(Instruction::abc(
+            OpCode::WithSetBindingValue,
+            obj_reg,
+            val_reg,
+            0,
+        ));
+        self.emit(Instruction::prop_extra(c, ic));
+        Ok(())
+    }
+
+    /// Resolves `atom` against with environments entered after the static
+    /// binding was created. Checks run innermost-first and leave the matching
+    /// object in `obj_reg` with `flag_reg` set to true.
+    fn emit_with_resolution(
+        &mut self,
+        atom: AtomId,
+        binding_with_level: usize,
+        span: Span,
+    ) -> Result<Option<WithResolution>, CompileError> {
+        let total = self.with_scopes.len();
+        if total <= binding_with_level {
+            return Ok(None);
+        }
+        let saved = self.next_reg;
+        let obj_reg = self.alloc_temp(span)?;
+        let flag_reg = self.alloc_temp(span)?;
+        self.emit(Instruction::abx(OpCode::LoadBool, flag_reg, 0));
+        let mut found_jumps = Vec::new();
+        for idx in (binding_with_level..total).rev() {
+            let scope = self.with_scopes[idx];
+            match scope.source {
+                WithSource::Local(slot) => self.emit_load_local(obj_reg, slot),
+                WithSource::Upvalue(index) => {
+                    self.emit(Instruction::abx(OpCode::GetUpval, obj_reg, index));
+                }
+            }
+            let c = self.add_const(Constant::Atom(atom), span)?;
+            self.emit(Instruction::abc(
+                OpCode::WithHasBinding,
+                flag_reg,
+                obj_reg,
+                0,
+            ));
+            self.emit(Instruction::prop_extra(c, 0));
+            found_jumps.push(self.emit_jump(OpCode::JumpIfTrue, flag_reg));
+        }
+        let resolved_pc = self.code.len();
+        for jump in found_jumps {
+            self.patch_jump(jump, resolved_pc, span)?;
+        }
+        Ok(Some(WithResolution {
+            obj_reg,
+            flag_reg,
+            saved_next_reg: saved,
+        }))
+    }
+
+    fn emit_static_typeof_ident(
+        &mut self,
+        dst: u8,
+        atom: AtomId,
+        var: &ResolvedVar,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if matches!(var, ResolvedVar::Global)
+            && !(atom == AtomId::ARGUMENTS && self.enclosing.is_some())
+        {
+            let c = self.add_const(Constant::Atom(atom), span)?;
+            self.emit(Instruction::abx(OpCode::GetGlobalOrUndef, dst, c));
+        } else {
+            self.emit_load_resolved(dst, atom, var, span)?;
+        }
+        self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
+        Ok(())
+    }
+
+    fn emit_load_var_with(
+        &mut self,
+        dst: u8,
+        atom: AtomId,
+        var: &ResolvedVar,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
+            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_get_prop_atom(dst, res.obj_reg, atom, span)?;
+            let jmp_end = self.emit_jump(OpCode::Jump, 0);
+            let fallback_pc = self.code.len();
+            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+            self.emit_load_resolved(dst, atom, var, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(jmp_end, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+        } else {
+            self.emit_load_resolved(dst, atom, var, span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_typeof_ident_with(
+        &mut self,
+        dst: u8,
+        atom: AtomId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let var = self.resolve_var(atom, span)?;
+        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
+            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_get_prop_atom(dst, res.obj_reg, atom, span)?;
+            self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
+            let jmp_end = self.emit_jump(OpCode::Jump, 0);
+            let fallback_pc = self.code.len();
+            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+            self.emit_static_typeof_ident(dst, atom, &var, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(jmp_end, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+        } else {
+            self.emit_static_typeof_ident(dst, atom, &var, span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_static_delete_ident(
+        &mut self,
+        dst: u8,
+        atom: AtomId,
+        var: &ResolvedVar,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        match var {
+            ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. } => {
+                self.emit(Instruction::abx(OpCode::LoadBool, dst, 0));
+            }
+            ResolvedVar::Global => {
+                let c = self.add_const(Constant::Atom(atom), span)?;
+                self.emit(Instruction::abx(OpCode::DeleteGlobal, dst, c));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_delete_ident_with(
+        &mut self,
+        dst: u8,
+        atom: AtomId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let var = self.resolve_var(atom, span)?;
+        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
+            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            let del_reg = self.alloc_temp(span)?;
+            self.emit(Instruction::abc(OpCode::Move, del_reg, res.obj_reg, 0));
+            let c = self.add_const(Constant::Atom(atom), span)?;
+            self.emit(Instruction::abx(OpCode::DeleteProp, del_reg, c));
+            if dst != del_reg {
+                self.emit(Instruction::abc(OpCode::Move, dst, del_reg, 0));
+            }
+            let jmp_end = self.emit_jump(OpCode::Jump, 0);
+            let fallback_pc = self.code.len();
+            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+            self.emit_static_delete_ident(dst, atom, &var, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(jmp_end, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+        } else {
+            self.emit_static_delete_ident(dst, atom, &var, span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_dynamic_store_fallback(
+        &mut self,
+        src: u8,
+        atom: AtomId,
+        var: &ResolvedVar,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if var.is_const() {
+            self.emit(Instruction::abx(OpCode::ThrowTypeError, 0, 0));
+        } else {
+            self.emit_assignment_store(src, atom, var, span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_store_ident_from_reg(
+        &mut self,
+        atom: AtomId,
+        src_reg: u8,
+        var: &ResolvedVar,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
+            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_set_prop_atom(res.obj_reg, src_reg, atom, span)?;
+            let jmp_end = self.emit_jump(OpCode::Jump, 0);
+            let fallback_pc = self.code.len();
+            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+            self.emit_dynamic_store_fallback(src_reg, atom, var, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(jmp_end, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+        } else {
+            if var.is_const() {
+                return Err(CompileError {
+                    message: "assignment to constant variable".into(),
+                    span,
+                });
+            }
+            self.emit_assignment_store(src_reg, atom, var, span)?;
+        }
+        Ok(())
+    }
+
+    fn emit_resolve_ident_callable(
+        &mut self,
+        atom: AtomId,
+        var: &ResolvedVar,
+        this_reg: u8,
+        callee_reg: u8,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        self.emit(Instruction::abx(OpCode::LoadUndefined, this_reg, 0));
+        if let Some(res) = self.emit_with_resolution(atom, var.with_level(), span)? {
+            let jmp_fallback = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit(Instruction::abc(OpCode::Move, this_reg, res.obj_reg, 0));
+            self.emit_get_prop_atom(callee_reg, res.obj_reg, atom, span)?;
+            let jmp_resolved = self.emit_jump(OpCode::Jump, 0);
+            let fallback_pc = self.code.len();
+            self.patch_jump(jmp_fallback, fallback_pc, span)?;
+            self.emit_load_resolved(callee_reg, atom, var, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(jmp_resolved, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+        } else {
+            self.emit_load_resolved(callee_reg, atom, var, span)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_ident_assign_with(
+        &mut self,
+        op: AssignOp,
+        atom: AtomId,
+        value: ExprId,
+        dst: u8,
+        var: &ResolvedVar,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let res = self
+            .emit_with_resolution(atom, var.with_level(), span)?
+            .expect("with resolution must be available");
+        let logical_skip = match op {
+            AssignOp::AndAssign => Some(OpCode::JumpIfFalse),
+            AssignOp::OrAssign => Some(OpCode::JumpIfTrue),
+            AssignOp::NullishAssign => Some(OpCode::JumpIfNotNullish),
+            _ => None,
+        };
+        if let Some(skip_op) = logical_skip {
+            let jmp_fallback_load = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_get_prop_atom(dst, res.obj_reg, atom, span)?;
+            let jmp_loaded = self.emit_jump(OpCode::Jump, 0);
+            let fallback_load_pc = self.code.len();
+            self.patch_jump(jmp_fallback_load, fallback_load_pc, span)?;
+            self.emit_load_resolved(dst, atom, var, span)?;
+            let loaded_pc = self.code.len();
+            self.patch_jump(jmp_loaded, loaded_pc, span)?;
+            let skip_jmp = self.emit_jump(skip_op, dst);
+            self.compile_expr(value, dst, arena, builder)?;
+            if is_anonymous_function_definition(arena, value) {
+                self.emit_set_function_name(dst, atom, span)?;
+            }
+            let jmp_fallback_store = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_set_prop_atom(res.obj_reg, dst, atom, span)?;
+            let jmp_end_store = self.emit_jump(OpCode::Jump, 0);
+            let fallback_store_pc = self.code.len();
+            self.patch_jump(jmp_fallback_store, fallback_store_pc, span)?;
+            self.emit_dynamic_store_fallback(dst, atom, var, span)?;
+            let end_store_pc = self.code.len();
+            self.patch_jump(jmp_end_store, end_store_pc, span)?;
+            let end_pc = self.code.len();
+            self.patch_jump(skip_jmp, end_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+            return Ok(());
+        }
+        let compound_op = match op {
+            AssignOp::Assign => None,
+            AssignOp::AddAssign => Some(OpCode::Add),
+            AssignOp::SubAssign => Some(OpCode::Sub),
+            AssignOp::MulAssign => Some(OpCode::Mul),
+            AssignOp::DivAssign => Some(OpCode::Div),
+            AssignOp::ModAssign => Some(OpCode::Mod),
+            AssignOp::PowAssign => Some(OpCode::Pow),
+            AssignOp::BitAndAssign => Some(OpCode::BitAnd),
+            AssignOp::BitOrAssign => Some(OpCode::BitOr),
+            AssignOp::BitXorAssign => Some(OpCode::BitXor),
+            AssignOp::ShlAssign => Some(OpCode::Shl),
+            AssignOp::ShrAssign => Some(OpCode::Shr),
+            AssignOp::UShrAssign => Some(OpCode::UShr),
+            AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => unreachable!(),
+        };
+        if let Some(bin_op) = compound_op {
+            let old_reg = self.alloc_temp(span)?;
+            let jmp_fallback_load = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_get_prop_atom(old_reg, res.obj_reg, atom, span)?;
+            let jmp_loaded = self.emit_jump(OpCode::Jump, 0);
+            let fallback_load_pc = self.code.len();
+            self.patch_jump(jmp_fallback_load, fallback_load_pc, span)?;
+            self.emit_load_resolved(old_reg, atom, var, span)?;
+            let loaded_pc = self.code.len();
+            self.patch_jump(jmp_loaded, loaded_pc, span)?;
+            let rhs_reg = self.alloc_temp(span)?;
+            self.compile_expr(value, rhs_reg, arena, builder)?;
+            self.emit(Instruction::abc(bin_op, dst, old_reg, rhs_reg));
+            let jmp_fallback_store = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+            self.emit_set_prop_atom(res.obj_reg, dst, atom, span)?;
+            let jmp_end_store = self.emit_jump(OpCode::Jump, 0);
+            let fallback_store_pc = self.code.len();
+            self.patch_jump(jmp_fallback_store, fallback_store_pc, span)?;
+            self.emit_dynamic_store_fallback(dst, atom, var, span)?;
+            let end_store_pc = self.code.len();
+            self.patch_jump(jmp_end_store, end_store_pc, span)?;
+            self.next_reg = res.saved_next_reg;
+            return Ok(());
+        }
+        self.compile_expr(value, dst, arena, builder)?;
+        if is_anonymous_function_definition(arena, value) {
+            self.emit_set_function_name(dst, atom, span)?;
+        }
+        let jmp_fallback_store = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+        self.emit_set_prop_atom(res.obj_reg, dst, atom, span)?;
+        let jmp_end_store = self.emit_jump(OpCode::Jump, 0);
+        let fallback_store_pc = self.code.len();
+        self.patch_jump(jmp_fallback_store, fallback_store_pc, span)?;
+        self.emit_dynamic_store_fallback(dst, atom, var, span)?;
+        let end_store_pc = self.code.len();
+        self.patch_jump(jmp_end_store, end_store_pc, span)?;
+        self.next_reg = res.saved_next_reg;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compile_ident_call_with(
+        &mut self,
+        atom: AtomId,
+        var: &ResolvedVar,
+        args: &[CallArg],
+        optional: bool,
+        dst: u8,
+        span: Span,
+        arena: &AstArena,
+        builder: &mut ChunkBuilder,
+    ) -> Result<(), CompileError> {
+        let saved = self.next_reg;
+        let has_spread = args.iter().any(|a| matches!(a, CallArg::Spread(_)));
+        if has_spread || args.len() > 240 {
+            let base = self.alloc_temp_block(2, span)?;
+            let args_arr = self.alloc_temp(span)?;
+            self.emit_resolve_ident_callable(atom, var, base, base + 1, span)?;
+            let call_opt = if optional {
+                Some(self.emit_jump(OpCode::JumpIfNullish, base + 1))
+            } else {
+                None
+            };
+            self.compile_call_args_array(args, args_arr, span, arena, builder)?;
+            self.emit(Instruction::abc(
+                OpCode::CallMethodSpread,
+                dst,
+                base + 1,
+                args_arr,
+            ));
+            if let Some(jump) = call_opt {
+                let skip_end = self.emit_jump(OpCode::Jump, 0);
+                let null_pc = self.code.len();
+                self.patch_jump(jump, null_pc, span)?;
+                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                let end = self.code.len();
+                self.patch_jump(skip_end, end, span)?;
+            }
+        } else {
+            let base = self.alloc_temp_block((args.len() as u8) + 2, span)?;
+            self.emit_resolve_ident_callable(atom, var, base, base + 1, span)?;
+            let call_opt = if optional {
+                Some(self.emit_jump(OpCode::JumpIfNullish, base + 1))
+            } else {
+                None
+            };
+            for (i, arg) in args.iter().enumerate() {
+                if let CallArg::Expr(expr) = arg {
+                    self.compile_expr(*expr, base + 2 + i as u8, arena, builder)?;
+                }
+            }
+            self.emit(Instruction::abc(
+                OpCode::CallMethod,
+                dst,
+                base + 1,
+                args.len() as u8,
+            ));
+            if let Some(jump) = call_opt {
+                let skip_end = self.emit_jump(OpCode::Jump, 0);
+                let null_pc = self.code.len();
+                self.patch_jump(jump, null_pc, span)?;
+                self.emit(Instruction::abx(OpCode::LoadUndefined, dst, 0));
+                let end = self.code.len();
+                self.patch_jump(skip_end, end, span)?;
+            }
+        }
+        self.next_reg = saved;
+        Ok(())
     }
 
     fn emit_load_tdz(&mut self, slot: u16) {
@@ -968,6 +1471,7 @@ impl FnCompiler {
             scope_depth: depth,
             is_const,
             is_function_name: false,
+            with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell: self.binding_is_cell(),
         });
@@ -992,6 +1496,7 @@ impl FnCompiler {
             scope_depth: depth,
             is_const: false,
             is_function_name: false,
+            with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell,
         });
@@ -1046,6 +1551,7 @@ impl FnCompiler {
             scope_depth: depth,
             is_const,
             is_function_name: false,
+            with_level: self.with_scopes.len(),
             is_captured: false,
             is_cell,
         });
@@ -1074,7 +1580,21 @@ impl FnCompiler {
             .is_some_and(|l| l.is_function_name)
     }
 
-    fn add_upvalue(&mut self, is_local: bool, index: u16, span: Span) -> Result<u16, CompileError> {
+    fn local_slot_with_level(&self, slot: u16) -> usize {
+        self.locals
+            .iter()
+            .rev()
+            .find(|l| l.slot == slot)
+            .map_or(0, |l| l.with_level)
+    }
+
+    fn add_upvalue(
+        &mut self,
+        is_local: bool,
+        index: u16,
+        with_level: usize,
+        span: Span,
+    ) -> Result<u16, CompileError> {
         for (i, uv) in self.upvalues.iter().enumerate() {
             if uv.is_local == is_local && uv.index == index {
                 return Ok(i as u16);
@@ -1088,6 +1608,7 @@ impl FnCompiler {
         }
         let idx = self.upvalues.len() as u16;
         self.upvalues.push(UpvalueDesc { is_local, index });
+        self.upvalue_with_levels.push(with_level);
         Ok(idx)
     }
 
@@ -1095,7 +1616,7 @@ impl FnCompiler {
         &mut self,
         name: AtomId,
         span: Span,
-    ) -> Result<Option<(u16, bool, bool, bool)>, CompileError> {
+    ) -> Result<Option<UpvalueResolution>, CompileError> {
         let Some(enclosing) = self.enclosing.as_deref_mut() else {
             return Ok(None);
         };
@@ -1105,16 +1626,60 @@ impl FnCompiler {
                 enclosing.arguments_used = true;
             }
             let is_function_name = enclosing.locals[local_idx].is_function_name;
-            let uv_idx = self.add_upvalue(true, slot, span)?;
-            return Ok(Some((uv_idx, is_const, is_cell, is_function_name)));
+            let with_level = enclosing.locals[local_idx].with_level;
+            let uv_idx = self.add_upvalue(true, slot, with_level, span)?;
+            return Ok(Some((
+                uv_idx,
+                is_const,
+                is_cell,
+                is_function_name,
+                with_level,
+            )));
         }
-        if let Some((parent_uv_idx, is_const, is_cell, is_function_name)) =
+        if let Some((parent_uv_idx, is_const, is_cell, is_function_name, with_level)) =
             enclosing.resolve_upvalue(name, span)?
         {
-            let uv_idx = self.add_upvalue(false, parent_uv_idx, span)?;
-            return Ok(Some((uv_idx, is_const, is_cell, is_function_name)));
+            let uv_idx = self.add_upvalue(false, parent_uv_idx, with_level, span)?;
+            return Ok(Some((
+                uv_idx,
+                is_const,
+                is_cell,
+                is_function_name,
+                with_level,
+            )));
         }
         Ok(None)
+    }
+
+    fn capture_enclosing_with_scopes(
+        &mut self,
+        span: Span,
+    ) -> Result<Vec<WithScope>, CompileError> {
+        let scopes = self
+            .enclosing
+            .as_ref()
+            .map(|enclosing| enclosing.with_scopes.clone())
+            .unwrap_or_default();
+        let mut captured = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let uv_idx = match scope.source {
+                WithSource::Local(slot) => {
+                    if let Some(enclosing) = self.enclosing.as_deref_mut() {
+                        if let Some(local) =
+                            enclosing.locals.iter_mut().rev().find(|l| l.slot == slot)
+                        {
+                            local.is_captured = true;
+                        }
+                    }
+                    self.add_upvalue(true, slot, 0, span)?
+                }
+                WithSource::Upvalue(index) => self.add_upvalue(false, index, 0, span)?,
+            };
+            captured.push(WithScope {
+                source: WithSource::Upvalue(uv_idx),
+            });
+        }
+        Ok(captured)
     }
 
     fn resolve_var(&mut self, name: AtomId, span: Span) -> Result<ResolvedVar, CompileError> {
@@ -1123,14 +1688,16 @@ impl FnCompiler {
                 self.arguments_used = true;
             }
             let is_function_name = self.local_slot_is_function_name(slot);
+            let with_level = self.local_slot_with_level(slot);
             return Ok(ResolvedVar::Local {
                 slot,
                 is_const,
                 is_cell,
                 is_function_name,
+                with_level,
             });
         }
-        if let Some((index, is_const, is_cell, is_function_name)) =
+        if let Some((index, is_const, is_cell, is_function_name, with_level)) =
             self.resolve_upvalue(name, span)?
         {
             return Ok(ResolvedVar::Upvalue {
@@ -1138,6 +1705,7 @@ impl FnCompiler {
                 is_const,
                 is_cell,
                 is_function_name,
+                with_level,
             });
         }
         Ok(ResolvedVar::Global)
@@ -2013,6 +2581,9 @@ impl FnCompiler {
             StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
                 self.hoist_vars_in_stmt(*body, arena)?;
             }
+            StmtKind::With { body, .. } => {
+                self.hoist_vars_in_stmt(*body, arena)?;
+            }
             StmtKind::For { init, body, .. } => {
                 if let Some(init_stmt) = init {
                     self.hoist_vars_in_stmt(*init_stmt, arena)?;
@@ -2163,9 +2734,13 @@ impl FnCompiler {
                 self.compile_destructure_assign_target(*expr, src_reg, arena, builder)?;
             }
             BindingPattern::Ident(name) => {
-                if (is_script_top && self.scope_depth == 0)
-                    || (var_kind == Some(VarKind::Var) && self.is_script)
-                {
+                if var_kind == Some(VarKind::Var) {
+                    if self.lookup_local_in_self(*name).is_none() && !self.is_script {
+                        self.declare_local(*name, false, span)?;
+                    }
+                    let var = self.resolve_var(*name, span)?;
+                    self.emit_store_ident_from_reg(*name, src_reg, &var, span)?;
+                } else if is_script_top && self.scope_depth == 0 {
                     let atom_idx = self.add_const(Constant::Atom(*name), span)?;
                     if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
                         self.emit(Instruction::abx(
@@ -2176,23 +2751,14 @@ impl FnCompiler {
                     } else {
                         self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
                     }
-                } else if let Some(vk) = var_kind {
-                    let slot = if vk == VarKind::Var {
-                        if let Some((_, r, _, _)) = self.lookup_local_in_self(*name) {
-                            r
-                        } else {
-                            self.declare_local(*name, false, span)?
-                        }
-                    } else {
-                        match self.lookup_local_in_self(*name) {
-                            Some((_, slot, _, _)) => slot,
-                            None => {
-                                return Err(CompileError {
-                                    message: "lexical binding is not initialized in this scope"
-                                        .into(),
-                                    span,
-                                });
-                            }
+                } else if var_kind.is_some() {
+                    let slot = match self.lookup_local_in_self(*name) {
+                        Some((_, slot, _, _)) => slot,
+                        None => {
+                            return Err(CompileError {
+                                message: "lexical binding is not initialized in this scope".into(),
+                                span,
+                            });
                         }
                     };
                     if self.local_slot_is_cell(slot) {
@@ -2202,17 +2768,7 @@ impl FnCompiler {
                     }
                 } else {
                     let var = self.resolve_var(*name, span)?;
-                    if let ResolvedVar::Local { is_const, .. }
-                    | ResolvedVar::Upvalue { is_const, .. } = var
-                    {
-                        if is_const {
-                            return Err(CompileError {
-                                message: "assignment to constant variable".into(),
-                                span,
-                            });
-                        }
-                    }
-                    self.emit_store_resolved(src_reg, *name, &var, true, span)?;
+                    self.emit_store_ident_from_reg(*name, src_reg, &var, span)?;
                 }
             }
             BindingPattern::Array { elems, rest } => {
@@ -2506,6 +3062,7 @@ impl FnCompiler {
         child.is_class_constructor = data.is_class_constructor;
         child.function_length = function_length as u8;
         child.pending_super_fields = pending_super_fields.to_vec();
+        child.with_scopes = child.capture_enclosing_with_scopes(data.span)?;
 
         // Incoming arguments are copied into the first `fixed_params`
         // registers by the VM. Parameter bindings are then initialized in
@@ -2524,6 +3081,7 @@ impl FnCompiler {
                     scope_depth: 0,
                     is_const: false,
                     is_function_name: true,
+                    with_level: child.with_scopes.len(),
                     is_captured: false,
                     is_cell: false,
                 });
@@ -2545,6 +3103,7 @@ impl FnCompiler {
                 scope_depth: 0,
                 is_const: false,
                 is_function_name: false,
+                with_level: child.with_scopes.len(),
                 is_captured: false,
                 is_cell: false,
             });
@@ -3020,7 +3579,7 @@ impl FnCompiler {
         let mut actions = Vec::new();
         for level in (0..loop_count).rev() {
             for i in (0..full.len()).rev() {
-                if full[i].1 == level + 1 {
+                if full[i].loop_level == level + 1 {
                     actions.push(Action::Finally(i));
                 }
             }
@@ -3047,7 +3606,7 @@ impl FnCompiler {
         }
         if target_loop.is_none() {
             for i in (0..full.len()).rev() {
-                if full[i].1 == 0 {
+                if full[i].loop_level == 0 {
                     actions.push(Action::Finally(i));
                 }
             }
@@ -3058,7 +3617,10 @@ impl FnCompiler {
                 Action::Finally(i) => {
                     self.finally_stack = full[..i].to_vec();
                     let saved = self.next_reg;
-                    result = self.compile_stmt(full[i].0, arena, builder, is_script);
+                    let saved_with =
+                        std::mem::replace(&mut self.with_scopes, full[i].with_scopes.clone());
+                    result = self.compile_stmt(full[i].stmt, arena, builder, is_script);
+                    self.with_scopes = saved_with;
                     self.next_reg = saved;
                     if result.is_err() {
                         break;
@@ -3388,6 +3950,9 @@ impl FnCompiler {
                 let saved = self.next_reg;
                 let tmp = self.alloc_temp(stmt.span)?;
                 for d in decls {
+                    if d.init.is_none() && *kind == VarKind::Var {
+                        continue;
+                    }
                     if let Some(init) = d.init {
                         self.compile_expr(init, tmp, arena, builder)?;
                         if let BindingPattern::Ident(name) = &d.pattern {
@@ -3413,7 +3978,7 @@ impl FnCompiler {
             }
             StmtKind::ExprStmt(expr_id) => {
                 let saved = self.next_reg;
-                let dst = if is_script && self.scope_depth == 0 {
+                let dst = if self.is_script {
                     match self.last_script_value_reg {
                         Some(r) => r,
                         None => self.alloc_temp(stmt.span)?,
@@ -3515,6 +4080,38 @@ impl FnCompiler {
                     self.patch_jump(j, cond_pc, stmt.span)?;
                 }
                 Ok(())
+            }
+            StmtKind::With { object, body } => {
+                let saved = self.next_reg;
+                let obj_reg = self.alloc_temp(stmt.span)?;
+                self.compile_expr(*object, obj_reg, arena, builder)?;
+                self.emit(Instruction::abx(OpCode::ToObject, obj_reg, 0));
+                if self.is_script {
+                    if let Some(reg) = self.last_script_value_reg {
+                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                    }
+                }
+                self.begin_scope();
+                let slot = self.alloc_local_slot(stmt.span)?;
+                self.locals.push(Local {
+                    name: AtomId::EMPTY,
+                    slot,
+                    scope_depth: self.scope_depth,
+                    is_const: false,
+                    is_function_name: false,
+                    with_level: self.with_scopes.len(),
+                    is_captured: false,
+                    is_cell: false,
+                });
+                self.emit_store_local(slot, obj_reg);
+                self.with_scopes.push(WithScope {
+                    source: WithSource::Local(slot),
+                });
+                let result = self.compile_stmt(*body, arena, builder, is_script);
+                self.with_scopes.pop();
+                self.end_scope();
+                self.next_reg = saved;
+                result
             }
             StmtKind::For {
                 init,
@@ -3984,7 +4581,11 @@ impl FnCompiler {
                 };
                 let loop_len = self.loops.len();
                 if let Some(fb) = finally_body {
-                    self.finally_stack.push((*fb, loop_len));
+                    self.finally_stack.push(FinallyCtx {
+                        stmt: *fb,
+                        loop_level: loop_len,
+                        with_scopes: self.with_scopes.clone(),
+                    });
                 }
 
                 let try_start = self.code.len() as u32;
@@ -4014,7 +4615,11 @@ impl FnCompiler {
 
                     let catch_try_start = self.code.len() as u32;
                     if let Some(fb) = finally_body {
-                        self.finally_stack.push((*fb, loop_len));
+                        self.finally_stack.push(FinallyCtx {
+                            stmt: *fb,
+                            loop_level: loop_len,
+                            with_scopes: self.with_scopes.clone(),
+                        });
                     }
                     self.begin_scope();
                     if let Some(param) = catch_param {
@@ -4298,6 +4903,27 @@ impl FnCompiler {
                         base + 1,
                         args_arr,
                     ));
+                } else if let ExprKind::Ident(atom) = arena.expr(*tag).kind {
+                    let var = self.resolve_var(atom, span)?;
+                    if self.with_scopes.len() > var.with_level() {
+                        let base = self.alloc_temp_block(2, span)?;
+                        self.emit_resolve_ident_callable(atom, &var, base, base + 1, span)?;
+                        self.emit(Instruction::abc(
+                            OpCode::CallMethodSpread,
+                            dst,
+                            base + 1,
+                            args_arr,
+                        ));
+                    } else {
+                        let callee_reg = self.alloc_temp(span)?;
+                        self.compile_expr(*tag, callee_reg, arena, builder)?;
+                        self.emit(Instruction::abc(
+                            OpCode::CallSpread,
+                            dst,
+                            callee_reg,
+                            args_arr,
+                        ));
+                    }
                 } else {
                     let callee_reg = self.alloc_temp(span)?;
                     self.compile_expr(*tag, callee_reg, arena, builder)?;
@@ -4350,7 +4976,7 @@ impl FnCompiler {
             }
             ExprKind::Ident(atom) => {
                 let var = self.resolve_var(*atom, span)?;
-                self.emit_load_resolved(dst, *atom, &var, span)?;
+                self.emit_load_var_with(dst, *atom, &var, span)?;
             }
             ExprKind::Sequence(exprs) => {
                 for &e in exprs {
@@ -4385,15 +5011,9 @@ impl FnCompiler {
                         self.emit(Instruction::abc(OpCode::DeleteElem, dst, obj_reg, key_reg));
                         self.next_reg = saved;
                     }
-                    ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
-                        ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. } => {
-                            self.emit(Instruction::abx(OpCode::LoadBool, dst, 0));
-                        }
-                        ResolvedVar::Global => {
-                            let c = self.add_const(Constant::Atom(atom), span)?;
-                            self.emit(Instruction::abx(OpCode::DeleteGlobal, dst, c));
-                        }
-                    },
+                    ExprKind::Ident(atom) => {
+                        self.emit_delete_ident_with(dst, atom, span)?;
+                    }
                     _ => {
                         self.compile_expr(*inner, dst, arena, builder)?;
                         self.emit(Instruction::abx(OpCode::LoadBool, dst, 1));
@@ -4401,17 +5021,11 @@ impl FnCompiler {
                 },
                 UnaryOp::TypeOf => {
                     if let ExprKind::Ident(atom) = arena.expr(*inner).kind {
-                        if matches!(self.resolve_var(atom, span)?, ResolvedVar::Global)
-                            && !(atom == AtomId::ARGUMENTS && self.enclosing.is_some())
-                        {
-                            let c = self.add_const(Constant::Atom(atom), span)?;
-                            self.emit(Instruction::abx(OpCode::GetGlobalOrUndef, dst, c));
-                            self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
-                            return Ok(());
-                        }
+                        self.emit_typeof_ident_with(dst, atom, span)?;
+                    } else {
+                        self.compile_expr(*inner, dst, arena, builder)?;
+                        self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
                     }
-                    self.compile_expr(*inner, dst, arena, builder)?;
-                    self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
                 }
                 _ => {
                     self.compile_expr(*inner, dst, arena, builder)?;
@@ -4546,6 +5160,17 @@ impl FnCompiler {
                             callee_reg,
                             args_arr,
                         ));
+                        self.next_reg = saved;
+                        return Ok(());
+                    }
+                }
+
+                if let ExprKind::Ident(atom) = arena.expr(*callee).kind {
+                    let var = self.resolve_var(atom, span)?;
+                    if self.with_scopes.len() > var.with_level() {
+                        self.compile_ident_call_with(
+                            atom, &var, args, *optional, dst, span, arena, builder,
+                        )?;
                         self.next_reg = saved;
                         return Ok(());
                     }
@@ -4999,6 +5624,11 @@ impl FnCompiler {
             match target_kind {
                 ExprKind::Ident(atom) => {
                     let var = self.resolve_var(atom, span)?;
+                    if self.with_scopes.len() > var.with_level() {
+                        return self.compile_ident_assign_with(
+                            op, atom, value, dst, &var, span, arena, builder,
+                        );
+                    }
                     if matches!(
                         var,
                         ResolvedVar::Local { is_const: true, .. }
@@ -5126,6 +5756,11 @@ impl FnCompiler {
         match target_kind {
             ExprKind::Ident(atom) => {
                 let var = self.resolve_var(atom, span)?;
+                if self.with_scopes.len() > var.with_level() {
+                    return self.compile_ident_assign_with(
+                        op, atom, value, dst, &var, span, arena, builder,
+                    );
+                }
                 if matches!(
                     var,
                     ResolvedVar::Local { is_const: true, .. }
@@ -5245,32 +5880,67 @@ impl FnCompiler {
         match target_kind {
             ExprKind::Ident(atom) => {
                 let var = self.resolve_var(atom, span)?;
-                if matches!(
-                    var,
-                    ResolvedVar::Local { is_const: true, .. }
-                        | ResolvedVar::Upvalue { is_const: true, .. }
-                ) {
-                    return Err(CompileError {
-                        message: "update of constant variable".into(),
-                        span,
-                    });
+                if self.with_scopes.len() > var.with_level() {
+                    let res = self
+                        .emit_with_resolution(atom, var.with_level(), span)?
+                        .expect("with resolution must be available");
+                    let old_reg = self.alloc_temp(span)?;
+                    let new_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    let jmp_fallback_load = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+                    self.emit_get_prop_atom(old_reg, res.obj_reg, atom, span)?;
+                    let jmp_loaded = self.emit_jump(OpCode::Jump, 0);
+                    let fallback_load_pc = self.code.len();
+                    self.patch_jump(jmp_fallback_load, fallback_load_pc, span)?;
+                    self.emit_load_resolved(old_reg, atom, &var, span)?;
+                    let loaded_pc = self.code.len();
+                    self.patch_jump(jmp_loaded, loaded_pc, span)?;
+                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                    let jmp_fallback_store = self.emit_jump(OpCode::JumpIfFalse, res.flag_reg);
+                    self.emit_set_prop_atom(res.obj_reg, new_reg, atom, span)?;
+                    let jmp_end_store = self.emit_jump(OpCode::Jump, 0);
+                    let fallback_store_pc = self.code.len();
+                    self.patch_jump(jmp_fallback_store, fallback_store_pc, span)?;
+                    self.emit_dynamic_store_fallback(new_reg, atom, &var, span)?;
+                    let end_store_pc = self.code.len();
+                    self.patch_jump(jmp_end_store, end_store_pc, span)?;
+                    self.emit(Instruction::abc(
+                        OpCode::Move,
+                        dst,
+                        if prefix { new_reg } else { old_reg },
+                        0,
+                    ));
+                    self.next_reg = res.saved_next_reg;
+                } else {
+                    if matches!(
+                        var,
+                        ResolvedVar::Local { is_const: true, .. }
+                            | ResolvedVar::Upvalue { is_const: true, .. }
+                    ) {
+                        return Err(CompileError {
+                            message: "update of constant variable".into(),
+                            span,
+                        });
+                    }
+                    let saved = self.next_reg;
+                    let old_reg = self.alloc_temp(span)?;
+                    let new_reg = self.alloc_temp(span)?;
+                    let one_reg = self.alloc_temp(span)?;
+                    self.emit_load_resolved(old_reg, atom, &var, span)?;
+                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                    self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                    self.emit_assignment_store(new_reg, atom, &var, span)?;
+                    self.emit(Instruction::abc(
+                        OpCode::Move,
+                        dst,
+                        if prefix { new_reg } else { old_reg },
+                        0,
+                    ));
+                    self.next_reg = saved;
                 }
-                let saved = self.next_reg;
-                let old_reg = self.alloc_temp(span)?;
-                let new_reg = self.alloc_temp(span)?;
-                let one_reg = self.alloc_temp(span)?;
-                self.emit_load_resolved(old_reg, atom, &var, span)?;
-                self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
-                self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
-                self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
-                self.emit_assignment_store(new_reg, atom, &var, span)?;
-                self.emit(Instruction::abc(
-                    OpCode::Move,
-                    dst,
-                    if prefix { new_reg } else { old_reg },
-                    0,
-                ));
-                self.next_reg = saved;
             }
             ExprKind::MemberProp {
                 object, property, ..
@@ -5343,17 +6013,7 @@ impl FnCompiler {
         match kind {
             ExprKind::Ident(atom) => {
                 let var = self.resolve_var(atom, span)?;
-                if matches!(
-                    var,
-                    ResolvedVar::Local { is_const: true, .. }
-                        | ResolvedVar::Upvalue { is_const: true, .. }
-                ) {
-                    return Err(CompileError {
-                        message: "assignment to constant variable".into(),
-                        span,
-                    });
-                }
-                self.emit_assignment_store(src_reg, atom, &var, span)?;
+                self.emit_store_ident_from_reg(atom, src_reg, &var, span)?;
             }
             ExprKind::MemberProp {
                 object, property, ..

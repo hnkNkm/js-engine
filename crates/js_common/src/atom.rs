@@ -101,6 +101,7 @@ impl AtomId {
     pub const SEARCH: Self = Self(91);
     pub const SPLIT: Self = Self(92);
     pub const MATCH_ALL: Self = Self(93);
+    pub const UNSCOPABLES: Self = Self(94);
 }
 
 pub struct WellKnownAtoms;
@@ -201,6 +202,7 @@ impl WellKnownAtoms {
         (AtomId::SEARCH, "search"),
         (AtomId::SPLIT, "split"),
         (AtomId::MATCH_ALL, "matchAll"),
+        (AtomId::UNSCOPABLES, "unscopables"),
     ];
 }
 

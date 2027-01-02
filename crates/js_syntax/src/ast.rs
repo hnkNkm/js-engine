@@ -354,6 +354,10 @@ pub enum StmtKind {
         body: StmtId,
         test: ExprId,
     },
+    With {
+        object: ExprId,
+        body: StmtId,
+    },
     For {
         init: Option<StmtId>,
         test: Option<ExprId>,

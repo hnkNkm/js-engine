@@ -3059,6 +3059,9 @@ impl Runtime {
                 }
                 OpCode::GetProp
                 | OpCode::SetProp
+                | OpCode::WithHasBinding
+                | OpCode::WithGetBindingValue
+                | OpCode::WithSetBindingValue
                 | OpCode::NewRegExp
                 | OpCode::DefineAccessor
                 | OpCode::ImportBinding
@@ -4080,7 +4083,7 @@ impl Runtime {
         // Well-known symbols are fixed roots; `Symbol.for` registry entries stay
         // alive until the runtime itself is dropped. Ordinary symbols are only
         // marked through values, live object shapes and other roots below.
-        for id in 0..=SymbolId::MATCH_ALL.0 {
+        for id in 0..=SymbolId::UNSCOPABLES.0 {
             tracer.mark_symbol(SymbolId(id));
         }
         for id in self.heap.symbols.iter_live_ids() {
@@ -4818,6 +4821,26 @@ impl Runtime {
                 return Ok(false);
             }
         }
+        if let Some(rec) = crate::builtins::typed_array::get_typed_array(self, obj_id) {
+            if let PropKey::Atom(atom) = key {
+                if let Some(index) = Self::canonical_numeric_index_string(self.atoms.get(atom)) {
+                    if index.is_finite()
+                        && index.fract() == 0.0
+                        && !(index == 0.0 && index.is_sign_negative())
+                        && index >= 0.0
+                        && (index as usize) < rec.length
+                    {
+                        crate::builtins::typed_array::write_ta_elem(
+                            self,
+                            rec,
+                            index as usize,
+                            value,
+                        );
+                    }
+                    return Ok(true);
+                }
+            }
+        }
         if let Some((existing, flags)) = self.heap.lookup_own_property_entry(obj_id, key) {
             if flags.is_accessor() {
                 let setter = existing
@@ -4875,6 +4898,48 @@ impl Runtime {
                         ));
                     }
                     return Ok(false);
+                }
+            } else {
+                let mut cursor = Some(proto_id);
+                while let Some(candidate) = cursor {
+                    if let Some(rec) =
+                        crate::builtins::typed_array::get_typed_array(self, candidate)
+                    {
+                        if let PropKey::Atom(atom) = key {
+                            if let Some(index) =
+                                Self::canonical_numeric_index_string(self.atoms.get(atom))
+                            {
+                                let valid = index.is_finite()
+                                    && index.fract() == 0.0
+                                    && !(index == 0.0 && index.is_sign_negative())
+                                    && index >= 0.0
+                                    && (index as usize) < rec.length;
+                                if !valid {
+                                    return Ok(true);
+                                }
+                                if !self.heap.is_extensible(obj_id) {
+                                    if strict {
+                                        return Err(VmError::TypeError(
+                                            "Cannot add property to a non-extensible object".into(),
+                                        ));
+                                    }
+                                    return Ok(false);
+                                }
+                                if !self.heap.set_own_property_key(obj_id, key, value) {
+                                    if strict {
+                                        return Err(VmError::TypeError(
+                                            "Cannot assign to property".into(),
+                                        ));
+                                    }
+                                    return Ok(false);
+                                }
+                                return Ok(true);
+                            }
+                        }
+                        break;
+                    }
+                    let shape = self.heap.objects.get(candidate.0).shape;
+                    cursor = self.heap.shapes.get(shape).prototype;
                 }
             }
         }
@@ -5404,6 +5469,12 @@ impl Runtime {
                 }
                 OpCode::LoadCallee => {
                     self.regs[reg_base + a] = self.frames[frame_idx].func_val;
+                }
+                OpCode::ToObject => {
+                    try_vm!(realm, self.gc_safepoint());
+                    let val = self.regs[reg_base + a];
+                    let obj = try_vm!(realm, self.object_value_from(realm, val));
+                    self.regs[reg_base + a] = obj;
                 }
                 OpCode::LoadNewTarget => {
                     self.regs[reg_base + a] = self.frames[frame_idx].new_target;
@@ -6321,6 +6392,88 @@ impl Runtime {
                     }
                     let arr = self.heap.alloc_array_with_holes(elems, holes);
                     self.regs[reg_base + a] = JsValue::from_array(arr);
+                }
+                OpCode::WithHasBinding => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let const_idx = extra.prop_const_idx() as usize;
+                    let Constant::Atom(name) =
+                        self.heap.protos[proto_id as usize].constants[const_idx]
+                    else {
+                        unreachable!("WithHasBinding expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let found = try_vm!(realm, self.with_has_binding(realm, obj_val, name));
+                    self.regs[reg_base + a] = JsValue::from_bool(found);
+                }
+                OpCode::WithGetBindingValue => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let const_idx = extra.prop_const_idx() as usize;
+                    let Constant::Atom(name) =
+                        self.heap.protos[proto_id as usize].constants[const_idx]
+                    else {
+                        unreachable!("WithGetBindingValue expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + inst.b() as usize];
+                    let exists = try_vm!(
+                        realm,
+                        self.has_property_value(realm, obj_val, PropKey::Atom(name))
+                    );
+                    if !exists {
+                        let strict = self.heap.protos[proto_id as usize].is_strict;
+                        if strict {
+                            let name_text = self.atoms.get(name).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!(
+                                    "{name_text} is not defined"
+                                )))
+                            );
+                        }
+                        self.regs[reg_base + a] = JsValue::UNDEFINED;
+                    } else {
+                        let val = try_vm!(
+                            realm,
+                            self.get_value_prop_with_getter_key(
+                                realm,
+                                obj_val,
+                                PropKey::Atom(name)
+                            )
+                        );
+                        self.regs[reg_base + a] = val;
+                    }
+                }
+                OpCode::WithSetBindingValue => {
+                    let extra = self.heap.protos[proto_id as usize].code[pc + 1];
+                    self.frames[frame_idx].pc = pc + 2;
+                    let const_idx = extra.prop_const_idx() as usize;
+                    let ic_slot = extra.prop_ic_slot() as usize;
+                    let Constant::Atom(name) =
+                        self.heap.protos[proto_id as usize].constants[const_idx]
+                    else {
+                        unreachable!("WithSetBindingValue expects atom constant");
+                    };
+                    let obj_val = self.regs[reg_base + a];
+                    let val = self.regs[reg_base + inst.b() as usize];
+                    let exists = try_vm!(
+                        realm,
+                        self.has_property_value(realm, obj_val, PropKey::Atom(name))
+                    );
+                    let strict = self.heap.protos[proto_id as usize].is_strict;
+                    if !exists && strict {
+                        let name_text = self.atoms.get(name).to_string();
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(format!(
+                                "{name_text} is not defined"
+                            )))
+                        );
+                    }
+                    try_vm!(
+                        realm,
+                        self.eval_set_prop(realm, proto_id, ic_slot, obj_val, name, val)
+                    );
                 }
                 OpCode::GetProp => {
                     let extra = self.heap.protos[proto_id as usize].code[pc + 1];
@@ -8131,6 +8284,63 @@ impl Runtime {
         result
     }
 
+    pub(crate) fn object_value_from(
+        &mut self,
+        realm: RealmId,
+        value: JsValue,
+    ) -> Result<JsValue, VmError> {
+        if Self::is_object_like(value) {
+            return Ok(value);
+        }
+        if value.is_nullish() {
+            return Err(VmError::TypeError(
+                "Cannot convert undefined or null to object".into(),
+            ));
+        }
+        if value.is_string() {
+            return self.construct_string_wrapper(realm, &[value]);
+        }
+        let proto = {
+            let realm_data = &self.realms[realm.0 as usize];
+            if value.is_number() {
+                realm_data.number_proto
+            } else if value.is_bool() {
+                realm_data.boolean_proto
+            } else if value.is_symbol() {
+                realm_data.symbol_proto
+            } else if value.is_bigint() {
+                realm_data.bigint_proto
+            } else {
+                realm_data.object_proto
+            }
+        };
+        Ok(self.alloc_primitive_wrapper(realm, proto, value))
+    }
+
+    pub(crate) fn with_has_binding(
+        &mut self,
+        realm: RealmId,
+        obj_val: JsValue,
+        name: AtomId,
+    ) -> Result<bool, VmError> {
+        if !self.has_property_value(realm, obj_val, PropKey::Atom(name))? {
+            return Ok(false);
+        }
+        let unscopables = self.get_value_prop_with_getter_key(
+            realm,
+            obj_val,
+            PropKey::Symbol(SymbolId::UNSCOPABLES),
+        )?;
+        if Self::is_object_like(unscopables) {
+            let blocked =
+                self.get_value_prop_with_getter_key(realm, unscopables, PropKey::Atom(name))?;
+            if self.is_truthy(blocked) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Implements `key in val` (and shared property-existence lookups) across
     /// objects, arrays, functions, native functions, host objects, and proxies.
     pub(crate) fn has_property_value(
@@ -9591,6 +9801,36 @@ impl Runtime {
             return x <= y;
         }
         to_number_strict(self, a) <= to_number_strict(self, b)
+    }
+
+    fn canonical_numeric_index_string(key: &str) -> Option<f64> {
+        if key == "-0" {
+            return Some(-0.0);
+        }
+        let parsed = match key {
+            "NaN" => f64::NAN,
+            "Infinity" => f64::INFINITY,
+            "-Infinity" => f64::NEG_INFINITY,
+            _ => key.parse::<f64>().ok()?,
+        };
+        let formatted = if parsed.is_nan() {
+            "NaN".to_string()
+        } else if parsed.is_infinite() {
+            if parsed.is_sign_positive() {
+                "Infinity".to_string()
+            } else {
+                "-Infinity".to_string()
+            }
+        } else if parsed == 0.0 {
+            "0".to_string()
+        } else {
+            format!("{parsed}")
+        };
+        if formatted == key {
+            Some(parsed)
+        } else {
+            None
+        }
     }
 
     fn as_array_index(&self, key_val: JsValue) -> Option<isize> {

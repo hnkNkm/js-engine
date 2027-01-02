@@ -122,6 +122,10 @@ pub enum OpCode {
     SuspendGeneratorStart = 110,
     ThrowTypeError = 111,
     LoadCallee = 112,
+    WithHasBinding = 113,
+    ToObject = 114,
+    WithGetBindingValue = 115,
+    WithSetBindingValue = 116,
 }
 
 impl OpCode {
@@ -241,6 +245,10 @@ impl OpCode {
             110 => Self::SuspendGeneratorStart,
             111 => Self::ThrowTypeError,
             112 => Self::LoadCallee,
+            113 => Self::WithHasBinding,
+            114 => Self::ToObject,
+            115 => Self::WithGetBindingValue,
+            116 => Self::WithSetBindingValue,
             _ => return None,
         })
     }
@@ -361,6 +369,10 @@ impl OpCode {
             Self::SuspendGeneratorStart => "SUSPEND_GEN_START",
             Self::ThrowTypeError => "THROW_TYPE_ERROR",
             Self::LoadCallee => "LOAD_CALLEE",
+            Self::WithHasBinding => "WITH_HAS_BINDING",
+            Self::ToObject => "TO_OBJECT",
+            Self::WithGetBindingValue => "WITH_GET_BINDING_VALUE",
+            Self::WithSetBindingValue => "WITH_SET_BINDING_VALUE",
         }
     }
 }
@@ -519,10 +531,14 @@ mod tests {
         assert_eq!(OpCode::from_u8(110), Some(OpCode::SuspendGeneratorStart));
         assert_eq!(OpCode::from_u8(111), Some(OpCode::ThrowTypeError));
         assert_eq!(OpCode::from_u8(112), Some(OpCode::LoadCallee));
-        assert_eq!(OpCode::from_u8(113), None);
+        assert_eq!(OpCode::from_u8(113), Some(OpCode::WithHasBinding));
+        assert_eq!(OpCode::from_u8(114), Some(OpCode::ToObject));
+        assert_eq!(OpCode::from_u8(115), Some(OpCode::WithGetBindingValue));
+        assert_eq!(OpCode::from_u8(116), Some(OpCode::WithSetBindingValue));
+        assert_eq!(OpCode::from_u8(117), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=112u8 {
+        for v in 0..=116u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());

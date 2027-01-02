@@ -14,9 +14,15 @@ pub(crate) fn ensure_well_known_symbols(rt: &mut Runtime) {
         (SymbolId::SEARCH, AtomId::SEARCH),
         (SymbolId::SPLIT, AtomId::SPLIT),
         (SymbolId::MATCH_ALL, AtomId::MATCH_ALL),
+        (SymbolId::UNSCOPABLES, AtomId::UNSCOPABLES),
     ] {
         if rt.heap.symbol_entry(expected).is_none() {
-            let id = rt.heap.alloc_symbol(Some(atom), None);
+            let description = if expected == SymbolId::UNSCOPABLES {
+                rt.atoms.intern("Symbol.unscopables")
+            } else {
+                atom
+            };
+            let id = rt.heap.alloc_symbol(Some(description), None);
             debug_assert_eq!(id, expected);
         }
     }
@@ -89,6 +95,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         (AtomId::SEARCH, SymbolId::SEARCH),
         (AtomId::SPLIT, SymbolId::SPLIT),
         (AtomId::MATCH_ALL, SymbolId::MATCH_ALL),
+        (AtomId::UNSCOPABLES, SymbolId::UNSCOPABLES),
     ] {
         rt.heap.set_own_property_with_flags(
             backing,

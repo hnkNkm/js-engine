@@ -57,6 +57,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::Return
             | OpCode::LoadArguments
             | OpCode::LoadCallee
+            | OpCode::ToObject
             | OpCode::LoadNewTarget
             | OpCode::LoadImportMeta
             | OpCode::RequireObject
@@ -229,7 +230,11 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
                     inst.bx()
                 );
             }
-            OpCode::GetProp | OpCode::SetProp => {
+            OpCode::GetProp
+            | OpCode::SetProp
+            | OpCode::WithHasBinding
+            | OpCode::WithGetBindingValue
+            | OpCode::WithSetBindingValue => {
                 let extra = proto.code[pc + 1];
                 let c = format_const(proto.constants.get(extra.prop_const_idx() as usize), atoms);
                 let ic = extra.prop_ic_slot();

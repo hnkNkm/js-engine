@@ -60,6 +60,7 @@ impl SymbolId {
     pub const SEARCH: Self = Self(9);
     pub const SPLIT: Self = Self(10);
     pub const MATCH_ALL: Self = Self(11);
+    pub const UNSCOPABLES: Self = Self(12);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
