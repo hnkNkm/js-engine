@@ -1,21 +1,24 @@
 use js_common::AtomId;
 
-use crate::arena::RealmId;
-use crate::builtins::define_method;
+use crate::arena::{RealmId, SymbolId};
+use crate::builtins::{define_method, define_method_with_length};
 use crate::embedder::VmError;
-use crate::heap::{ExoticData, ObjectRecord, WeakKey};
+use crate::heap::{
+    ExoticData, FinalizationRegistration, FinalizationRegistryRecord, ObjectRecord, WeakKey,
+};
 use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let (obj_proto, wm_proto, ws_proto, wr_proto) = {
+    let (obj_proto, wm_proto, ws_proto, wr_proto, fr_proto) = {
         let r = &rt.realms[realm.0 as usize];
         (
             r.object_proto,
             r.weak_map_proto,
             r.weak_set_proto,
             r.weak_ref_proto,
+            r.finalization_registry_proto,
         )
     };
 
@@ -62,6 +65,30 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         PropertyFlags::NON_ENUM_CONST,
     );
     rt.set_global(realm, wr_atom, JsValue::from_native_fn(wr_ctor));
+
+    // FinalizationRegistry
+    define_method_with_length(rt, fr_proto, "register", fr_register, 2);
+    define_method_with_length(rt, fr_proto, "unregister", fr_unregister, 1);
+    let fr_tag = rt.alloc_string_value("FinalizationRegistry");
+    rt.heap.set_own_property_with_flags(
+        fr_proto,
+        SymbolId::TO_STRING_TAG.into(),
+        fr_tag,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
+    let fr_atom = rt.intern("FinalizationRegistry");
+    let fr_ctor = rt
+        .heap
+        .register_native_ctor(fr_atom, ctor_finalization_registry);
+    let fr_ctor_val = JsValue::from_native_fn(fr_ctor);
+    let fr_backing = rt.heap.ensure_native_backing_object(fr_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        fr_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(fr_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, fr_atom, fr_ctor_val);
 }
 
 fn require_weak_key(rt: &Runtime, val: JsValue) -> Result<WeakKey, VmError> {
@@ -393,6 +420,118 @@ fn ctor_weak_ref(
         .heap
         .alloc_object_with_exotic(Some(proto), ExoticData::WeakRef(Some(target)));
     Ok(JsValue::from_object(obj))
+}
+
+fn fr_exotic(rt: &Runtime, this: JsValue) -> Result<u32, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(
+            "FinalizationRegistry method called on non-FinalizationRegistry".into(),
+        ));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC
+        && matches!(rt.heap.exotics.get(ex), ExoticData::FinalizationRegistry(_))
+    {
+        Ok(ex)
+    } else {
+        Err(VmError::TypeError(
+            "FinalizationRegistry method called on non-FinalizationRegistry".into(),
+        ))
+    }
+}
+
+fn ctor_finalization_registry(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if !rt.is_native_construct_call() {
+        return Err(VmError::TypeError(
+            "Constructor FinalizationRegistry requires 'new'".into(),
+        ));
+    }
+    let cleanup_callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable_value(cleanup_callback) {
+        return Err(VmError::TypeError(
+            "FinalizationRegistry cleanupCallback must be callable".into(),
+        ));
+    }
+    let proto = rt.realms[realm.0 as usize].finalization_registry_proto;
+    let obj = rt.heap.alloc_object_with_exotic(
+        Some(proto),
+        ExoticData::FinalizationRegistry(FinalizationRegistryRecord {
+            cleanup_callback,
+            realm,
+            registrations: Vec::new(),
+        }),
+    );
+    Ok(JsValue::from_object(obj))
+}
+
+fn fr_register(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let ex = fr_exotic(rt, this)?;
+    let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let held_value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let target = WeakKey::from_value(&rt.heap, target_val).ok_or_else(|| {
+        VmError::TypeError(
+            "FinalizationRegistry target must be an object or non-registered symbol".into(),
+        )
+    })?;
+    if held_value == target.to_value() {
+        return Err(VmError::TypeError(
+            "FinalizationRegistry heldValue must not be the target".into(),
+        ));
+    }
+    let unregister_token = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => {
+            Some(WeakKey::from_value(&rt.heap, v).ok_or_else(|| {
+                VmError::TypeError(
+                "FinalizationRegistry unregisterToken must be an object or non-registered symbol"
+                    .into(),
+            )
+            })?)
+        }
+        _ => None,
+    };
+    rt.heap.write_barrier(held_value);
+    if let ExoticData::FinalizationRegistry(reg) = rt.heap.exotics.get_mut(ex) {
+        reg.registrations.push(FinalizationRegistration {
+            target,
+            held_value,
+            unregister_token,
+        });
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn fr_unregister(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let ex = fr_exotic(rt, this)?;
+    let Some(token_val) = args.first().copied() else {
+        return Ok(JsValue::FALSE);
+    };
+    let Some(token) = WeakKey::from_value(&rt.heap, token_val) else {
+        return Ok(JsValue::FALSE);
+    };
+    let removed = if let ExoticData::FinalizationRegistry(reg) = rt.heap.exotics.get_mut(ex) {
+        let before = reg.registrations.len();
+        reg.registrations
+            .retain(|registration| registration.unregister_token != Some(token));
+        reg.registrations.len() != before
+    } else {
+        false
+    };
+    Ok(JsValue::from_bool(removed))
 }
 
 fn wr_deref(

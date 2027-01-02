@@ -5,7 +5,7 @@ use crate::bigint::JsBigInt;
 use crate::builtins::number_math::{to_integer_or_infinity, to_number_spec};
 use crate::builtins::{define_method, define_method_with_length};
 use crate::embedder::VmError;
-use crate::heap::{ExoticData, NativeFn, ObjectRecord};
+use crate::heap::{BufferData, ExoticData, NativeFn, ObjectRecord};
 use crate::shape::{PropKey, PropertyFlags};
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -78,6 +78,8 @@ pub struct TypedArrayRecord {
     pub buffer_id: BufferId,
     pub byte_offset: usize,
     pub length: usize,
+    /// True for a length-tracking view over a resizable/growable buffer.
+    pub length_tracking: bool,
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
@@ -93,13 +95,53 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     };
 
     // ArrayBuffer
-    define_method(rt, buf_proto, "slice", buf_slice);
+    define_method_with_length(rt, buf_proto, "slice", buf_slice, 2);
+    define_method_with_length(rt, buf_proto, "resize", buf_resize, 1);
+    define_method_with_length(rt, buf_proto, "transfer", buf_transfer, 0);
+    define_method_with_length(
+        rt,
+        buf_proto,
+        "transferToFixedLength",
+        buf_transfer_fixed,
+        0,
+    );
     define_accessor_getter(
         rt,
         buf_proto,
         AtomId::BYTE_LENGTH.into(),
         "get byteLength",
         buf_byte_length_getter,
+    );
+    let max_atom = rt.intern("maxByteLength");
+    define_accessor_getter(
+        rt,
+        buf_proto,
+        max_atom.into(),
+        "get maxByteLength",
+        buf_max_byte_length_getter,
+    );
+    let resizable_atom = rt.intern("resizable");
+    define_accessor_getter(
+        rt,
+        buf_proto,
+        resizable_atom.into(),
+        "get resizable",
+        buf_resizable_getter,
+    );
+    let detached_atom = rt.intern("detached");
+    define_accessor_getter(
+        rt,
+        buf_proto,
+        detached_atom.into(),
+        "get detached",
+        buf_detached_getter,
+    );
+    let ab_tag = rt.alloc_string_value("ArrayBuffer");
+    rt.heap.set_own_property_with_flags(
+        buf_proto,
+        SymbolId::TO_STRING_TAG.into(),
+        ab_tag,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
     );
     let buf_ctor = rt
         .heap
@@ -114,6 +156,53 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     );
     define_method(rt, buf_backing, "isView", buf_is_view);
     rt.set_global(realm, AtomId::ARRAY_BUFFER, buf_ctor_val);
+
+    // SharedArrayBuffer
+    let sab_proto = rt.realms[realm.0 as usize].shared_array_buffer_proto;
+    define_method_with_length(rt, sab_proto, "slice", sab_slice, 2);
+    define_method_with_length(rt, sab_proto, "grow", sab_grow, 1);
+    define_accessor_getter(
+        rt,
+        sab_proto,
+        AtomId::BYTE_LENGTH.into(),
+        "get byteLength",
+        sab_byte_length_getter,
+    );
+    define_accessor_getter(
+        rt,
+        sab_proto,
+        max_atom.into(),
+        "get maxByteLength",
+        sab_max_byte_length_getter,
+    );
+    let growable_atom = rt.intern("growable");
+    define_accessor_getter(
+        rt,
+        sab_proto,
+        growable_atom.into(),
+        "get growable",
+        sab_growable_getter,
+    );
+    let sab_tag = rt.alloc_string_value("SharedArrayBuffer");
+    rt.heap.set_own_property_with_flags(
+        sab_proto,
+        SymbolId::TO_STRING_TAG.into(),
+        sab_tag,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
+    let sab_atom = rt.intern("SharedArrayBuffer");
+    let sab_ctor = rt
+        .heap
+        .register_native_ctor(sab_atom, ctor_shared_array_buffer);
+    let sab_ctor_val = JsValue::from_native_fn(sab_ctor);
+    let sab_backing = rt.heap.ensure_native_backing_object(sab_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        sab_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(sab_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.set_global(realm, sab_atom, sab_ctor_val);
 
     // Shared TypedArray prototype methods
     define_method(rt, ta_proto, "set", ta_set);
@@ -238,6 +327,34 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     }
 
     // DataView
+    define_accessor_getter(
+        rt,
+        dv_proto,
+        AtomId::BUFFER.into(),
+        "get buffer",
+        dv_buffer_getter,
+    );
+    define_accessor_getter(
+        rt,
+        dv_proto,
+        AtomId::BYTE_LENGTH.into(),
+        "get byteLength",
+        dv_byte_length_getter,
+    );
+    define_accessor_getter(
+        rt,
+        dv_proto,
+        AtomId::BYTE_OFFSET.into(),
+        "get byteOffset",
+        dv_byte_offset_getter,
+    );
+    let dv_tag = rt.alloc_string_value("DataView");
+    rt.heap.set_own_property_with_flags(
+        dv_proto,
+        SymbolId::TO_STRING_TAG.into(),
+        dv_tag,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
     define_method(rt, dv_proto, "getInt8", dv_get_i8);
     define_method(rt, dv_proto, "setInt8", dv_set_i8);
     define_method(rt, dv_proto, "getUint8", dv_get_u8);
@@ -354,6 +471,78 @@ fn require_ta_record(rt: &Runtime, this: JsValue, name: &str) -> Result<TypedArr
         .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} called on non-TypedArray")))
 }
 
+pub(crate) fn ta_effective_length(rt: &Runtime, rec: &TypedArrayRecord) -> usize {
+    let buf = rt.heap.buffers.get(rec.buffer_id.0);
+    if buf.detached {
+        return 0;
+    }
+    let es = rec.kind.elem_size();
+    let blen = buf.bytes.len();
+    if rec.length_tracking {
+        if rec.byte_offset > blen {
+            0
+        } else {
+            (blen - rec.byte_offset) / es
+        }
+    } else {
+        match rec
+            .length
+            .checked_mul(es)
+            .and_then(|n| rec.byte_offset.checked_add(n))
+        {
+            Some(end) if end <= blen => rec.length,
+            _ => 0,
+        }
+    }
+}
+
+fn ta_view_in_bounds(rt: &Runtime, rec: &TypedArrayRecord) -> bool {
+    let buf = rt.heap.buffers.get(rec.buffer_id.0);
+    if buf.detached {
+        return false;
+    }
+    let es = rec.kind.elem_size();
+    let blen = buf.bytes.len();
+    if rec.length_tracking {
+        rec.byte_offset <= blen
+    } else {
+        rec.length
+            .checked_mul(es)
+            .and_then(|n| rec.byte_offset.checked_add(n))
+            .is_some_and(|end| end <= blen)
+    }
+}
+
+fn ta_validate_length(rt: &Runtime, rec: &TypedArrayRecord, name: &str) -> Result<usize, VmError> {
+    let buf = rt.heap.buffers.get(rec.buffer_id.0);
+    if buf.detached {
+        return Err(VmError::TypeError(format!(
+            "TypedArray.{name} called on a detached ArrayBuffer"
+        )));
+    }
+    let es = rec.kind.elem_size();
+    let blen = buf.bytes.len();
+    if rec.length_tracking {
+        if rec.byte_offset > blen {
+            return Err(VmError::TypeError(format!(
+                "TypedArray.{name} view is out of bounds"
+            )));
+        }
+        Ok((blen - rec.byte_offset) / es)
+    } else {
+        let end = rec
+            .length
+            .checked_mul(es)
+            .and_then(|n| rec.byte_offset.checked_add(n));
+        match end {
+            Some(end) if end <= blen => Ok(rec.length),
+            _ => Err(VmError::TypeError(format!(
+                "TypedArray.{name} view is out of bounds"
+            ))),
+        }
+    }
+}
+
 fn ta_length_getter(
     rt: &mut Runtime,
     _realm: RealmId,
@@ -361,7 +550,7 @@ fn ta_length_getter(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let rec = require_ta_record(rt, this, "length")?;
-    Ok(JsValue::from_number(rec.length as f64))
+    Ok(JsValue::from_number(ta_effective_length(rt, &rec) as f64))
 }
 
 fn ta_byte_length_getter(
@@ -372,7 +561,7 @@ fn ta_byte_length_getter(
 ) -> Result<JsValue, VmError> {
     let rec = require_ta_record(rt, this, "byteLength")?;
     Ok(JsValue::from_number(
-        (rec.length * rec.kind.elem_size()) as f64,
+        (ta_effective_length(rt, &rec) * rec.kind.elem_size()) as f64,
     ))
 }
 
@@ -383,7 +572,12 @@ fn ta_byte_offset_getter(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let rec = require_ta_record(rt, this, "byteOffset")?;
-    Ok(JsValue::from_number(rec.byte_offset as f64))
+    let offset = if ta_view_in_bounds(rt, &rec) {
+        rec.byte_offset
+    } else {
+        0
+    };
+    Ok(JsValue::from_number(offset as f64))
 }
 
 fn ta_buffer_getter(
@@ -411,34 +605,140 @@ fn ta_to_string_tag_getter(
     Ok(rt.alloc_string_value(rec.kind.name()))
 }
 
+fn array_buffer_id(rt: &Runtime, this: JsValue, name: &str) -> Result<BufferId, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(format!(
+            "ArrayBuffer.prototype.{name} called on non-ArrayBuffer"
+        )));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::ArrayBuffer(b) = rt.heap.exotics.get(ex) {
+            return Ok(*b);
+        }
+    }
+    Err(VmError::TypeError(format!(
+        "ArrayBuffer.prototype.{name} called on non-ArrayBuffer"
+    )))
+}
+
+fn shared_buffer_id(rt: &Runtime, this: JsValue, name: &str) -> Result<BufferId, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(format!(
+            "SharedArrayBuffer.prototype.{name} called on non-SharedArrayBuffer"
+        )));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::SharedArrayBuffer(b) = rt.heap.exotics.get(ex) {
+            return Ok(*b);
+        }
+    }
+    Err(VmError::TypeError(format!(
+        "SharedArrayBuffer.prototype.{name} called on non-SharedArrayBuffer"
+    )))
+}
+
+fn to_index_value(value: JsValue, message: &str) -> Result<usize, VmError> {
+    let f = value.to_number_lossy();
+    if f.is_nan() {
+        return Ok(0);
+    }
+    if !f.is_finite() || f < 0.0 {
+        return Err(VmError::RangeError(message.into()));
+    }
+    let t = f.trunc();
+    if t > usize::MAX as f64 {
+        return Err(VmError::RangeError(message.into()));
+    }
+    let n = t as usize;
+    if n > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError(message.into()));
+    }
+    Ok(n)
+}
+
 fn buf_byte_length_getter(
     rt: &mut Runtime,
     _realm: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError(
-            "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
-        ));
-    };
-    let ex = rt.heap.objects.get(obj_id.0).exotic;
-    let buf_id = if ex != ObjectRecord::NO_EXOTIC {
-        match rt.heap.exotics.get(ex) {
-            ExoticData::ArrayBuffer(b) => *b,
-            _ => {
-                return Err(VmError::TypeError(
-                    "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
-                ))
-            }
-        }
-    } else {
-        return Err(VmError::TypeError(
-            "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
-        ));
-    };
-    let len = rt.heap.buffers.get(buf_id.0).len();
+    let buf_id = array_buffer_id(rt, this, "byteLength")?;
+    let len = rt.heap.buffers.get(buf_id.0).current_len();
     Ok(JsValue::from_number(len as f64))
+}
+
+fn buf_max_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = array_buffer_id(rt, this, "maxByteLength")?;
+    let buf = rt.heap.buffers.get(buf_id.0);
+    let len = if buf.detached {
+        0
+    } else {
+        buf.max_byte_len.unwrap_or(buf.bytes.len())
+    };
+    Ok(JsValue::from_number(len as f64))
+}
+
+fn buf_resizable_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = array_buffer_id(rt, this, "resizable")?;
+    let resizable = rt.heap.buffers.get(buf_id.0).max_byte_len.is_some();
+    Ok(JsValue::from_bool(resizable))
+}
+
+fn buf_detached_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = array_buffer_id(rt, this, "detached")?;
+    Ok(JsValue::from_bool(rt.heap.buffers.get(buf_id.0).detached))
+}
+
+fn sab_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = shared_buffer_id(rt, this, "byteLength")?;
+    let len = rt.heap.buffers.get(buf_id.0).bytes.len();
+    Ok(JsValue::from_number(len as f64))
+}
+
+fn sab_max_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = shared_buffer_id(rt, this, "maxByteLength")?;
+    let buf = rt.heap.buffers.get(buf_id.0);
+    let len = buf.max_byte_len.unwrap_or(buf.bytes.len());
+    Ok(JsValue::from_number(len as f64))
+}
+
+fn sab_growable_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = shared_buffer_id(rt, this, "growable")?;
+    Ok(JsValue::from_bool(
+        rt.heap.buffers.get(buf_id.0).max_byte_len.is_some(),
+    ))
 }
 
 pub fn get_typed_array(rt: &Runtime, obj_id: ObjectId) -> Option<TypedArrayRecord> {
@@ -492,7 +792,7 @@ fn clamp_u8(n: f64) -> u8 {
 }
 
 pub fn read_ta_elem_mut(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue {
-    if idx >= rec.length {
+    if idx >= ta_effective_length(rt, &rec) {
         return JsValue::UNDEFINED;
     }
     let pos = rec.byte_offset + idx * rec.kind.elem_size();
@@ -532,7 +832,7 @@ pub fn read_ta_elem_mut(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize) -> 
 }
 
 pub fn read_ta_elem(rt: &Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue {
-    if idx >= rec.length {
+    if idx >= ta_effective_length(rt, &rec) {
         return JsValue::UNDEFINED;
     }
     let buf = rt.heap.buffers.get(rec.buffer_id.0);
@@ -581,7 +881,7 @@ pub fn read_ta_elem(rt: &Runtime, rec: TypedArrayRecord, idx: usize) -> JsValue 
 }
 
 pub fn write_ta_elem(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize, val: JsValue) {
-    if idx >= rec.length {
+    if idx >= ta_effective_length(rt, &rec) {
         return;
     }
     let pos = rec.byte_offset + idx * rec.kind.elem_size();
@@ -649,27 +949,62 @@ pub fn write_ta_elem(rt: &mut Runtime, rec: TypedArrayRecord, idx: usize, val: J
     }
 }
 
-pub(crate) fn alloc_buffer_obj(
+pub(crate) fn alloc_buffer_with(
     rt: &mut Runtime,
     realm: RealmId,
-    byte_len: usize,
+    bytes: Vec<u8>,
+    max_byte_len: Option<usize>,
+    shared: bool,
 ) -> Result<(ObjectId, BufferId), VmError> {
-    if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
-        return Err(VmError::RangeError("Invalid ArrayBuffer length".into()));
+    let byte_len = bytes.len();
+    let max_len = max_byte_len.unwrap_or(byte_len);
+    if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES || max_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError("Invalid array buffer length".into()));
     }
     rt.ensure_heap_bytes(byte_len.saturating_add(32))?;
     rt.gc_safepoint()?;
+    let data = if shared {
+        BufferData::shared(bytes, max_byte_len)
+    } else if let Some(max) = max_byte_len {
+        BufferData::resizable(bytes, max)
+    } else {
+        BufferData::fixed(bytes)
+    };
+    let buf_id = rt.heap.alloc_buffer_data(data);
+    let (proto, exotic) = if shared {
+        (
+            rt.realms[realm.0 as usize].shared_array_buffer_proto,
+            ExoticData::SharedArrayBuffer(buf_id),
+        )
+    } else {
+        (
+            rt.realms[realm.0 as usize].array_buffer_proto,
+            ExoticData::ArrayBuffer(buf_id),
+        )
+    };
+    let obj = rt.heap.alloc_object_with_exotic(Some(proto), exotic);
+    Ok((obj, buf_id))
+}
+
+fn alloc_zeroed_bytes(byte_len: usize) -> Result<Vec<u8>, VmError> {
+    if byte_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+        return Err(VmError::RangeError("Invalid ArrayBuffer length".into()));
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(byte_len)
         .map_err(|_| VmError::OutOfMemory)?;
     bytes.resize(byte_len, 0);
-    let buf_id = rt.heap.alloc_buffer(bytes);
-    let proto = rt.realms[realm.0 as usize].array_buffer_proto;
-    let obj = rt
-        .heap
-        .alloc_object_with_exotic(Some(proto), ExoticData::ArrayBuffer(buf_id));
-    Ok((obj, buf_id))
+    Ok(bytes)
+}
+
+pub(crate) fn alloc_buffer_obj(
+    rt: &mut Runtime,
+    realm: RealmId,
+    byte_len: usize,
+) -> Result<(ObjectId, BufferId), VmError> {
+    let bytes = alloc_zeroed_bytes(byte_len)?;
+    alloc_buffer_with(rt, realm, bytes, None, false)
 }
 
 pub(crate) fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
@@ -698,12 +1033,7 @@ fn buf_is_view(
     Ok(JsValue::from_bool(is_view))
 }
 
-fn ctor_array_buffer(
-    rt: &mut Runtime,
-    realm: RealmId,
-    _t: JsValue,
-    args: &[JsValue],
-) -> Result<JsValue, VmError> {
+fn array_buffer_length_arg(args: &[JsValue]) -> Result<usize, VmError> {
     let len = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !len.is_finite() || len < 0.0 {
         return Err(VmError::RangeError("invalid ArrayBuffer length".into()));
@@ -712,8 +1042,63 @@ fn ctor_array_buffer(
     if len > crate::vm::MAX_SINGLE_ALLOC_BYTES as f64 {
         return Err(VmError::RangeError("Invalid ArrayBuffer length".into()));
     }
-    let byte_len = len as usize;
-    let (obj, _) = alloc_buffer_obj(rt, realm, byte_len)?;
+    Ok(len as usize)
+}
+
+fn array_buffer_max_option(
+    rt: &mut Runtime,
+    realm: RealmId,
+    opts: Option<&JsValue>,
+    byte_len: usize,
+) -> Result<Option<usize>, VmError> {
+    let Some(&opts) = opts else {
+        return Ok(None);
+    };
+    let Some(opts_obj) = opts.as_object() else {
+        return Ok(None);
+    };
+    let key = rt.intern("maxByteLength");
+    let max_val = rt.get_object_prop_with_getter(realm, opts_obj, key.into())?;
+    if max_val.is_undefined() {
+        return Ok(None);
+    }
+    let max = to_index_value(max_val, "Invalid array buffer max length")?;
+    if max < byte_len {
+        return Err(VmError::RangeError(
+            "Invalid array buffer max length".into(),
+        ));
+    }
+    Ok(Some(max))
+}
+
+fn ctor_array_buffer(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let byte_len = array_buffer_length_arg(args)?;
+    let max_byte_len = array_buffer_max_option(rt, realm, args.get(1), byte_len)?;
+    let bytes = alloc_zeroed_bytes(byte_len)?;
+    let (obj, _) = alloc_buffer_with(rt, realm, bytes, max_byte_len, false)?;
+    Ok(JsValue::from_object(obj))
+}
+
+fn ctor_shared_array_buffer(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _t: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if !rt.is_native_construct_call() {
+        return Err(VmError::TypeError(
+            "Constructor SharedArrayBuffer requires 'new'".into(),
+        ));
+    }
+    let byte_len = array_buffer_length_arg(args)?;
+    let max_byte_len = array_buffer_max_option(rt, realm, args.get(1), byte_len)?;
+    let bytes = alloc_zeroed_bytes(byte_len)?;
+    let (obj, _) = alloc_buffer_with(rt, realm, bytes, max_byte_len, true)?;
     Ok(JsValue::from_object(obj))
 }
 
@@ -723,29 +1108,24 @@ fn buf_slice(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let Some(obj_id) = this.as_object() else {
+    let buf_id = array_buffer_id(rt, this, "slice")?;
+    let (len, detached) = {
+        let buf = rt.heap.buffers.get(buf_id.0);
+        (buf.bytes.len(), buf.detached)
+    };
+    if detached {
         return Err(VmError::TypeError(
-            "ArrayBuffer.prototype.slice on non-buffer".into(),
+            "Cannot perform ArrayBuffer.prototype.slice on a detached ArrayBuffer".into(),
         ));
-    };
-    let ex = rt.heap.objects.get(obj_id.0).exotic;
-    let buf_id = if ex != ObjectRecord::NO_EXOTIC {
-        match rt.heap.exotics.get(ex) {
-            ExoticData::ArrayBuffer(b) => *b,
-            _ => return Err(VmError::TypeError("not an ArrayBuffer".into())),
-        }
-    } else {
-        return Err(VmError::TypeError("not an ArrayBuffer".into()));
-    };
-    let len = rt.heap.buffers.get(buf_id.0).len();
-    let start = args
-        .first()
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(len))
-        .unwrap_or(0);
+    }
+    let start = relative_index(
+        args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        len,
+    );
     let end = args
         .get(1)
         .filter(|v| !v.is_undefined())
-        .map(|v| (v.to_number_lossy().max(0.0) as usize).min(len))
+        .map(|v| relative_index(v.to_number_lossy(), len))
         .unwrap_or(len);
     let slice_len = end.saturating_sub(start);
     if slice_len > 0 {
@@ -764,6 +1144,193 @@ fn buf_slice(
     Ok(JsValue::from_object(new_obj))
 }
 
+fn sab_slice(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = shared_buffer_id(rt, this, "slice")?;
+    let len = rt.heap.buffers.get(buf_id.0).bytes.len();
+    let start = relative_index(
+        args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0),
+        len,
+    );
+    let end = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map(|v| relative_index(v.to_number_lossy(), len))
+        .unwrap_or(len);
+    let slice_len = end.saturating_sub(start);
+    let mut bytes = alloc_zeroed_bytes(slice_len)?;
+    let mut copied = 0usize;
+    while copied < slice_len {
+        rt.tick_work()?;
+        let chunk = (slice_len - copied).min(1024);
+        let src_start = start + copied;
+        let chunk_bytes = rt.heap.buffers.get(buf_id.0)[src_start..src_start + chunk].to_vec();
+        bytes[copied..copied + chunk].copy_from_slice(&chunk_bytes);
+        copied += chunk;
+    }
+    let (new_obj, _) = alloc_buffer_with(rt, realm, bytes, None, true)?;
+    Ok(JsValue::from_object(new_obj))
+}
+
+fn buf_resize(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = array_buffer_id(rt, this, "resize")?;
+    let (detached, max_byte_len, old_len) = {
+        let buf = rt.heap.buffers.get(buf_id.0);
+        (buf.detached, buf.max_byte_len, buf.bytes.len())
+    };
+    if detached {
+        return Err(VmError::TypeError(
+            "Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer".into(),
+        ));
+    }
+    let Some(max_byte_len) = max_byte_len else {
+        return Err(VmError::TypeError("ArrayBuffer is not resizable".into()));
+    };
+    let new_len = to_index_value(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        "Invalid array buffer length",
+    )?;
+    if new_len > max_byte_len {
+        return Err(VmError::RangeError("Invalid array buffer length".into()));
+    }
+    if new_len > old_len {
+        let extra = new_len - old_len;
+        rt.ensure_heap_bytes(extra)?;
+        rt.heap
+            .buffers
+            .get_mut(buf_id.0)
+            .bytes
+            .try_reserve(extra)
+            .map_err(|_| VmError::OutOfMemory)?;
+    }
+    rt.heap.buffers.get_mut(buf_id.0).bytes.resize(new_len, 0);
+    Ok(JsValue::UNDEFINED)
+}
+
+fn buf_transfer_common(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+    fixed_target: bool,
+) -> Result<JsValue, VmError> {
+    let name = if fixed_target {
+        "transferToFixedLength"
+    } else {
+        "transfer"
+    };
+    let buf_id = array_buffer_id(rt, this, name)?;
+    let (detached, old_len, old_max, old_bytes) = {
+        let buf = rt.heap.buffers.get(buf_id.0);
+        (
+            buf.detached,
+            buf.bytes.len(),
+            buf.max_byte_len,
+            buf.bytes.clone(),
+        )
+    };
+    if detached {
+        return Err(VmError::TypeError(format!(
+            "Cannot perform ArrayBuffer.prototype.{name} on a detached ArrayBuffer"
+        )));
+    }
+    let new_len = match args.first() {
+        Some(&v) if !v.is_undefined() => to_index_value(v, "Invalid array buffer length")?,
+        _ => old_len,
+    };
+    let new_max = if fixed_target { None } else { old_max };
+    if let Some(max) = new_max {
+        if new_len > max {
+            return Err(VmError::RangeError("Invalid array buffer length".into()));
+        }
+    }
+    let mut bytes = alloc_zeroed_bytes(new_len)?;
+    let copy_len = old_len.min(new_len);
+    let mut copied = 0usize;
+    while copied < copy_len {
+        rt.tick_work()?;
+        let chunk = (copy_len - copied).min(1024);
+        bytes[copied..copied + chunk].copy_from_slice(&old_bytes[copied..copied + chunk]);
+        copied += chunk;
+    }
+    let (new_obj, _) = alloc_buffer_with(rt, realm, bytes, new_max, false)?;
+    let old = rt.heap.buffers.get_mut(buf_id.0);
+    old.bytes.clear();
+    old.detached = true;
+    Ok(JsValue::from_object(new_obj))
+}
+
+fn buf_transfer(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    buf_transfer_common(rt, realm, this, args, false)
+}
+
+fn buf_transfer_fixed(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    buf_transfer_common(rt, realm, this, args, true)
+}
+
+fn sab_grow(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let buf_id = shared_buffer_id(rt, this, "grow")?;
+    let (max_byte_len, old_len) = {
+        let buf = rt.heap.buffers.get(buf_id.0);
+        (buf.max_byte_len, buf.bytes.len())
+    };
+    let Some(max_byte_len) = max_byte_len else {
+        return Err(VmError::TypeError(
+            "SharedArrayBuffer is not growable".into(),
+        ));
+    };
+    let new_len = to_index_value(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        "Invalid shared array buffer length",
+    )?;
+    if new_len < old_len {
+        return Err(VmError::RangeError(
+            "SharedArrayBuffer cannot shrink".into(),
+        ));
+    }
+    if new_len > max_byte_len {
+        return Err(VmError::RangeError(
+            "Invalid shared array buffer length".into(),
+        ));
+    }
+    if new_len > old_len {
+        let extra = new_len - old_len;
+        rt.ensure_heap_bytes(extra)?;
+        rt.heap
+            .buffers
+            .get_mut(buf_id.0)
+            .bytes
+            .try_reserve(extra)
+            .map_err(|_| VmError::OutOfMemory)?;
+    }
+    rt.heap.buffers.get_mut(buf_id.0).bytes.resize(new_len, 0);
+    Ok(JsValue::UNDEFINED)
+}
+
 fn make_ta(
     rt: &mut Runtime,
     realm: RealmId,
@@ -772,11 +1339,27 @@ fn make_ta(
 ) -> Result<JsValue, VmError> {
     let first = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let elem_size = kind.elem_size();
-    let (buffer_obj, buffer_id, byte_offset, length) = if let Some(obj_id) = first.as_object() {
-        let ex = rt.heap.objects.get(obj_id.0).exotic;
-        if ex != ObjectRecord::NO_EXOTIC {
-            if let ExoticData::ArrayBuffer(bid) = *rt.heap.exotics.get(ex) {
-                let total_bytes = rt.heap.buffers.get(bid.0).len();
+    let (buffer_obj, buffer_id, byte_offset, length, length_tracking) =
+        if let Some(obj_id) = first.as_object() {
+            let ex = rt.heap.objects.get(obj_id.0).exotic;
+            let buf_id = if ex != ObjectRecord::NO_EXOTIC {
+                match *rt.heap.exotics.get(ex) {
+                    ExoticData::ArrayBuffer(b) | ExoticData::SharedArrayBuffer(b) => Some(b),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(bid) = buf_id {
+                let (total_bytes, detached, resizable) = {
+                    let buf = rt.heap.buffers.get(bid.0);
+                    (buf.bytes.len(), buf.detached, buf.max_byte_len.is_some())
+                };
+                if detached {
+                    return Err(VmError::TypeError(
+                        "Cannot perform Construct on a detached ArrayBuffer".into(),
+                    ));
+                }
                 let off_f = args.get(1).map(|v| v.to_number_lossy()).unwrap_or(0.0);
                 let off = to_ta_index(off_f, "Start offset is outside the bounds of the buffer")?;
                 if off > total_bytes {
@@ -784,7 +1367,7 @@ fn make_ta(
                         "Start offset is outside the bounds of the buffer".into(),
                     ));
                 }
-                let len = match args.get(2) {
+                let (len, tracking) = match args.get(2) {
                     Some(v) if !v.is_undefined() => {
                         let len_f = v.to_number_lossy();
                         let len = to_ta_index(len_f, "Invalid typed array length")?;
@@ -794,48 +1377,45 @@ fn make_ta(
                         if off.checked_add(bytes).is_none_or(|end| end > total_bytes) {
                             return Err(VmError::RangeError("Invalid typed array length".into()));
                         }
-                        len
+                        (len, false)
                     }
-                    _ => (total_bytes - off) / elem_size,
+                    _ => ((total_bytes - off) / elem_size, resizable),
                 };
-                (obj_id, bid, off, len)
+                (obj_id, bid, off, len, tracking)
             } else {
                 let (o, b) = alloc_buffer_obj(rt, realm, 0)?;
-                (o, b, 0, 0)
+                (o, b, 0, 0, false)
             }
+        } else if let Some(arr_id) = first.as_array() {
+            let els = rt.heap.arrays.get(arr_id.0).elements.clone();
+            let byte_len = els
+                .len()
+                .checked_mul(elem_size)
+                .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+            let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
+            let rec = TypedArrayRecord {
+                kind,
+                buffer_obj: o,
+                buffer_id: b,
+                byte_offset: 0,
+                length: els.len(),
+                length_tracking: false,
+            };
+            let mut work = 0usize;
+            for (i, el) in els.into_iter().enumerate() {
+                rt.work_step(&mut work)?;
+                write_ta_elem(rt, rec, i, el);
+            }
+            (o, b, 0, rec.length, false)
         } else {
-            let (o, b) = alloc_buffer_obj(rt, realm, 0)?;
-            (o, b, 0, 0)
-        }
-    } else if let Some(arr_id) = first.as_array() {
-        let els = rt.heap.arrays.get(arr_id.0).elements.clone();
-        let byte_len = els
-            .len()
-            .checked_mul(elem_size)
-            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
-        let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
-        let rec = TypedArrayRecord {
-            kind,
-            buffer_obj: o,
-            buffer_id: b,
-            byte_offset: 0,
-            length: els.len(),
+            let n_f = first.to_number_lossy();
+            let n = to_ta_index(n_f, "Invalid typed array length")?;
+            let byte_len = n
+                .checked_mul(elem_size)
+                .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+            let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
+            (o, b, 0, n, false)
         };
-        let mut work = 0usize;
-        for (i, el) in els.into_iter().enumerate() {
-            rt.work_step(&mut work)?;
-            write_ta_elem(rt, rec, i, el);
-        }
-        (o, b, 0, rec.length)
-    } else {
-        let n_f = first.to_number_lossy();
-        let n = to_ta_index(n_f, "Invalid typed array length")?;
-        let byte_len = n
-            .checked_mul(elem_size)
-            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
-        let (o, b) = alloc_buffer_obj(rt, realm, byte_len)?;
-        (o, b, 0, n)
-    };
 
     let rec = TypedArrayRecord {
         kind,
@@ -843,6 +1423,7 @@ fn make_ta(
         buffer_id,
         byte_offset,
         length,
+        length_tracking,
     };
     Ok(JsValue::from_object(wrap_ta(rt, realm, rec)))
 }
@@ -958,6 +1539,7 @@ fn ta_target_for_len(
             buffer_id,
             byte_offset: 0,
             length: len,
+            length_tracking: false,
         };
         return Ok((JsValue::from_object(wrap_ta(rt, realm, rec)), rec));
     }
@@ -1249,8 +1831,10 @@ fn require_ta(rt: &Runtime, this: JsValue, name: &str) -> Result<TypedArrayRecor
     let obj_id = this
         .as_object()
         .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} on non-TypedArray")))?;
-    get_typed_array(rt, obj_id)
-        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} on non-TypedArray")))
+    let rec = get_typed_array(rt, obj_id)
+        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} on non-TypedArray")))?;
+    let len = ta_validate_length(rt, &rec, name)?;
+    Ok(TypedArrayRecord { length: len, ..rec })
 }
 
 fn ta_set(
@@ -1276,7 +1860,8 @@ fn ta_set(
             write_ta_elem(rt, rec, offset + i, el);
         }
     } else if let Some(src_obj) = src.as_object() {
-        if let Some(src_rec) = get_typed_array(rt, src_obj) {
+        if let Some(mut src_rec) = get_typed_array(rt, src_obj) {
+            src_rec.length = ta_validate_length(rt, &src_rec, "set")?;
             if offset.saturating_add(src_rec.length) > rec.length {
                 return Err(VmError::RangeError("offset is out of bounds".into()));
             }
@@ -1336,6 +1921,7 @@ fn ta_subarray(
         buffer_id: rec.buffer_id,
         byte_offset: new_off,
         length: new_len,
+        length_tracking: false,
     };
     Ok(JsValue::from_object(wrap_ta(rt, realm, new_rec)))
 }
@@ -1403,6 +1989,7 @@ fn ta_slice(
         buffer_id: new_buf,
         byte_offset: 0,
         length: new_len,
+        length_tracking: false,
     };
     Ok(JsValue::from_object(wrap_ta(rt, realm, new_rec)))
 }
@@ -1431,6 +2018,7 @@ fn ta_map(
         buffer_id: new_buf,
         byte_offset: 0,
         length: rec.length,
+        length_tracking: false,
     };
     let out_obj = wrap_ta(rt, realm, new_rec);
     let root = rt.push_root(this);
@@ -1758,6 +2346,7 @@ fn ta_filter(
         buffer_id: tmp_buf,
         byte_offset: 0,
         length: rec.length,
+        length_tracking: false,
     };
     let mut count = 0usize;
     let mut work = 0usize;
@@ -1799,13 +2388,14 @@ fn ta_filter(
     let new_obj_val = JsValue::from_object(new_obj);
     rt.push_root(new_obj_val);
     let bytes = rt.heap.buffers.get(tmp_buf.0)[..count * es].to_vec();
-    *rt.heap.buffers.get_mut(new_buf.0) = bytes;
+    rt.heap.buffers.get_mut(new_buf.0).bytes = bytes;
     let new_rec = TypedArrayRecord {
         kind: rec.kind,
         buffer_obj: new_obj,
         buffer_id: new_buf,
         byte_offset: 0,
         length: count,
+        length_tracking: false,
     };
     let wrapped = wrap_ta(rt, realm, new_rec);
     rt.pop_roots(root);
@@ -2330,6 +2920,7 @@ fn ta_to_reversed(
             buffer_id: new_buf,
             byte_offset: 0,
             length: rec.length,
+            length_tracking: false,
         };
         let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
         rt.push_root(out_val);
@@ -2396,6 +2987,7 @@ fn ta_to_sorted(
             buffer_id: new_buf,
             byte_offset: 0,
             length: rec.length,
+            length_tracking: false,
         };
         let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
         rt.push_root(out_val);
@@ -2445,6 +3037,7 @@ fn ta_with(
             buffer_id: new_buf,
             byte_offset: 0,
             length: rec.length,
+            length_tracking: false,
         };
         let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
         rt.push_root(out_val);
@@ -2653,7 +3246,7 @@ fn ta_iter_next(
         rt.pop_roots(root);
         return Ok(JsValue::from_object(res));
     };
-    if idx >= rec.length {
+    if idx >= ta_effective_length(rt, &rec) {
         let res = rt.heap.alloc_object(Some(proto));
         rt.heap
             .set_own_property(res, AtomId::VALUE, JsValue::UNDEFINED);
@@ -2687,6 +3280,129 @@ fn ta_iter_next(
 
 // --- DataView ---
 
+fn dv_buffer_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(
+            "DataView.prototype.buffer called on non-DataView".into(),
+        ));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex != ObjectRecord::NO_EXOTIC {
+        if let ExoticData::DataView { buffer_obj, .. } = rt.heap.exotics.get(ex) {
+            return Ok(JsValue::from_object(*buffer_obj));
+        }
+    }
+    Err(VmError::TypeError(
+        "DataView.prototype.buffer called on non-DataView".into(),
+    ))
+}
+
+fn dv_is_detached(rt: &Runtime, this: JsValue) -> bool {
+    let Some(obj_id) = this.as_object() else {
+        return false;
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex == ObjectRecord::NO_EXOTIC {
+        return false;
+    }
+    if let ExoticData::DataView { buffer_id, .. } = rt.heap.exotics.get(ex) {
+        rt.heap.buffers.get(buffer_id.0).detached
+    } else {
+        false
+    }
+}
+
+fn dv_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if dv_is_detached(rt, this) {
+        return Ok(JsValue::from_number(0.0));
+    }
+    let info = dv_info(rt, this, "byteLength")?;
+    Ok(JsValue::from_number(info.byte_length as f64))
+}
+
+fn dv_byte_offset_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    if dv_is_detached(rt, this) {
+        return Ok(JsValue::from_number(0.0));
+    }
+    let info = dv_info(rt, this, "byteOffset")?;
+    Ok(JsValue::from_number(info.byte_offset as f64))
+}
+
+struct DvInfo {
+    buffer_id: BufferId,
+    byte_offset: usize,
+    byte_length: usize,
+}
+
+fn dv_info(rt: &Runtime, this: JsValue, name: &str) -> Result<DvInfo, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(format!(
+            "DataView.prototype.{name} called on non-DataView"
+        )));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    let (buffer_obj, buffer_id, byte_offset, byte_length, auto_length) =
+        if ex != ObjectRecord::NO_EXOTIC {
+            match *rt.heap.exotics.get(ex) {
+                ExoticData::DataView {
+                    buffer_obj,
+                    buffer_id,
+                    byte_offset,
+                    byte_length,
+                    auto_length,
+                } => (buffer_obj, buffer_id, byte_offset, byte_length, auto_length),
+                _ => {
+                    return Err(VmError::TypeError(format!(
+                        "DataView.prototype.{name} called on non-DataView"
+                    )))
+                }
+            }
+        } else {
+            return Err(VmError::TypeError(format!(
+                "DataView.prototype.{name} called on non-DataView"
+            )));
+        };
+    let buf = rt.heap.buffers.get(buffer_id.0);
+    if buf.detached {
+        return Err(VmError::TypeError(
+            "DataView is detached from its ArrayBuffer".into(),
+        ));
+    }
+    let blen = buf.bytes.len();
+    let byte_length = if auto_length {
+        if byte_offset > blen {
+            return Err(VmError::TypeError("DataView is out of bounds".into()));
+        }
+        blen - byte_offset
+    } else {
+        match byte_offset.checked_add(byte_length) {
+            Some(end) if end <= blen => byte_length,
+            _ => return Err(VmError::TypeError("DataView is out of bounds".into())),
+        }
+    };
+    let _ = buffer_obj;
+    Ok(DvInfo {
+        buffer_id,
+        byte_offset,
+        byte_length,
+    })
+}
+
 fn ctor_data_view(
     rt: &mut Runtime,
     realm: RealmId,
@@ -2701,7 +3417,7 @@ fn ctor_data_view(
     let ex = rt.heap.objects.get(buf_obj.0).exotic;
     let buffer_id = if ex != ObjectRecord::NO_EXOTIC {
         match *rt.heap.exotics.get(ex) {
-            ExoticData::ArrayBuffer(b) => b,
+            ExoticData::ArrayBuffer(b) | ExoticData::SharedArrayBuffer(b) => b,
             _ => {
                 return Err(VmError::TypeError(
                     "First argument to DataView must be an ArrayBuffer".into(),
@@ -2713,42 +3429,36 @@ fn ctor_data_view(
             "First argument to DataView must be an ArrayBuffer".into(),
         ));
     };
-    let total = rt.heap.buffers.get(buffer_id.0).len();
-    let byte_offset = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map(|v| {
-            let f = v.to_number_lossy();
-            if f.is_nan() || f <= 0.0 {
-                0usize
-            } else if !f.is_finite() || f.trunc() > total as f64 {
-                total.saturating_add(1)
-            } else {
-                f.trunc() as usize
-            }
-        })
-        .unwrap_or(0);
+    let (total, detached, resizable) = {
+        let buf = rt.heap.buffers.get(buffer_id.0);
+        (buf.bytes.len(), buf.detached, buf.max_byte_len.is_some())
+    };
+    if detached {
+        return Err(VmError::TypeError(
+            "Cannot perform DataView constructor on a detached ArrayBuffer".into(),
+        ));
+    }
+    let byte_offset = match args.get(1) {
+        Some(v) if !v.is_undefined() => {
+            to_index_value(*v, "Start offset is outside the bounds of the buffer")?
+        }
+        _ => 0,
+    };
     if byte_offset > total {
         return Err(VmError::RangeError(
             "Start offset is outside the bounds of the buffer".into(),
         ));
     }
-    let byte_length = match args.get(2).filter(|v| !v.is_undefined()) {
-        Some(v) => {
-            let f = v.to_number_lossy();
-            if f.is_nan() || f <= 0.0 {
-                0usize
-            } else if !f.is_finite() || f.trunc() > total as f64 {
-                total.saturating_add(1)
-            } else {
-                f.trunc() as usize
+    let (byte_length, auto_length) = match args.get(2) {
+        Some(v) if !v.is_undefined() => {
+            let len = to_index_value(*v, "Invalid DataView length")?;
+            if len > total - byte_offset {
+                return Err(VmError::RangeError("Invalid DataView length".into()));
             }
+            (len, false)
         }
-        None => total - byte_offset,
+        _ => (total - byte_offset, resizable),
     };
-    if byte_length > total - byte_offset {
-        return Err(VmError::RangeError("Invalid DataView length".into()));
-    }
     let proto = rt.realms[realm.0 as usize].data_view_proto;
     let obj = rt.heap.alloc_object_with_exotic(
         Some(proto),
@@ -2757,25 +3467,8 @@ fn ctor_data_view(
             buffer_id,
             byte_offset,
             byte_length,
+            auto_length,
         },
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BUFFER.into(),
-        JsValue::from_object(buf_obj),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_LENGTH.into(),
-        JsValue::from_int32(byte_length as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_OFFSET.into(),
-        JsValue::from_int32(byte_offset as i32),
-        PropertyFlags::NON_ENUM_CONST,
     );
     Ok(JsValue::from_object(obj))
 }
@@ -2786,31 +3479,7 @@ fn dv_view(
     offset_arg: Option<&JsValue>,
     width: usize,
 ) -> Result<(BufferId, usize), VmError> {
-    let Some(obj_id) = this.as_object() else {
-        return Err(VmError::TypeError(
-            "DataView method called on non-DataView".into(),
-        ));
-    };
-    let ex = rt.heap.objects.get(obj_id.0).exotic;
-    let (buf_id, base, len) = if ex != ObjectRecord::NO_EXOTIC {
-        match *rt.heap.exotics.get(ex) {
-            ExoticData::DataView {
-                buffer_id,
-                byte_offset,
-                byte_length,
-                ..
-            } => (buffer_id, byte_offset, byte_length),
-            _ => {
-                return Err(VmError::TypeError(
-                    "DataView method called on non-DataView".into(),
-                ))
-            }
-        }
-    } else {
-        return Err(VmError::TypeError(
-            "DataView method called on non-DataView".into(),
-        ));
-    };
+    let info = dv_info(rt, this, "method")?;
     let rel_f = offset_arg.map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !rel_f.is_finite() || rel_f < 0.0 {
         return Err(VmError::RangeError(
@@ -2818,12 +3487,12 @@ fn dv_view(
         ));
     }
     let rel = rel_f as usize;
-    if rel > len || width > len - rel {
+    if rel > info.byte_length || width > info.byte_length - rel {
         return Err(VmError::RangeError(
             "Offset is outside the bounds of the DataView".into(),
         ));
     }
-    Ok((buf_id, base + rel))
+    Ok((info.buffer_id, info.byte_offset + rel))
 }
 
 fn dv_get_i8(

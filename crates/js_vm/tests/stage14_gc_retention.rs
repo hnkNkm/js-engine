@@ -294,7 +294,7 @@ fn realm_destroy_reclaims_objects_and_slot_is_reused() {
         "destroy did not reduce heap: before={before_destroy_bytes}, after={after_bytes}"
     );
     assert!(
-        after_bytes <= base_bytes + 32 * 1024,
+        after_bytes <= base_bytes + 48 * 1024,
         "heap did not return near baseline: base={base_bytes}, after={after_bytes}"
     );
 

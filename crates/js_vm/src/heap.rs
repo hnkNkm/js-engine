@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
 use js_bytecode::FunctionProto;
@@ -84,6 +85,74 @@ pub struct GeneratorState {
     pub suspended_upvalues: Vec<(usize, UpvalueId)>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct BufferData {
+    pub bytes: Vec<u8>,
+    /// `Some(max)` for resizable ArrayBuffer / growable SharedArrayBuffer.
+    pub max_byte_len: Option<usize>,
+    pub shared: bool,
+    pub detached: bool,
+}
+
+impl BufferData {
+    pub fn fixed(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            max_byte_len: None,
+            shared: false,
+            detached: false,
+        }
+    }
+
+    pub fn resizable(bytes: Vec<u8>, max_byte_len: usize) -> Self {
+        Self {
+            bytes,
+            max_byte_len: Some(max_byte_len),
+            shared: false,
+            detached: false,
+        }
+    }
+
+    pub fn shared(bytes: Vec<u8>, max_byte_len: Option<usize>) -> Self {
+        Self {
+            bytes,
+            max_byte_len,
+            shared: true,
+            detached: false,
+        }
+    }
+
+    pub fn current_len(&self) -> usize {
+        if self.detached {
+            0
+        } else {
+            self.bytes.len()
+        }
+    }
+
+    pub fn is_resizable(&self) -> bool {
+        !self.shared && self.max_byte_len.is_some()
+    }
+
+    pub fn is_growable_shared(&self) -> bool {
+        self.shared && self.max_byte_len.is_some()
+    }
+}
+
+impl Deref for BufferData {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl DerefMut for BufferData {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bytes
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WeakKey {
     Object(ObjectId),
@@ -148,6 +217,8 @@ pub enum ExoticData {
     WeakMap(Vec<(WeakKey, JsValue)>),
     WeakSet(Vec<WeakKey>),
     WeakRef(Option<WeakKey>),
+    FinalizationRegistry(FinalizationRegistryRecord),
+    SharedArrayBuffer(BufferId),
     Proxy {
         target: JsValue,
         handler: JsValue,
@@ -160,6 +231,7 @@ pub enum ExoticData {
         buffer_id: BufferId,
         byte_offset: usize,
         byte_length: usize,
+        auto_length: bool,
     },
     HtmlDda,
 }
@@ -169,6 +241,20 @@ pub enum SuspendedAsyncKind {
     Await,
     Yield,
     Return,
+}
+
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistration {
+    pub target: WeakKey,
+    pub held_value: JsValue,
+    pub unregister_token: Option<WeakKey>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FinalizationRegistryRecord {
+    pub cleanup_callback: JsValue,
+    pub realm: RealmId,
+    pub registrations: Vec<FinalizationRegistration>,
 }
 
 #[derive(Clone, Debug)]
@@ -605,7 +691,7 @@ pub struct Heap {
     pub accessors: TypedArena<AccessorPair>,
     pub exotics: TypedArena<ExoticData>,
     pub async_frames: TypedArena<SuspendedAsyncFrame>,
-    pub buffers: TypedArena<Vec<u8>>,
+    pub buffers: TypedArena<BufferData>,
     pub arrays: TypedArena<JsArray>,
     pub functions: TypedArena<JsFunction>,
     pub upvalues: TypedArena<JsUpvalue>,
@@ -929,8 +1015,12 @@ impl Heap {
     }
 
     pub fn alloc_buffer(&mut self, bytes: Vec<u8>) -> BufferId {
+        self.alloc_buffer_data(BufferData::fixed(bytes))
+    }
+
+    pub fn alloc_buffer_data(&mut self, data: BufferData) -> BufferId {
         self.allocs_since_gc += 1;
-        BufferId(self.buffers.alloc(bytes))
+        BufferId(self.buffers.alloc(data))
     }
 
     /// Tri-color write barrier recorded while incremental marking is active.

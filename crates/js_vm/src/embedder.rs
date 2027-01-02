@@ -808,7 +808,9 @@ pub struct RealmData {
     pub weak_map_proto: ObjectId,
     pub weak_set_proto: ObjectId,
     pub weak_ref_proto: ObjectId,
+    pub finalization_registry_proto: ObjectId,
     pub array_buffer_proto: ObjectId,
+    pub shared_array_buffer_proto: ObjectId,
     pub typed_array_proto: ObjectId,
     pub typed_array_protos: [ObjectId; 11],
     pub data_view_proto: ObjectId,
@@ -861,6 +863,10 @@ pub enum MicrotaskJob {
         frame_id: AsyncFrameId,
         settled_val: JsValue,
         is_reject: bool,
+    },
+    FinalizationRegistryCleanup {
+        callback: JsValue,
+        held_value: JsValue,
     },
 }
 

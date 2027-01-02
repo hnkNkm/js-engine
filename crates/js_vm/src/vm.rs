@@ -217,7 +217,9 @@ impl Runtime {
         let weak_map_proto = self.heap.alloc_object(Some(object_proto));
         let weak_set_proto = self.heap.alloc_object(Some(object_proto));
         let weak_ref_proto = self.heap.alloc_object(Some(object_proto));
+        let finalization_registry_proto = self.heap.alloc_object(Some(object_proto));
         let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
+        let shared_array_buffer_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_protos =
             std::array::from_fn(|_| self.heap.alloc_object(Some(typed_array_proto)));
@@ -253,7 +255,9 @@ impl Runtime {
             weak_map_proto,
             weak_set_proto,
             weak_ref_proto,
+            finalization_registry_proto,
             array_buffer_proto,
+            shared_array_buffer_proto,
             typed_array_proto,
             typed_array_protos,
             data_view_proto,
@@ -605,24 +609,42 @@ impl Runtime {
             return None;
         }
         match self.heap.exotics.get(ex) {
-            ExoticData::ArrayBuffer(bid) => Some(self.heap.buffers.get(bid.0).clone()),
+            ExoticData::ArrayBuffer(bid) | ExoticData::SharedArrayBuffer(bid) => {
+                Some(self.heap.buffers.get(bid.0).bytes.clone())
+            }
             ExoticData::TypedArray(rec) => {
                 let buf = self.heap.buffers.get(rec.buffer_id.0);
-                let byte_len = rec.length.saturating_mul(rec.kind.elem_size());
-                let end = rec.byte_offset.saturating_add(byte_len).min(buf.len());
+                if buf.detached {
+                    return Some(Vec::new());
+                }
+                let byte_len = crate::builtins::typed_array::ta_effective_length(self, rec)
+                    .saturating_mul(rec.kind.elem_size());
+                let end = rec
+                    .byte_offset
+                    .saturating_add(byte_len)
+                    .min(buf.bytes.len());
                 let start = rec.byte_offset.min(end);
-                Some(buf[start..end].to_vec())
+                Some(buf.bytes[start..end].to_vec())
             }
             ExoticData::DataView {
                 buffer_id,
                 byte_offset,
                 byte_length,
+                auto_length,
                 ..
             } => {
                 let buf = self.heap.buffers.get(buffer_id.0);
-                let end = byte_offset.saturating_add(*byte_length).min(buf.len());
+                if buf.detached {
+                    return Some(Vec::new());
+                }
+                let len = if *auto_length {
+                    buf.bytes.len().saturating_sub(*byte_offset)
+                } else {
+                    *byte_length
+                };
+                let end = byte_offset.saturating_add(len).min(buf.bytes.len());
                 let start = (*byte_offset).min(end);
-                Some(buf[start..end].to_vec())
+                Some(buf.bytes[start..end].to_vec())
             }
             _ => None,
         }
@@ -637,20 +659,38 @@ impl Runtime {
             return false;
         }
         let (bid, offset, len) = match self.heap.exotics.get(ex) {
-            ExoticData::ArrayBuffer(bid) => (*bid, 0usize, None),
-            ExoticData::TypedArray(rec) => (
-                rec.buffer_id,
-                rec.byte_offset,
-                Some(rec.length.saturating_mul(rec.kind.elem_size())),
-            ),
+            ExoticData::ArrayBuffer(bid) | ExoticData::SharedArrayBuffer(bid) => {
+                (*bid, 0usize, None)
+            }
+            ExoticData::TypedArray(rec) => {
+                let byte_len = crate::builtins::typed_array::ta_effective_length(self, rec)
+                    .saturating_mul(rec.kind.elem_size());
+                (rec.buffer_id, rec.byte_offset, Some(byte_len))
+            }
             ExoticData::DataView {
                 buffer_id,
                 byte_offset,
                 byte_length,
+                auto_length,
                 ..
-            } => (*buffer_id, *byte_offset, Some(*byte_length)),
+            } => {
+                let len = if *auto_length {
+                    self.heap
+                        .buffers
+                        .get(buffer_id.0)
+                        .bytes
+                        .len()
+                        .saturating_sub(*byte_offset)
+                } else {
+                    *byte_length
+                };
+                (*buffer_id, *byte_offset, Some(len))
+            }
             _ => return false,
         };
+        if self.heap.buffers.get(bid.0).detached {
+            return false;
+        }
         let buf = self.heap.buffers.get_mut(bid.0);
         let start = offset.min(buf.len());
         let end = match len {
@@ -1122,6 +1162,17 @@ impl Runtime {
                 } => {
                     let root = self.push_root(settled_val);
                     let res = self.resume_async_frame(frame_id, settled_val, is_reject);
+                    self.pop_roots(root);
+                    res?;
+                }
+                MicrotaskJob::FinalizationRegistryCleanup {
+                    callback,
+                    held_value,
+                } => {
+                    let root = self.push_root(callback);
+                    self.push_root(held_value);
+                    let res =
+                        self.call_value(job_realm, callback, JsValue::UNDEFINED, &[held_value]);
                     self.pop_roots(root);
                     res?;
                 }
@@ -4176,7 +4227,9 @@ impl Runtime {
             tracer.mark_object(realm.weak_map_proto);
             tracer.mark_object(realm.weak_set_proto);
             tracer.mark_object(realm.weak_ref_proto);
+            tracer.mark_object(realm.finalization_registry_proto);
             tracer.mark_object(realm.array_buffer_proto);
+            tracer.mark_object(realm.shared_array_buffer_proto);
             tracer.mark_object(realm.typed_array_proto);
             for proto in realm.typed_array_protos {
                 tracer.mark_object(proto);
@@ -4281,6 +4334,13 @@ impl Runtime {
                 } => {
                     tracer.mark_async_frame(*frame_id);
                     tracer.mark_value(*settled_val);
+                }
+                MicrotaskJob::FinalizationRegistryCleanup {
+                    callback,
+                    held_value,
+                } => {
+                    tracer.mark_value(*callback);
+                    tracer.mark_value(*held_value);
                 }
             }
         }
@@ -4490,13 +4550,19 @@ impl Runtime {
                     ExoticData::WeakMap(_) | ExoticData::WeakSet(_) | ExoticData::WeakRef(_) => {
                         // Weak keys/targets are handled by mark_ephemerons() and pruned in sweep_all().
                     }
+                    ExoticData::FinalizationRegistry(reg) => {
+                        tracer.mark_value(reg.cleanup_callback);
+                        for registration in &reg.registrations {
+                            tracer.mark_value(registration.held_value);
+                        }
+                    }
                     ExoticData::Proxy {
                         target, handler, ..
                     } => {
                         tracer.mark_value(*target);
                         tracer.mark_value(*handler);
                     }
-                    ExoticData::ArrayBuffer(buf_id) => {
+                    ExoticData::ArrayBuffer(buf_id) | ExoticData::SharedArrayBuffer(buf_id) => {
                         tracer.mark_buffer(*buf_id);
                     }
                     ExoticData::TypedArray(ta) => {
@@ -4750,6 +4816,54 @@ impl Runtime {
         // Prune dead weak keys before sweeping arenas so colors are still accurate.
         let live_exotics: Vec<u32> = self.heap.exotics.iter_live_ids().collect();
         for ex_id in live_exotics {
+            if matches!(
+                self.heap.exotics.get(ex_id),
+                ExoticData::FinalizationRegistry(_)
+            ) {
+                if self.heap.exotics.color(ex_id) != MarkColor::Black {
+                    continue;
+                }
+                let (realm, cleanup_callback, dead_values, keep_flags) = {
+                    let ExoticData::FinalizationRegistry(reg) = self.heap.exotics.get(ex_id) else {
+                        continue;
+                    };
+                    let mut dead_values = Vec::new();
+                    let mut keep_flags = Vec::with_capacity(reg.registrations.len());
+                    for registration in &reg.registrations {
+                        let alive = weak_key_is_black(&self.heap, registration.target);
+                        keep_flags.push(alive);
+                        if !alive {
+                            dead_values.push(registration.held_value);
+                        }
+                    }
+                    (reg.realm, reg.cleanup_callback, dead_values, keep_flags)
+                };
+                if !dead_values.is_empty() {
+                    if let ExoticData::FinalizationRegistry(reg) = self.heap.exotics.get_mut(ex_id)
+                    {
+                        let mut idx = 0usize;
+                        reg.registrations.retain(|_| {
+                            let keep = keep_flags.get(idx).copied().unwrap_or(false);
+                            idx += 1;
+                            keep
+                        });
+                    }
+                    if self.is_realm_alive(realm) {
+                        for held_value in dead_values {
+                            self.heap.write_barrier(cleanup_callback);
+                            self.heap.write_barrier(held_value);
+                            self.microtasks.enqueue_job(
+                                realm,
+                                MicrotaskJob::FinalizationRegistryCleanup {
+                                    callback: cleanup_callback,
+                                    held_value,
+                                },
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             let is_weak = matches!(
                 self.heap.exotics.get(ex_id),
                 ExoticData::WeakMap(_) | ExoticData::WeakSet(_) | ExoticData::WeakRef(_)
@@ -4995,7 +5109,6 @@ impl Runtime {
                         && index.fract() == 0.0
                         && !(index == 0.0 && index.is_sign_negative())
                         && index >= 0.0
-                        && (index as usize) < rec.length
                     {
                         crate::builtins::typed_array::write_ta_elem(
                             self,
@@ -10291,13 +10404,18 @@ impl Runtime {
                     ExoticData::WeakMap(_) => return "[object WeakMap]".into(),
                     ExoticData::WeakSet(_) => return "[object WeakSet]".into(),
                     ExoticData::WeakRef(_) => return "[object WeakRef]".into(),
+                    ExoticData::FinalizationRegistry(_) => {
+                        return "[object FinalizationRegistry]".into()
+                    }
                     ExoticData::Proxy { .. } => return "[object Object]".into(),
                     ExoticData::HtmlDda => return "[object HTMLAllCollection]".into(),
                     ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
+                    ExoticData::SharedArrayBuffer(_) => return "[object SharedArrayBuffer]".into(),
                     ExoticData::DataView { .. } => return "[object DataView]".into(),
                     ExoticData::TypedArray(ta) => {
-                        let mut parts = Vec::with_capacity(ta.length);
-                        for i in 0..ta.length {
+                        let ta_len = crate::builtins::typed_array::ta_effective_length(self, ta);
+                        let mut parts = Vec::with_capacity(ta_len);
+                        for i in 0..ta_len {
                             match ta.kind {
                                 crate::builtins::typed_array::TypedArrayKind::BigInt64 => {
                                     let buf = self.heap.buffers.get(ta.buffer_id.0);
