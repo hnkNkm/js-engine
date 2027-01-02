@@ -922,6 +922,13 @@ impl Heap {
     }
 
     #[inline]
+    pub fn set_symbol_description(&mut self, id: SymbolId, description: Option<AtomId>) {
+        if self.symbols.is_live(id.0) {
+            self.symbols.get_mut(id.0).description = description;
+        }
+    }
+
+    #[inline]
     pub fn symbols_live_count(&self) -> usize {
         self.symbols.live_count()
     }

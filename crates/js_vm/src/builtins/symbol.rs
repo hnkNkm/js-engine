@@ -8,22 +8,27 @@ use crate::value::JsValue;
 use crate::vm::Runtime;
 
 pub(crate) fn ensure_well_known_symbols(rt: &mut Runtime) {
-    for (expected, atom) in [
-        (SymbolId::MATCH, AtomId::MATCH),
-        (SymbolId::REPLACE, AtomId::REPLACE),
-        (SymbolId::SEARCH, AtomId::SEARCH),
-        (SymbolId::SPLIT, AtomId::SPLIT),
-        (SymbolId::MATCH_ALL, AtomId::MATCH_ALL),
-        (SymbolId::UNSCOPABLES, AtomId::UNSCOPABLES),
+    for (expected, description) in [
+        (SymbolId::ITERATOR, "Symbol.iterator"),
+        (SymbolId::TO_STRING_TAG, "Symbol.toStringTag"),
+        (SymbolId::TO_PRIMITIVE, "Symbol.toPrimitive"),
+        (SymbolId::HAS_INSTANCE, "Symbol.hasInstance"),
+        (SymbolId::IS_CONCAT_SPREADABLE, "Symbol.isConcatSpreadable"),
+        (SymbolId::ASYNC_ITERATOR, "Symbol.asyncIterator"),
+        (SymbolId::SPECIES, "Symbol.species"),
+        (SymbolId::MATCH, "Symbol.match"),
+        (SymbolId::REPLACE, "Symbol.replace"),
+        (SymbolId::SEARCH, "Symbol.search"),
+        (SymbolId::SPLIT, "Symbol.split"),
+        (SymbolId::MATCH_ALL, "Symbol.matchAll"),
+        (SymbolId::UNSCOPABLES, "Symbol.unscopables"),
     ] {
+        let description = rt.atoms.intern(description);
         if rt.heap.symbol_entry(expected).is_none() {
-            let description = if expected == SymbolId::UNSCOPABLES {
-                rt.atoms.intern("Symbol.unscopables")
-            } else {
-                atom
-            };
             let id = rt.heap.alloc_symbol(Some(description), None);
             debug_assert_eq!(id, expected);
+        } else {
+            rt.heap.set_symbol_description(expected, Some(description));
         }
     }
 }

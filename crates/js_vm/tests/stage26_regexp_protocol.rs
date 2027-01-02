@@ -31,7 +31,7 @@ fn well_known_regexp_symbols_and_prototype_methods_exist() {
     "#;
     assert_eval(
         src,
-        "5|function,function,function,function,function|true|match,replace,search,split,matchAll",
+        "5|function,function,function,function,function|true|Symbol.match,Symbol.replace,Symbol.search,Symbol.split,Symbol.matchAll",
     );
 }
 

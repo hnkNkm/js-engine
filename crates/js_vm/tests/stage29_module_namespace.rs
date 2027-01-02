@@ -120,7 +120,7 @@ fn module_namespace_sorted_keys_descriptors_and_live_bindings() {
         [
             "keys=Z|a|count|inc|\u{10000}|😀|\u{E000}",
             "names=Z|a|count|inc|\u{10000}|😀|\u{E000}",
-            "reflect=Z|a|count|inc|\u{10000}|😀|\u{E000}|Symbol(toStringTag)",
+            "reflect=Z|a|count|inc|\u{10000}|😀|\u{E000}|Symbol(Symbol.toStringTag)",
             "desc=0:true:true:false",
             "all=Z|a|count|inc|\u{10000}|😀|\u{E000}:0:true:true:false",
             "syms=1:true",

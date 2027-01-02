@@ -297,7 +297,7 @@ fn wrapper_descriptors_proxy_and_hidden_slot_invisibility() {
         );
         assert_eq!(
             out,
-            "||0|0|false|true|false|true|x|7|2|2|true|true|true|[object Number]|[object Boolean]|[object Symbol]|Symbol(toPrimitive),Symbol(toStringTag),constructor,description,toString,valueOf|[object Object]|{\"x\":7}|TypeError|TypeError",
+            "||0|0|false|true|false|true|x|7|2|2|true|true|true|[object Number]|[object Boolean]|[object Symbol]|Symbol(Symbol.toPrimitive),Symbol(Symbol.toStringTag),constructor,description,toString,valueOf|[object Object]|{\"x\":7}|TypeError|TypeError",
             "stress_gc={stress_gc}"
         );
     }
