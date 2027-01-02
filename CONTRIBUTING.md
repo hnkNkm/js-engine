@@ -54,9 +54,9 @@ wrapper adds unrelated `-L` flags, invoke `/usr/bin/cc` for the syntax-only chec
 
 `include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
 threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
-The workspace currently has **418 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
-`js_bytecode` 10, `js_vm` 314, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
-Test262 suite collects **191 cases from 200 `.js` files** (9 `_FIXTURE.js` helpers are
+The workspace currently has **430 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
+`js_bytecode` 10, `js_vm` 326, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
+Test262 suite collects **197 cases from 206 `.js` files** (9 `_FIXTURE.js` helpers are
 excluded).
 
 Quality helpers:
@@ -131,6 +131,15 @@ or `.direnv/`.
   - `stage36_buffer_finalization.rs` (resizable/transferable ArrayBuffer, TypedArray/DataView
     detached/resizable bounds, SharedArrayBuffer grow/slice/views, structuredClone
     resizable/shared buffers, FinalizationRegistry validation/unregister/GC cleanup)
+  - `stage37_issue13_elem.rs` (Issue #13 computed property access on String/Number/Boolean/
+    Symbol/BigInt primitives: length/indices/out-of-range/methods/accessors, computed
+    Symbol keys, primitive receivers, nullish TypeErrors, dot-access parity, stress GC)
+  - `stage37_issue14_try_regs.rs` (Issue #14 sequential try/catch/finally temporary
+    register release: 260 try/catch, 260 try/finally, 130 try/catch/finally, nested
+    semantics, destructuring/closures, loops, fuel, dump-bc register stability)
+  - `stage38_symbol_protocol.rs` (well-known Symbol descriptions, `@@toPrimitive`
+    hint-ignoring behavior, explicit `String(Symbol())` vs implicit coercion TypeErrors,
+    Node v22 differential expectations)
   Keep tests deterministic, fast, and isolated; do not rely on wall-clock timing or
   shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
@@ -145,7 +154,7 @@ or `.direnv/`.
   `assert.notSameValue`, `assert.throws`) and `$262`/`$DONE`. Use `--filter`,
   `--skip-feature`, and `--limit` for focused runs. Update the `compliance_suite.rs`
   pass-count floor only when adding cases, never to hide a regression. The current floor
-  is `passed >= 191` for 191 collected cases (200 `.js` / 9 fixtures).
+  is `passed >= 197` for 197 collected cases (206 `.js` / 9 fixtures).
   `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
   and `--help` behaviour.
 - The official `tc39/test262` suite is run only as informational, non-blocking CI via

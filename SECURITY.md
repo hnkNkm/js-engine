@@ -163,8 +163,8 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (200 `.js` files, 9 `_FIXTURE.js`
-  fixtures, 191 collected cases, gate `passed >= 191` at this revision); treat conformance
+  ES6+ compatibility and a curated Test262 suite (206 `.js` files, 9 `_FIXTURE.js`
+  fixtures, 197 collected cases, gate `passed >= 197` at this revision); treat conformance
   gaps as correctness issues, not as sandbox guarantees. Official `tc39/test262` runs are
   informational only (`.github/workflows/test262-external.yml`, non-blocking); the
   runner's harness support is incomplete (limited `$262`, no dual strict/sloppy execution,

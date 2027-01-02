@@ -132,20 +132,51 @@ All notable changes to this project are documented in this file. The format is b
   dead-key pruning, and WeakRef clearing cover all weak-key arenas; WeakMap/WeakSet
   constructors follow the iterator protocol and close iterators on errors. Covered by
   `stage34_weak_keys.rs` (5 tests) and curated cases.
-- **Curated Test262 expansion**: curated suite now contains **200 `.js` files / 9
-  `_FIXTURE.js` fixtures / 191 collected cases** under `built-ins/` and `language/`; the
-  compliance gate requires `passed >= 191`. New cases cover issues #1–#12, with, wrappers,
-  UTF-16 paths, Promise subclass/capability, RegExp protocol/v-mode, function metadata,
-  Proxy enumeration, HostObject freeze/seal, module namespace descriptors, heap accounting,
-  arrow lexical/derived TDZ, weak keys, Issue #10 built-ins, resizable/shared buffers, and
+- **Issue #13 computed property access on primitives and strings**: `eval_get_elem` now
+  routes primitive/string lookups through `value_to_prop_key` and
+  `get_value_prop_with_getter_key`, so computed `expr[key]` matches dot access: String
+  `length`, canonical numeric indices, out-of-range `undefined`, prototype methods/getters,
+  and lone-surrogate code units; Number/Boolean/Symbol/BigInt prototype methods/getters;
+  computed Symbol and well-known symbol keys; correct primitive receivers; nullish
+  `TypeError`; object/array/function/host/Proxy paths unchanged. Covered by
+  `stage37_issue13_elem.rs` (3 tests) and curated cases
+  (`built-ins/String/computed-property-access.js`,
+  `language/expressions/computed-property-primitives.js`,
+  `language/expressions/computed-property-symbol-keys.js`). Commit 95dc235.
+- **Issue #14 sequential try/catch/finally register release**: `StmtKind::Try` now
+  saves/restores `next_reg` around `exc_reg`/`rethrow_reg` allocation so sequential try
+  blocks no longer leak registers and hit the 255-register limit; handler metadata, catch
+  destructuring, closures, loops, and `finally` semantics are preserved. Covered by
+  `stage37_issue14_try_regs.rs` (8 tests) and curated
+  `language/statements/try-catch-finally-semantics.js` and `try-register-release.js`.
+  Commits 65bc758 and e660e10.
+- **Symbol well-known descriptions and `@@toPrimitive` protocol**: all 13 well-known
+  symbols now carry their spec descriptive names (`Symbol.iterator`, etc.) for
+  `description`/`toString`/`String()`/wrapper accessors. `Symbol.prototype[@@toPrimitive]`
+  remains hint-ignoring per ECMA-262/Node v22 (returns the symbol; explicit
+  `String(Symbol())` yields the descriptive string; implicit coercion throws `TypeError`).
+  Covered by `stage38_symbol_protocol.rs` (1 test) and curated
+  `built-ins/Symbol/well-known-descriptions-and-to-primitive.js`. Commits 97685a9 and
+  e1d5060.
+- **Curated Test262 expansion**: curated suite now contains **206 `.js` files / 9
+  `_FIXTURE.js` fixtures / 197 collected cases** under `built-ins/` and `language/`; the
+  compliance gate requires `passed >= 197`. New cases cover issues #1–#14 plus the Symbol
+  protocol follow-up: commit 8d66925 added 5 curated cases (3 computed-access cases for
+  Issue #13 and 2 try semantics/register-release cases for Issue #14) and raised the
+  compliance gate, and commit 97685a9 added the symbol descriptions/`@@toPrimitive` case
+  and raised the gate to 197. The suite also covers with, wrappers, UTF-16 paths, Promise
+  subclass/capability, RegExp protocol/v-mode, function metadata, Proxy enumeration,
+  HostObject freeze/seal, module namespace descriptors, heap accounting, arrow
+  lexical/derived TDZ, weak keys, Issue #10 built-ins, resizable/shared buffers, and
   FinalizationRegistry.
-- **Tests and examples**: `stage24`–`stage36` regression suites cover async semantics,
-  string surrogates, Promise capability, RegExp protocol, issues #7–#12, function/Proxy/
+- **Tests and examples**: `stage24`–`stage38` regression suites cover async semantics,
+  string surrogates, Promise capability, RegExp protocol, issues #7–#14, function/Proxy/
   HostObject/module/heap fixes, UTF-16 VM/module/RegExp paths, numeric coercion,
   conformance, JSON/String edges, `with`, Array.join/RegExp source, wrappers, arrow lexical
-  captures/derived TDZ, weak keys, Issue #10 built-ins, and buffers/FinalizationRegistry.
-  `browser_dom.rs` continues to demonstrate `own_keys`/descriptors, callable host objects,
-  and a stateful traced `HostFunction`.
+  captures/derived TDZ, weak keys, Issue #10 built-ins, buffers/FinalizationRegistry,
+  computed primitive/string property access, sequential try register release, and Symbol
+  protocol descriptions/`@@toPrimitive`. `browser_dom.rs` continues to demonstrate
+  `own_keys`/descriptors, callable host objects, and a stateful traced `HostFunction`.
 
 ### Fixed
 
@@ -219,6 +250,23 @@ All notable changes to this project are documented in this file. The format is b
   registered symbols/primitives, generalize ephemeron/WeakRef pruning across arenas, and
   make WeakMap/WeakSet constructors use the iterator protocol with iterator close on
   errors. Covered by `stage34_weak_keys.rs` and curated cases.
+- **Issue #13 computed primitive/string property access**: computed property access on
+  String primitives now resolves `"length"`, canonical indices, out-of-range keys, methods,
+  accessors, Symbol keys, and lone-surrogate code units; Number/Boolean/Symbol/BigInt
+  computed access resolves prototype methods/getters and computed Symbol keys with correct
+  primitive receivers and dot-access parity, while nullish bases still throw `TypeError`.
+  Covered by `stage37_issue13_elem.rs` (3 tests) and curated computed-property cases.
+- **Issue #14 try/catch/finally temporary register leak**: sequential `try`/`catch` and
+  `try`/`finally` blocks no longer retain temporary exception/rethrow registers after
+  compilation, so functions with hundreds of try blocks compile and run within the
+  255-register limit without changing catch/finally behavior. Covered by
+  `stage37_issue14_try_regs.rs` (8 tests) and curated try cases.
+- **Symbol protocol descriptions and `@@toPrimitive`**: well-known symbols expose their
+  spec names through `description`/`toString`/`String()` and wrapper accessors, and
+  `Symbol.prototype[@@toPrimitive]` ignores the hint and returns the symbol per
+  ECMA-262/Node v22 while explicit `String(Symbol())` remains descriptive and implicit
+  coercion throws `TypeError`. Covered by `stage38_symbol_protocol.rs` (1 test) and
+  curated `well-known-descriptions-and-to-primitive.js`.
 - **Resizable/shared buffers and FinalizationRegistry fixes**: ArrayBuffer resize/transfer
   detaches old buffers and preserves resizable metadata where required; TypedArray/DataView
   enforce resizable/detached bounds; SharedArrayBuffer grow/slice/views and structuredClone
@@ -263,8 +311,8 @@ All notable changes to this project are documented in this file. The format is b
 - **HostObject and HostHooks**: `HostObject` supports freeze/seal/isFrozen/isSealed hooks;
   `HostHooks` supports UTF-16 module loader/resolver hooks with backward-compatible
   default delegation.
-- **Curated Test262 and external probe**: curated suite is 200 `.js` / 9 fixtures / 191
-  collected with gate `passed >= 191`. Informational local probe on pinned
+- **Curated Test262 and external probe**: curated suite is 206 `.js` / 9 fixtures / 197
+  collected with gate `passed >= 197`. Informational local probe on pinned
   `tc39/test262` `3bdf15a6e251c469fea90cc613486b84272785a7`: targeted subsets before
   `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition` 48/48, `let`
   145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
@@ -327,8 +375,8 @@ All notable changes to this project are documented in this file. The format is b
   `ShapeTree`, compiled bytecode `protos`, IC `feedback`, and interned `AtomTable` (including
   its UTF-16 side table) grow monotonically and are not GC-reclaimed. There is no JIT;
   `Runtime` is single-threaded and the core performs no OS I/O, timers, or event loop.
-- **Test262 scope**: the curated suite is the required gate (191 collected from 200 `.js`
-  files; 9 fixtures, gate `passed >= 191`); official `tc39/test262` remains informational/
+- **Test262 scope**: the curated suite is the required gate (197 collected from 206 `.js`
+  files; 9 fixtures, gate `passed >= 197`); official `tc39/test262` remains informational/
   non-blocking with incomplete harness support (limited `$262`, no dual strict/sloppy
   execution, simplified frontmatter, no per-test wall-clock timeout, and known harness-file
   incompatibilities). Additional probe gaps include arrow-function syntax/eval/
