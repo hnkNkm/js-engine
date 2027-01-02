@@ -21,4 +21,4 @@ const asyncIterable = {
 for await (const v of asyncIterable) vals.push(v);
 
 export const out = vals.join(",");
-assert.sameValue(out, "1,2,3,10,11");
+assert.sameValue(out, "1,2,3,[object Promise],[object Promise]");

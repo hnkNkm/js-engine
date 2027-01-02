@@ -3540,9 +3540,8 @@ impl FnCompiler {
                     self.emit(Instruction::abc(OpCode::GetProp, done_reg, awaited_reg, 0));
                     self.emit(Instruction::prop_extra(done_const, done_ic));
                     exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
-                    self.emit(Instruction::abc(OpCode::GetProp, tmp_reg, awaited_reg, 0));
+                    self.emit(Instruction::abc(OpCode::GetProp, val_reg, awaited_reg, 0));
                     self.emit(Instruction::prop_extra(value_const, value_ic));
-                    self.emit(Instruction::abc(OpCode::Await, val_reg, tmp_reg, 0));
                 } else {
                     self.emit(Instruction::abc(
                         OpCode::IteratorNext,

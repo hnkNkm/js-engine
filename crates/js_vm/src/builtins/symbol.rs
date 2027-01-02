@@ -7,7 +7,23 @@ use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
+pub(crate) fn ensure_well_known_symbols(rt: &mut Runtime) {
+    for (expected, atom) in [
+        (SymbolId::MATCH, AtomId::MATCH),
+        (SymbolId::REPLACE, AtomId::REPLACE),
+        (SymbolId::SEARCH, AtomId::SEARCH),
+        (SymbolId::SPLIT, AtomId::SPLIT),
+        (SymbolId::MATCH_ALL, AtomId::MATCH_ALL),
+    ] {
+        if rt.heap.symbol_entry(expected).is_none() {
+            let id = rt.heap.alloc_symbol(Some(atom), None);
+            debug_assert_eq!(id, expected);
+        }
+    }
+}
+
 pub fn install(rt: &mut Runtime, realm: RealmId) {
+    ensure_well_known_symbols(rt);
     let (obj_proto, sym_proto) = {
         let r = &rt.realms[realm.0 as usize];
         (r.object_proto, r.symbol_proto)
@@ -61,6 +77,26 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_symbol(SymbolId::ASYNC_ITERATOR),
         PropertyFlags::NON_ENUM_CONST,
     );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::SPECIES.into(),
+        JsValue::from_symbol(SymbolId::SPECIES),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    for (atom, sym) in [
+        (AtomId::MATCH, SymbolId::MATCH),
+        (AtomId::REPLACE, SymbolId::REPLACE),
+        (AtomId::SEARCH, SymbolId::SEARCH),
+        (AtomId::SPLIT, SymbolId::SPLIT),
+        (AtomId::MATCH_ALL, SymbolId::MATCH_ALL),
+    ] {
+        rt.heap.set_own_property_with_flags(
+            backing,
+            atom.into(),
+            JsValue::from_symbol(sym),
+            PropertyFlags::NON_ENUM_CONST,
+        );
+    }
     define_method(rt, backing, "for", static_for);
     define_method(rt, backing, "keyFor", static_key_for);
 

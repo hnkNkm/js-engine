@@ -238,6 +238,7 @@ impl Runtime {
             module_records: HashMap::new(),
             cell_exports: HashMap::new(),
             promise_rejection_tracker: JsValue::UNDEFINED,
+            promise_ctor: JsValue::UNDEFINED,
             destroyed: false,
         };
         if let Some(idx) = reuse_index {
@@ -282,6 +283,7 @@ impl Runtime {
         data.module_records.clear();
         data.cell_exports.clear();
         data.promise_rejection_tracker = JsValue::UNDEFINED;
+        data.promise_ctor = JsValue::UNDEFINED;
         self.microtasks.remove_realm(realm);
         let task_ids: Vec<u64> = self
             .scheduled_tasks
@@ -818,7 +820,7 @@ impl Runtime {
         &mut self,
         results: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
+        resolve: JsValue,
         index: usize,
     ) -> JsValue {
         let id = self.heap.register_native_kind(
@@ -826,7 +828,7 @@ impl Runtime {
             NativeKind::PromiseAllStep {
                 results,
                 remaining,
-                target,
+                resolve,
                 index,
             },
         );
@@ -837,7 +839,7 @@ impl Runtime {
         &mut self,
         results: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
+        resolve: JsValue,
         index: usize,
         is_reject: bool,
     ) -> JsValue {
@@ -846,7 +848,7 @@ impl Runtime {
             NativeKind::PromiseAllSettledStep {
                 results,
                 remaining,
-                target,
+                resolve,
                 index,
                 is_reject,
             },
@@ -873,45 +875,12 @@ impl Runtime {
         JsValue::from_native_fn(id)
     }
 
-    pub fn alloc_promise_finally_pass(
-        &mut self,
-        target: ObjectId,
-        value: JsValue,
-        is_reject: bool,
-    ) -> JsValue {
+    pub fn alloc_promise_finally_value(&mut self, value: JsValue, is_reject: bool) -> JsValue {
         let id = self.heap.register_native_kind(
             AtomId::FINALLY,
-            NativeKind::PromiseFinallyPass {
-                target,
-                value,
-                is_reject,
-            },
+            NativeKind::PromiseFinallyValue { value, is_reject },
         );
         JsValue::from_native_fn(id)
-    }
-
-    pub fn alloc_promise_finally_wrappers(
-        &mut self,
-        callback: JsValue,
-        target: ObjectId,
-    ) -> (JsValue, JsValue) {
-        let f_id = self.heap.register_native_kind(
-            AtomId::FINALLY,
-            NativeKind::PromiseFinally {
-                callback,
-                target,
-                is_reject: false,
-            },
-        );
-        let r_id = self.heap.register_native_kind(
-            AtomId::FINALLY,
-            NativeKind::PromiseFinally {
-                callback,
-                target,
-                is_reject: true,
-            },
-        );
-        (JsValue::from_native_fn(f_id), JsValue::from_native_fn(r_id))
     }
 
     pub fn enqueue_microtask(&mut self, realm: RealmId, job: JsValue) {
@@ -939,17 +908,22 @@ impl Runtime {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_microtask_reaction(
         &mut self,
         realm: RealmId,
         on_fulfill: JsValue,
         on_reject: JsValue,
         target: Option<ObjectId>,
+        cap_resolve: JsValue,
+        cap_reject: JsValue,
         settled_val: JsValue,
         is_reject: bool,
     ) {
         self.heap.write_barrier(on_fulfill);
         self.heap.write_barrier(on_reject);
+        self.heap.write_barrier(cap_resolve);
+        self.heap.write_barrier(cap_reject);
         if let Some(target) = target {
             self.heap.write_barrier(JsValue::from_object(target));
         }
@@ -960,6 +934,8 @@ impl Runtime {
                 on_fulfill,
                 on_reject,
                 target,
+                cap_resolve,
+                cap_reject,
                 settled_val,
                 is_reject,
             },
@@ -1015,6 +991,8 @@ impl Runtime {
                     on_fulfill,
                     on_reject,
                     target,
+                    cap_resolve,
+                    cap_reject,
                     settled_val,
                     is_reject,
                 } => {
@@ -1023,6 +1001,8 @@ impl Runtime {
                         on_fulfill,
                         on_reject,
                         target,
+                        cap_resolve,
+                        cap_reject,
                         settled_val,
                         is_reject,
                     )?;
@@ -1050,46 +1030,70 @@ impl Runtime {
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_promise_reaction_job(
         &mut self,
         realm: RealmId,
         on_fulfill: JsValue,
         on_reject: JsValue,
         target: Option<ObjectId>,
+        cap_resolve: JsValue,
+        cap_reject: JsValue,
         settled_val: JsValue,
         is_reject: bool,
     ) -> Result<(), VmError> {
         let handler = if is_reject { on_reject } else { on_fulfill };
+        let has_cap = !cap_resolve.is_undefined() || !cap_reject.is_undefined();
         let root_mark = self.push_root(settled_val);
         self.push_root(handler);
+        if has_cap {
+            self.push_root(cap_resolve);
+            self.push_root(cap_reject);
+        }
         if let Some(t) = target {
             self.push_root(JsValue::from_object(t));
         }
+        let settle_ok = |rt: &mut Runtime, value: JsValue| -> Result<(), VmError> {
+            if has_cap {
+                let value_root = rt.push_root(value);
+                let outcome = rt.call_value(realm, cap_resolve, JsValue::UNDEFINED, &[value]);
+                rt.pop_roots(value_root);
+                outcome.map(|_| ())
+            } else if let Some(t) = target {
+                let value_root = rt.push_root(value);
+                let outcome = resolve_promise(rt, t, value);
+                rt.pop_roots(value_root);
+                outcome
+            } else {
+                Ok(())
+            }
+        };
+        let settle_reject = |rt: &mut Runtime, reason: JsValue| -> Result<(), VmError> {
+            if has_cap {
+                let reason_root = rt.push_root(reason);
+                let outcome = rt.call_value(realm, cap_reject, JsValue::UNDEFINED, &[reason]);
+                rt.pop_roots(reason_root);
+                outcome.map(|_| ())
+            } else {
+                if let Some(t) = target {
+                    reject_promise(rt, t, reason);
+                }
+                Ok(())
+            }
+        };
         let result = (|| -> Result<(), VmError> {
             if self.is_callable_value(handler) {
-                let res = self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]);
-                match res {
-                    Ok(ret) => {
-                        if let Some(t) = target {
-                            let ret_root = self.push_root(ret);
-                            let outcome = resolve_promise(self, t, ret);
-                            self.pop_roots(ret_root);
-                            outcome?;
-                        }
-                    }
+                match self.call_value(realm, handler, JsValue::UNDEFINED, &[settled_val]) {
+                    Ok(ret) => settle_ok(self, ret)?,
                     Err(err) => {
                         let reason = self.vm_error_to_thrown(realm, err)?;
-                        if let Some(t) = target {
-                            reject_promise(self, t, reason);
-                        }
+                        settle_reject(self, reason)?;
                     }
                 }
-            } else if let Some(t) = target {
-                if is_reject {
-                    reject_promise(self, t, settled_val);
-                } else {
-                    resolve_promise(self, t, settled_val)?;
-                }
+            } else if is_reject {
+                settle_reject(self, settled_val)?;
+            } else {
+                settle_ok(self, settled_val)?;
             }
             Ok(())
         })();
@@ -1124,55 +1128,6 @@ impl Runtime {
         };
         self.pop_roots(root_mark);
         result
-    }
-
-    fn run_promise_finally_wrapper(
-        &mut self,
-        realm: RealmId,
-        callback: JsValue,
-        target: ObjectId,
-        is_reject: bool,
-        original: JsValue,
-    ) -> Result<JsValue, VmError> {
-        let root_mark = self.push_root(original);
-        let callback_result = match self.call_value(realm, callback, JsValue::UNDEFINED, &[]) {
-            Ok(v) => v,
-            Err(err) => {
-                let reason = match self.vm_error_to_thrown_public(realm, err) {
-                    Ok(reason) => reason,
-                    Err(uncatchable) => {
-                        self.pop_roots(root_mark);
-                        return Err(uncatchable);
-                    }
-                };
-                let reason_root = self.push_root(reason);
-                reject_promise(self, target, reason);
-                self.pop_roots(reason_root);
-                self.pop_roots(root_mark);
-                return Ok(JsValue::UNDEFINED);
-            }
-        };
-        self.push_root(callback_result);
-        let outcome = match promise_resolve_value(self, realm, callback_result) {
-            Ok(result_promise) => {
-                self.push_root(JsValue::from_object(result_promise));
-                let pass_fn = self.alloc_promise_finally_pass(target, original, is_reject);
-                self.push_root(pass_fn);
-                attach_reaction(
-                    self,
-                    result_promise,
-                    PromiseReaction::Callback {
-                        on_fulfill: pass_fn,
-                        on_reject: JsValue::UNDEFINED,
-                        target: Some(target),
-                    },
-                );
-                Ok(JsValue::UNDEFINED)
-            }
-            Err(err) => Err(err),
-        };
-        self.pop_roots(root_mark);
-        outcome
     }
 
     fn generator_is_async(&self, gen_id: ObjectId) -> bool {
@@ -1232,6 +1187,7 @@ impl Runtime {
                         gen_state.regs.clear();
                         gen_state.upvalues.clear();
                         gen_state.raw_args.clear();
+                        gen_state.suspended_upvalues.clear();
                         return Ok(make_iter_result(self, realm, val, true));
                     }
                     ResumeMode::Throw(err) if st != GeneratorStatus::SuspendedYield => {
@@ -1239,6 +1195,7 @@ impl Runtime {
                         gen_state.regs.clear();
                         gen_state.upvalues.clear();
                         gen_state.raw_args.clear();
+                        gen_state.suspended_upvalues.clear();
                         return Err(VmError::Throw(err));
                     }
                     ResumeMode::Next(_) if st == GeneratorStatus::Completed => {
@@ -1265,6 +1222,7 @@ impl Runtime {
         let max_regs = snap.regs.len();
         let reg_base = self.regs.len();
         self.regs.extend_from_slice(&snap.regs);
+        self.restore_upvalues(reg_base, &snap.suspended_upvalues);
         let base_depth = self.frames.len();
         self.frames.push(CallFrame {
             proto_id: snap.proto_id,
@@ -1513,6 +1471,7 @@ impl Runtime {
                     gen.regs.clear();
                     gen.upvalues.clear();
                     gen.raw_args.clear();
+                    gen.suspended_upvalues.clear();
                     (gen.realm, gen.current_request.take())
                 }
                 _ => return Ok(()),
@@ -1541,6 +1500,7 @@ impl Runtime {
                         gen.regs.clear();
                         gen.upvalues.clear();
                         gen.raw_args.clear();
+                        gen.suspended_upvalues.clear();
                         gen.current_request.take()
                     }
                     _ => None,
@@ -1571,6 +1531,7 @@ impl Runtime {
             this_val,
             upvalues,
             raw_args,
+            suspended_upvalues,
         ) = {
             let ex = self.heap.objects.get(gen_id.0).exotic;
             let ExoticData::Generator(gen) = self.heap.exotics.get(ex) else {
@@ -1587,6 +1548,7 @@ impl Runtime {
                 gen.this_val,
                 gen.upvalues.clone(),
                 gen.raw_args.clone(),
+                gen.suspended_upvalues.clone(),
             )
         };
         let frame_pc = pc;
@@ -1625,6 +1587,7 @@ impl Runtime {
         let reg_base = self.regs.len();
         let base_depth = self.frames.len();
         self.regs.extend_from_slice(&regs);
+        self.restore_upvalues(reg_base, &suspended_upvalues);
         self.frames.push(CallFrame {
             proto_id,
             func_val,
@@ -1719,6 +1682,7 @@ impl Runtime {
             this_val,
             upvalues,
             raw_args,
+            suspended_upvalues,
         ) = {
             let ex = self.heap.objects.get(gen_id.0).exotic;
             let ExoticData::Generator(gen) = self.heap.exotics.get(ex) else {
@@ -1735,6 +1699,7 @@ impl Runtime {
                 gen.this_val,
                 gen.upvalues.clone(),
                 gen.raw_args.clone(),
+                gen.suspended_upvalues.clone(),
             )
         };
         let target_p = match promise_resolve_value(self, realm, value) {
@@ -1762,6 +1727,7 @@ impl Runtime {
             module_ns: None,
             generator_id: Some(gen_id),
             kind: SuspendedAsyncKind::Return,
+            suspended_upvalues,
         });
         attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
         self.pop_roots(root_mark);
@@ -1886,6 +1852,7 @@ impl Runtime {
             raw_args,
             generator_id,
             kind,
+            suspended_upvalues,
             ..
         } = snap;
         let Some(gen_id) = generator_id else {
@@ -1934,6 +1901,7 @@ impl Runtime {
                     if let Some(raw_args) = raw_args.take() {
                         gen.raw_args = raw_args;
                     }
+                    gen.suspended_upvalues = suspended_upvalues;
                     (gen.realm, gen.current_request.take())
                 };
                 if let Some(promise) = request {
@@ -1963,6 +1931,7 @@ impl Runtime {
             let reg_base = self.regs.len();
             let base_depth = self.frames.len();
             self.regs.extend_from_slice(&regs);
+            self.restore_upvalues(reg_base, &suspended_upvalues);
             self.frames.push(CallFrame {
                 proto_id,
                 func_val,
@@ -2114,6 +2083,7 @@ impl Runtime {
             let max_regs = snap.regs.len();
             let reg_base = self.regs.len();
             self.regs.extend_from_slice(&snap.regs);
+            self.restore_upvalues(reg_base, &snap.suspended_upvalues);
             let base_depth = self.frames.len();
             self.frames.push(CallFrame {
                 proto_id: snap.proto_id,
@@ -3064,6 +3034,119 @@ impl Runtime {
         res
     }
 
+    pub(crate) fn construct_value(
+        &mut self,
+        realm: RealmId,
+        callee: JsValue,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        if !self.is_realm_alive(realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
+        if !self.is_constructor_value(callee) {
+            return Err(VmError::TypeError("value is not a constructor".into()));
+        }
+        if let Some(host_id) = callee.as_host_object() {
+            return self.host_construct_object(realm, host_id, args, callee);
+        }
+        if let Some(nf_id) = callee.as_native_fn() {
+            let Some(entry) = self.heap.native_fn(nf_id) else {
+                return Err(VmError::TypeError("value is not a constructor".into()));
+            };
+            if let NativeKind::Bound {
+                target, bound_args, ..
+            } = entry.kind.clone()
+            {
+                let mut combined = bound_args;
+                combined.extend_from_slice(args);
+                return self.construct_value(realm, target, &combined);
+            }
+            if !entry.is_constructor {
+                return Err(VmError::TypeError("value is not a constructor".into()));
+            }
+            let root_mark = self.push_root(callee);
+            for &arg in args {
+                self.push_root(arg);
+            }
+            let outcome = self.call_native(nf_id, realm, JsValue::UNDEFINED, args, true);
+            self.pop_roots(root_mark);
+            return outcome;
+        }
+        if let Some(obj_id) = callee.as_object() {
+            if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                return crate::builtins::proxy_reflect::proxy_construct(self, realm, obj_id, args);
+            }
+        }
+        let Some(fn_id) = callee.as_function() else {
+            return Err(VmError::TypeError("value is not a constructor".into()));
+        };
+        let (proto_id, upvalues, fn_realm, is_constructor) = {
+            let f = self.heap.functions.get(fn_id.0);
+            (f.proto_id, f.upvalues.clone(), f.realm, f.is_constructor)
+        };
+        if !is_constructor {
+            return Err(VmError::TypeError("value is not a constructor".into()));
+        }
+        if !self.is_realm_alive(fn_realm) {
+            return Err(VmError::RuntimeError("realm has been destroyed".into()));
+        }
+        let (max_regs, param_count, is_generator) = {
+            let p = &self.heap.protos[proto_id as usize];
+            (p.max_regs as usize, p.param_count as usize, p.is_generator)
+        };
+        if is_generator {
+            return Err(VmError::TypeError("value is not a constructor".into()));
+        }
+        let root_mark = self.push_root(callee);
+        for &arg in args {
+            self.push_root(arg);
+        }
+        let proto_obj = self.ensure_function_prototype(realm, fn_id);
+        let actual_this = JsValue::from_object(self.heap.alloc_object(Some(proto_obj)));
+        self.push_root(actual_this);
+        if self.frames.len() >= self.max_call_stack_depth {
+            self.pop_roots(root_mark);
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+        let copy_count = param_count.min(args.len()).min(max_regs);
+        self.regs[reg_base..reg_base + copy_count].copy_from_slice(&args[..copy_count]);
+        let target_depth = self.frames.len();
+        self.frames.push(CallFrame {
+            proto_id,
+            func_val: callee,
+            realm: fn_realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val: actual_this,
+            new_target: callee,
+            upvalues,
+            raw_args: args.to_vec(),
+            async_promise: None,
+            active_generator: None,
+            is_top: true,
+            is_construct: true,
+            is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
+        });
+        self.pop_roots(root_mark);
+        let res = self.run_loop(target_depth);
+        if res.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while self.frames.len() > target_depth {
+                self.frames.pop();
+            }
+        }
+        res
+    }
+
     pub fn call_value(
         &mut self,
         realm: RealmId,
@@ -3273,7 +3356,7 @@ impl Runtime {
             NativeKind::PromiseAllStep {
                 results,
                 remaining,
-                target,
+                resolve,
                 index,
             } => {
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -3292,14 +3375,18 @@ impl Runtime {
                 self.heap
                     .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
                 if left == 0 {
-                    resolve_promise(self, target, JsValue::from_array(results))?;
+                    let arr = JsValue::from_array(results);
+                    let root = self.push_root(arr);
+                    let outcome = self.call_value(realm, resolve, JsValue::UNDEFINED, &[arr]);
+                    self.pop_roots(root);
+                    outcome?;
                 }
                 Ok(JsValue::UNDEFINED)
             }
             NativeKind::PromiseAllSettledStep {
                 results,
                 remaining,
-                target,
+                resolve,
                 index,
                 is_reject,
             } => {
@@ -3335,7 +3422,11 @@ impl Runtime {
                 self.heap
                     .set_own_property(remaining, AtomId::VALUE, JsValue::from_int32(left));
                 let outcome = if left == 0 {
-                    resolve_promise(self, target, JsValue::from_array(results))
+                    let arr = JsValue::from_array(results);
+                    let arr_root = self.push_root(arr);
+                    let call = self.call_value(realm, resolve, JsValue::UNDEFINED, &[arr]);
+                    self.pop_roots(arr_root);
+                    call.map(|_| ())
                 } else {
                     Ok(())
                 };
@@ -3379,25 +3470,61 @@ impl Runtime {
                 }
                 Ok(JsValue::UNDEFINED)
             }
-            NativeKind::PromiseFinally {
+            NativeKind::PromiseFinallyClosure {
                 callback,
-                target,
+                ctor,
                 is_reject,
             } => {
                 let original = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-                self.run_promise_finally_wrapper(realm, callback, target, is_reject, original)
+                let result = self.call_value(realm, callback, JsValue::UNDEFINED, &[])?;
+                let promise = crate::builtins::promise::promise_resolve_with_constructor(
+                    self, realm, ctor, result,
+                )?;
+                let promise_root = self.push_root(promise);
+                let then_fn = match self.get_value_prop_with_getter_key(
+                    realm,
+                    promise,
+                    AtomId::THEN.into(),
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.pop_roots(promise_root);
+                        return Err(err);
+                    }
+                };
+                if !self.is_callable_value(then_fn) {
+                    self.pop_roots(promise_root);
+                    return Err(VmError::TypeError("Promise then is not callable".into()));
+                }
+                self.push_root(then_fn);
+                let thunk = self.alloc_promise_finally_value(original, is_reject);
+                self.push_root(thunk);
+                let outcome = self.call_value(realm, then_fn, promise, &[thunk]);
+                self.pop_roots(promise_root);
+                outcome
             }
-            NativeKind::PromiseFinallyPass {
-                target,
-                value,
-                is_reject,
-            } => {
+            NativeKind::PromiseFinallyValue { value, is_reject } => {
                 if is_reject {
-                    reject_promise(self, target, value);
-                    Ok(JsValue::UNDEFINED)
+                    Err(VmError::Throw(value))
                 } else {
                     Ok(value)
                 }
+            }
+            NativeKind::PromiseCapabilityExecutor { holder } => {
+                let resolve_atom = self.atoms.intern("\0promise_cap_resolve");
+                let reject_atom = self.atoms.intern("\0promise_cap_reject");
+                let cur_resolve = self.heap.get_property(holder, resolve_atom);
+                let cur_reject = self.heap.get_property(holder, reject_atom);
+                if !cur_resolve.is_undefined() || !cur_reject.is_undefined() {
+                    return Err(VmError::TypeError(
+                        "Promise capability executor already invoked".into(),
+                    ));
+                }
+                let resolve = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                let reject = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+                self.heap.set_own_property(holder, resolve_atom, resolve);
+                self.heap.set_own_property(holder, reject_atom, reject);
+                Ok(JsValue::UNDEFINED)
             }
             NativeKind::Bound {
                 target,
@@ -3660,6 +3787,7 @@ impl Runtime {
                 tracer.mark_value(binding.value);
             }
             tracer.mark_value(realm.promise_rejection_tracker);
+            tracer.mark_value(realm.promise_ctor);
             for &mod_obj in realm.module_cache.values() {
                 tracer.mark_object(mod_obj);
             }
@@ -3695,7 +3823,7 @@ impl Runtime {
         // Well-known symbols are fixed roots; `Symbol.for` registry entries stay
         // alive until the runtime itself is dropped. Ordinary symbols are only
         // marked through values, live object shapes and other roots below.
-        for id in 0..=SymbolId::ASYNC_ITERATOR.0 {
+        for id in 0..=SymbolId::SPECIES.0 {
             tracer.mark_symbol(SymbolId(id));
         }
         for id in self.heap.symbols.iter_live_ids() {
@@ -3715,11 +3843,15 @@ impl Runtime {
                     on_fulfill,
                     on_reject,
                     target,
+                    cap_resolve,
+                    cap_reject,
                     settled_val,
                     ..
                 } => {
                     tracer.mark_value(*on_fulfill);
                     tracer.mark_value(*on_reject);
+                    tracer.mark_value(*cap_resolve);
+                    tracer.mark_value(*cap_reject);
                     if let Some(t) = target {
                         tracer.mark_object(*t);
                     }
@@ -3877,9 +4009,13 @@ impl Runtime {
                                     on_fulfill,
                                     on_reject,
                                     target,
+                                    cap_resolve,
+                                    cap_reject,
                                 } => {
                                     tracer.mark_value(*on_fulfill);
                                     tracer.mark_value(*on_reject);
+                                    tracer.mark_value(*cap_resolve);
+                                    tracer.mark_value(*cap_reject);
                                     if let Some(t) = target {
                                         tracer.mark_object(*t);
                                     }
@@ -3904,6 +4040,9 @@ impl Runtime {
                             tracer.mark_value(v);
                         }
                         for &uv in &gen.upvalues {
+                            tracer.mark_upvalue(uv);
+                        }
+                        for &(_, uv) in &gen.suspended_upvalues {
                             tracer.mark_upvalue(uv);
                         }
                         for &arg in &gen.raw_args {
@@ -3980,6 +4119,9 @@ impl Runtime {
                 for &uv in &snap.upvalues {
                     tracer.mark_upvalue(uv);
                 }
+                for &(_, uv) in &snap.suspended_upvalues {
+                    tracer.mark_upvalue(uv);
+                }
                 for &arg in &snap.raw_args {
                     tracer.mark_value(arg);
                 }
@@ -4009,18 +4151,18 @@ impl Runtime {
                     NativeKind::PromiseAllStep {
                         results,
                         remaining,
-                        target,
+                        resolve,
                         ..
                     }
                     | NativeKind::PromiseAllSettledStep {
                         results,
                         remaining,
-                        target,
+                        resolve,
                         ..
                     } => {
                         tracer.mark_array(*results);
                         tracer.mark_object(*remaining);
-                        tracer.mark_object(*target);
+                        tracer.mark_value(*resolve);
                     }
                     NativeKind::PromiseAnyRejectStep {
                         errors,
@@ -4032,14 +4174,11 @@ impl Runtime {
                         tracer.mark_object(*remaining);
                         tracer.mark_value(*reject);
                     }
-                    NativeKind::PromiseFinally {
-                        callback, target, ..
-                    } => {
+                    NativeKind::PromiseFinallyClosure { callback, ctor, .. } => {
                         tracer.mark_value(*callback);
-                        tracer.mark_object(*target);
+                        tracer.mark_value(*ctor);
                     }
-                    NativeKind::PromiseFinallyPass { target, value, .. } => {
-                        tracer.mark_object(*target);
+                    NativeKind::PromiseFinallyValue { value, .. } => {
                         tracer.mark_value(*value);
                     }
                     NativeKind::Bound {
@@ -4058,6 +4197,9 @@ impl Runtime {
                     }
                     NativeKind::ReturnCompletion { value } => {
                         tracer.mark_value(*value);
+                    }
+                    NativeKind::PromiseCapabilityExecutor { holder } => {
+                        tracer.mark_object(*holder);
                     }
                     NativeKind::AsyncFromSyncOnFulfill { .. } => {}
                     NativeKind::AsyncFromSyncOnReject { iterator, .. } => {
@@ -4480,6 +4622,41 @@ impl Runtime {
         }
     }
 
+    fn suspend_upvalues_from(&mut self, min_abs_reg: usize) -> Vec<(usize, UpvalueId)> {
+        let mut suspended = Vec::new();
+        let mut i = 0;
+        while i < self.open_upvalues.len() {
+            let (slot, uv_id) = self.open_upvalues[i];
+            if slot >= min_abs_reg {
+                let val = self.regs[slot];
+                self.heap.write_barrier(val);
+                self.heap.upvalues.get_mut(uv_id.0).state = UpvalueState::Closed(val);
+                suspended.push((slot - min_abs_reg, uv_id));
+                self.open_upvalues.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        suspended
+    }
+
+    fn restore_upvalues(&mut self, reg_base: usize, suspended: &[(usize, UpvalueId)]) {
+        for &(offset, uv_id) in suspended {
+            let abs = reg_base + offset;
+            if abs >= self.regs.len() {
+                continue;
+            }
+            if let UpvalueState::Closed(val) = self.heap.upvalues.get(uv_id.0).state {
+                self.regs[abs] = val;
+                self.heap.write_barrier(val);
+            }
+            self.heap.upvalues.get_mut(uv_id.0).state = UpvalueState::Open(abs);
+            if !self.open_upvalues.iter().any(|&(slot, _)| slot == abs) {
+                self.open_upvalues.push((abs, uv_id));
+            }
+        }
+    }
+
     #[inline]
     fn tick_fuel(&mut self) -> Result<(), VmError> {
         if self.max_fuel > 0 {
@@ -4818,7 +4995,7 @@ impl Runtime {
             return Err(VmError::SyntaxError("await outside async function".into()));
         }
         let reg_base = self.frames[frame_idx].reg_base;
-        self.close_upvalues_from(reg_base);
+        let suspended_upvalues = self.suspend_upvalues_from(reg_base);
         let popped = self.frames.pop().unwrap();
         let saved_regs = self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
         self.regs.truncate(popped.reg_base);
@@ -4837,6 +5014,7 @@ impl Runtime {
             module_ns: popped.module_ns,
             generator_id,
             kind,
+            suspended_upvalues,
         });
         attach_reaction(self, target_p, PromiseReaction::ResumeAsync { frame_id });
         Ok((popped.is_top, popped.ret_reg, async_p))
@@ -6558,7 +6736,7 @@ impl Runtime {
                     );
                     if self.generator_is_async(gen_id) {
                         if op == OpCode::YieldStar {
-                            self.close_upvalues_from(reg_base);
+                            let suspended_upvalues = self.suspend_upvalues_from(reg_base);
                             let popped = self.frames.pop().unwrap();
                             let saved_regs = self.regs
                                 [popped.reg_base..popped.reg_base + popped.max_regs]
@@ -6583,6 +6761,7 @@ impl Runtime {
                                 gen.this_val = popped.this_val;
                                 gen.upvalues = popped.upvalues;
                                 gen.raw_args = popped.raw_args;
+                                gen.suspended_upvalues = suspended_upvalues;
                                 (gen.realm, gen.current_request.take())
                             };
                             if let Some(promise) = request {
@@ -6603,7 +6782,7 @@ impl Runtime {
                                 try_vm!(realm, promise_resolve_value(self, realm, yielded));
                             let target_root = self.push_root(JsValue::from_object(target_p));
                             self.push_root(JsValue::from_object(gen_id));
-                            self.close_upvalues_from(reg_base);
+                            let suspended_upvalues = self.suspend_upvalues_from(reg_base);
                             let popped = self.frames.pop().unwrap();
                             let saved_regs = self.regs
                                 [popped.reg_base..popped.reg_base + popped.max_regs]
@@ -6624,6 +6803,7 @@ impl Runtime {
                                 module_ns: popped.module_ns,
                                 generator_id: Some(gen_id),
                                 kind: SuspendedAsyncKind::Yield,
+                                suspended_upvalues,
                             });
                             attach_reaction(
                                 self,
@@ -6637,7 +6817,7 @@ impl Runtime {
                             self.regs[popped.ret_reg] = JsValue::UNDEFINED;
                         }
                     } else {
-                        self.close_upvalues_from(reg_base);
+                        let suspended_upvalues = self.suspend_upvalues_from(reg_base);
                         let popped = self.frames.pop().unwrap();
                         let saved_regs =
                             self.regs[popped.reg_base..popped.reg_base + popped.max_regs].to_vec();
@@ -6652,6 +6832,7 @@ impl Runtime {
                             gen.this_val = popped.this_val;
                             gen.upvalues = popped.upvalues;
                             gen.raw_args = popped.raw_args;
+                            gen.suspended_upvalues = suspended_upvalues;
                         }
                         if popped.is_top || self.frames.len() <= base_depth {
                             return Ok(yielded);
@@ -6696,6 +6877,7 @@ impl Runtime {
                             raw_args,
                             requests: std::collections::VecDeque::new(),
                             current_request: None,
+                            suspended_upvalues: Vec::new(),
                         })),
                     );
                     self.close_upvalues_from(reg_base);
@@ -6765,6 +6947,8 @@ impl Runtime {
                                         on_fulfill: JsValue::from_native_fn(fulfill_fn),
                                         on_reject: JsValue::UNDEFINED,
                                         target: Some(promise_obj),
+                                        cap_resolve: JsValue::UNDEFINED,
+                                        cap_reject: JsValue::UNDEFINED,
                                     },
                                 );
                             }

@@ -47,7 +47,7 @@ async function main() {
     for await (const v of asyncIterable) asyncVals.push(v);
     out.push("async:" + asyncVals.join(","));
 
-    assert.sameValue(out.join("|"), "arr:6|str:ab|sync:0,10|async:5,6");
+    assert.sameValue(out.join("|"), "arr:6|str:ab|sync:0,10|async:[object Promise],[object Promise]");
     $DONE();
 }
 main().catch((e) => $DONE(e));

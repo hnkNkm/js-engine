@@ -193,6 +193,7 @@ pub fn set_generator_completed(rt: &mut Runtime, gen_id: ObjectId) {
             gen.regs.clear();
             gen.upvalues.clear();
             gen.raw_args.clear();
+            gen.suspended_upvalues.clear();
         }
     }
 }
@@ -294,6 +295,8 @@ fn async_from_sync_continuation(
                 on_fulfill: fulfill_val,
                 on_reject: reject_val,
                 target: Some(out),
+                cap_resolve: JsValue::UNDEFINED,
+                cap_reject: JsValue::UNDEFINED,
             },
         );
         Ok(out_val)

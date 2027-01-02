@@ -94,6 +94,13 @@ impl AtomId {
     pub const CELL_VALUE: Self = Self(85);
     pub const RETURN: Self = Self(86);
     pub const THROW: Self = Self(87);
+    pub const SPECIES: Self = Self(88);
+    // RegExp well-known symbol names
+    pub const MATCH: Self = Self(89);
+    pub const REPLACE: Self = Self(90);
+    pub const SEARCH: Self = Self(91);
+    pub const SPLIT: Self = Self(92);
+    pub const MATCH_ALL: Self = Self(93);
 }
 
 pub struct WellKnownAtoms;
@@ -188,6 +195,12 @@ impl WellKnownAtoms {
         (AtomId::CELL_VALUE, "\0cell"),
         (AtomId::RETURN, "return"),
         (AtomId::THROW, "throw"),
+        (AtomId::SPECIES, "species"),
+        (AtomId::MATCH, "match"),
+        (AtomId::REPLACE, "replace"),
+        (AtomId::SEARCH, "search"),
+        (AtomId::SPLIT, "split"),
+        (AtomId::MATCH_ALL, "matchAll"),
     ];
 }
 

@@ -81,6 +81,7 @@ pub struct GeneratorState {
     pub raw_args: Vec<JsValue>,
     pub requests: VecDeque<AsyncGeneratorRequest>,
     pub current_request: Option<ObjectId>,
+    pub suspended_upvalues: Vec<(usize, UpvalueId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +145,9 @@ pub struct SuspendedAsyncFrame {
     pub module_ns: Option<ObjectId>,
     pub generator_id: Option<ObjectId>,
     pub kind: SuspendedAsyncKind,
+    /// Open upvalues captured from this frame, stored as (register offset,
+    /// upvalue id) so they can be re-opened on resume.
+    pub suspended_upvalues: Vec<(usize, UpvalueId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -157,13 +161,13 @@ pub enum NativeKind {
     PromiseAllStep {
         results: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
+        resolve: JsValue,
         index: usize,
     },
     PromiseAllSettledStep {
         results: ArrayId,
         remaining: ObjectId,
-        target: ObjectId,
+        resolve: JsValue,
         index: usize,
         is_reject: bool,
     },
@@ -173,13 +177,12 @@ pub enum NativeKind {
         index: usize,
         reject: JsValue,
     },
-    PromiseFinally {
+    PromiseFinallyClosure {
         callback: JsValue,
-        target: ObjectId,
+        ctor: JsValue,
         is_reject: bool,
     },
-    PromiseFinallyPass {
-        target: ObjectId,
+    PromiseFinallyValue {
         value: JsValue,
         is_reject: bool,
     },
@@ -190,6 +193,9 @@ pub enum NativeKind {
     },
     ModuleImportFulfill {
         promise: ObjectId,
+    },
+    PromiseCapabilityExecutor {
+        holder: ObjectId,
     },
     ReturnCompletion {
         value: JsValue,
@@ -446,6 +452,7 @@ impl Heap {
             SymbolId::HAS_INSTANCE,
             SymbolId::IS_CONCAT_SPREADABLE,
             SymbolId::ASYNC_ITERATOR,
+            SymbolId::SPECIES,
         ]
         .into_iter()
         .zip([
@@ -455,6 +462,7 @@ impl Heap {
             AtomId::HAS_INSTANCE,
             AtomId::IS_CONCAT_SPREADABLE,
             AtomId::ASYNC_ITERATOR,
+            AtomId::SPECIES,
         ]) {
             let id = symbols.alloc(SymbolEntry {
                 description: Some(description),

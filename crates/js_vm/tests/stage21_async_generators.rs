@@ -519,7 +519,7 @@ fn for_await_sync_and_async_iterables_and_errors() {
             "arr=10",
             "str=ab",
             "sync=0,10,20|calls=4",
-            "async=100,101|calls=3",
+            "async=[object Promise],[object Promise]|calls=3",
             "fallback=7,8",
             "gen=s1,s2",
             "mapper=10,20",
@@ -637,7 +637,10 @@ fn module_top_level_for_await() {
         "expected TDZ ReferenceError before drain, got {before:?}"
     );
     rt.drain_microtasks(realm).expect("drain");
-    assert_eq!(eval_out(&mut rt, ns, "out"), "1,2,3,10,11");
+    assert_eq!(
+        eval_out(&mut rt, ns, "out"),
+        "1,2,3,[object Promise],[object Promise]"
+    );
     assert_eq!(eval_out(&mut rt, ns, "after"), "5");
 }
 

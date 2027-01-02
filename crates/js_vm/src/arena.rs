@@ -54,6 +54,12 @@ impl SymbolId {
     pub const HAS_INSTANCE: Self = Self(3);
     pub const IS_CONCAT_SPREADABLE: Self = Self(4);
     pub const ASYNC_ITERATOR: Self = Self(5);
+    pub const SPECIES: Self = Self(6);
+    pub const MATCH: Self = Self(7);
+    pub const REPLACE: Self = Self(8);
+    pub const SEARCH: Self = Self(9);
+    pub const SPLIT: Self = Self(10);
+    pub const MATCH_ALL: Self = Self(11);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

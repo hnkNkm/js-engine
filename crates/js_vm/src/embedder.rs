@@ -650,6 +650,9 @@ pub struct RealmData {
     /// properties that mirror its value.
     pub cell_exports: HashMap<ObjectId, Vec<(ObjectId, AtomId)>>,
     pub promise_rejection_tracker: JsValue,
+    /// Intrinsic `%Promise%` constructor for this realm (used as the default
+    /// constructor in `SpeciesConstructor` even if the global binding changes).
+    pub promise_ctor: JsValue,
     /// Set by `Runtime::destroy_realm`. Destroyed realms are skipped by GC
     /// root scanning and their slot can be reused by `Runtime::create_realm`.
     pub destroyed: bool,
@@ -662,6 +665,8 @@ pub enum MicrotaskJob {
         on_fulfill: JsValue,
         on_reject: JsValue,
         target: Option<ObjectId>,
+        cap_resolve: JsValue,
+        cap_reject: JsValue,
         settled_val: JsValue,
         is_reject: bool,
     },
