@@ -1149,15 +1149,21 @@ fn compile_pattern_regexp(
     arg: JsValue,
     flags: &str,
 ) -> Result<JsValue, VmError> {
-    let pattern = if arg.is_undefined() {
-        String::new()
+    let (pattern, source_units) = if arg.is_undefined() {
+        (String::new(), Vec::new())
     } else {
         let v = crate::builtins::regexp::to_string_value(rt, realm, arg)?;
         let units =
             js_string_utf16(rt, v).unwrap_or_else(|| rt.format_value(v).encode_utf16().collect());
-        crate::regexp::escape_lone_surrogates(&units)
+        (crate::regexp::escape_lone_surrogates(&units), units)
     };
-    let obj = crate::builtins::regexp::alloc_regexp(rt, realm, &pattern, flags)?;
+    let obj = crate::builtins::regexp::alloc_regexp_with_source(
+        rt,
+        realm,
+        &pattern,
+        flags,
+        &source_units,
+    )?;
     Ok(JsValue::from_object(obj))
 }
 

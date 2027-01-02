@@ -151,7 +151,30 @@ pub fn alloc_regexp(
     pattern: &str,
     flags: &str,
 ) -> Result<ObjectId, VmError> {
-    let compiled = CompiledRegExp::compile(pattern, flags).map_err(VmError::SyntaxError)?;
+    alloc_regexp_impl(rt, realm, pattern, flags, None)
+}
+
+pub fn alloc_regexp_with_source(
+    rt: &mut Runtime,
+    realm: RealmId,
+    pattern: &str,
+    flags: &str,
+    source_units: &[u16],
+) -> Result<ObjectId, VmError> {
+    alloc_regexp_impl(rt, realm, pattern, flags, Some(source_units))
+}
+
+fn alloc_regexp_impl(
+    rt: &mut Runtime,
+    realm: RealmId,
+    pattern: &str,
+    flags: &str,
+    source_units: Option<&[u16]>,
+) -> Result<ObjectId, VmError> {
+    let mut compiled = CompiledRegExp::compile(pattern, flags).map_err(VmError::SyntaxError)?;
+    if let Some(units) = source_units {
+        compiled.source_units = units.to_vec();
+    }
     let proto = rt.realms[realm.0 as usize].regexp_proto;
     rt.gc_safepoint()?;
     let obj = rt
@@ -163,12 +186,8 @@ pub fn alloc_regexp(
 
 fn write_regexp_properties(rt: &mut Runtime, obj_id: ObjectId, compiled: &CompiledRegExp) {
     let root = rt.push_root(JsValue::from_object(obj_id));
-    let source_text = if compiled.pattern.is_empty() {
-        "(?:)"
-    } else {
-        compiled.pattern.as_str()
-    };
-    let src_val = rt.alloc_string_value(source_text);
+    let source_units = crate::regexp::escape_regexp_source(&compiled.source_units);
+    let src_val = alloc_js_string_utf16(rt, &source_units);
     rt.push_root(src_val);
     let flags_val = rt.alloc_string_value(&compiled.flags);
     rt.push_root(flags_val);
@@ -332,22 +351,25 @@ fn to_regexp_string(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<St
     Ok(rt.format_value(prim))
 }
 
-fn to_regexp_pattern_string(
+fn to_regexp_pattern(
     rt: &mut Runtime,
     realm: RealmId,
     val: JsValue,
-) -> Result<String, VmError> {
+) -> Result<(String, Vec<u16>), VmError> {
     if val.is_undefined() {
-        return Ok(String::new());
+        return Ok((String::new(), Vec::new()));
     }
     let prim = if val.is_object() {
         rt.to_primitive(realm, val, "string")?
     } else {
         val
     };
-    let units =
-        js_string_utf16(rt, prim).unwrap_or_else(|| rt.format_value(prim).encode_utf16().collect());
-    Ok(crate::regexp::escape_lone_surrogates(&units))
+    let units = if prim.is_string() {
+        js_string_utf16(rt, prim).unwrap_or_default()
+    } else {
+        rt.format_value(prim).encode_utf16().collect()
+    };
+    Ok((crate::regexp::escape_lone_surrogates(&units), units))
 }
 
 fn regexp_source_and_flags(
@@ -355,18 +377,18 @@ fn regexp_source_and_flags(
     realm: RealmId,
     pattern_arg: JsValue,
     flags_arg: JsValue,
-) -> Result<(String, String), VmError> {
+) -> Result<(String, String, Vec<u16>), VmError> {
     if let Some((_, re)) = get_compiled_regexp(rt, pattern_arg) {
         let flags = if flags_arg.is_undefined() {
             re.flags
         } else {
             to_regexp_string(rt, realm, flags_arg)?
         };
-        return Ok((re.pattern, flags));
+        return Ok((re.pattern, flags, re.source_units));
     }
-    let pattern = to_regexp_pattern_string(rt, realm, pattern_arg)?;
+    let (pattern, source_units) = to_regexp_pattern(rt, realm, pattern_arg)?;
     let flags = to_regexp_string(rt, realm, flags_arg)?;
-    Ok((pattern, flags))
+    Ok((pattern, flags, source_units))
 }
 
 fn ctor_regexp(
@@ -377,8 +399,9 @@ fn ctor_regexp(
 ) -> Result<JsValue, VmError> {
     let pattern_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let flags_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let (pattern, flags) = regexp_source_and_flags(rt, realm, pattern_arg, flags_arg)?;
-    let obj = alloc_regexp(rt, realm, &pattern, &flags)?;
+    let (pattern, flags, source_units) =
+        regexp_source_and_flags(rt, realm, pattern_arg, flags_arg)?;
+    let obj = alloc_regexp_with_source(rt, realm, &pattern, &flags, &source_units)?;
     Ok(JsValue::from_object(obj))
 }
 
@@ -1409,8 +1432,10 @@ fn proto_compile(
     }
     let pattern_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let flags_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let (pattern, flags) = regexp_source_and_flags(rt, realm, pattern_arg, flags_arg)?;
-    let compiled = CompiledRegExp::compile(&pattern, &flags).map_err(VmError::SyntaxError)?;
+    let (pattern, flags, source_units) =
+        regexp_source_and_flags(rt, realm, pattern_arg, flags_arg)?;
+    let mut compiled = CompiledRegExp::compile(&pattern, &flags).map_err(VmError::SyntaxError)?;
+    compiled.source_units = source_units;
     let ex = rt.heap.objects.get(obj_id.0).exotic;
     if ex == ObjectRecord::NO_EXOTIC {
         return Err(VmError::TypeError(
@@ -1442,11 +1467,11 @@ fn proto_to_string(
             "RegExp.prototype.toString called on non-RegExp".into(),
         ));
     };
-    let source = if re.pattern.is_empty() {
-        "(?:)"
-    } else {
-        re.pattern.as_str()
-    };
-    let s = format!("/{}/{}", source, re.flags);
-    Ok(rt.alloc_string_value(&s))
+    let source_units = crate::regexp::escape_regexp_source(&re.source_units);
+    let mut out = Vec::with_capacity(source_units.len() + re.flags.len() + 2);
+    out.push(u16::from(b'/'));
+    out.extend_from_slice(&source_units);
+    out.push(u16::from(b'/'));
+    out.extend(re.flags.encode_utf16());
+    Ok(alloc_js_string_utf16(rt, &out))
 }

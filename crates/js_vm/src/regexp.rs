@@ -142,6 +142,7 @@ type BtMatchResult = Result<Option<(SaveSlots, usize)>, RegExpExecError>;
 #[derive(Clone, Debug)]
 pub struct CompiledRegExp {
     pub pattern: String,
+    pub source_units: Vec<u16>,
     pub flags: String,
     pub global: bool,
     pub ignore_case: bool,
@@ -251,6 +252,7 @@ impl CompiledRegExp {
         code.push(RegInst::Match);
         Ok(Self {
             pattern: pattern.to_string(),
+            source_units: pattern.encode_utf16().collect(),
             flags: canonical,
             global,
             ignore_case,
@@ -1083,6 +1085,7 @@ fn emit_node(node: &RegNode, code: &mut Vec<RegInst>, ctx: &EmitCtx) -> Result<(
             sub_code.push(RegInst::Match);
             let sub = CompiledRegExp {
                 pattern: String::new(),
+                source_units: Vec::new(),
                 flags: String::new(),
                 global: false,
                 ignore_case: ctx.ignore_case,
@@ -1209,6 +1212,53 @@ impl RegChar {
             RegChar::Surrogate(_) => 1,
         }
     }
+}
+
+/// Escapes a RegExp pattern for the `source` property / `toString`, matching
+/// `EscapeRegExpPattern`: empty patterns become `(?:)`, unescaped `/` is
+/// escaped, line terminators are escaped, and lone surrogates remain raw.
+pub(crate) fn escape_regexp_source(units: &[u16]) -> Vec<u16> {
+    if units.is_empty() {
+        return "(?:)".encode_utf16().collect();
+    }
+    let mut out = Vec::with_capacity(units.len());
+    let mut backslashes = 0usize;
+    for &unit in units {
+        match unit {
+            0x5C => {
+                out.push(unit);
+                backslashes += 1;
+            }
+            0x2F => {
+                if backslashes.is_multiple_of(2) {
+                    out.push(0x5C);
+                }
+                out.push(unit);
+                backslashes = 0;
+            }
+            0x0A => {
+                out.extend("\\n".encode_utf16());
+                backslashes = 0;
+            }
+            0x0D => {
+                out.extend("\\r".encode_utf16());
+                backslashes = 0;
+            }
+            0x2028 => {
+                out.extend("\\u2028".encode_utf16());
+                backslashes = 0;
+            }
+            0x2029 => {
+                out.extend("\\u2029".encode_utf16());
+                backslashes = 0;
+            }
+            _ => {
+                out.push(unit);
+                backslashes = 0;
+            }
+        }
+    }
+    out
 }
 
 /// Converts exact UTF-16 pattern units into a valid UTF-8 pattern source by

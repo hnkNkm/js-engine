@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use js_common::AtomId;
@@ -6,6 +7,7 @@ use crate::arena::RealmId;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
 use crate::shape::{PropKey, PropertyFlags};
+use crate::string::alloc_js_string_utf16;
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -1163,14 +1165,13 @@ fn proto_join(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if this.as_array().is_none() {
-        let root = rt.push_root(this);
-        let len = match array_like_len(rt, realm, this) {
-            Ok(v) => v,
-            Err(e) => {
-                rt.pop_roots(root);
-                return Err(e);
-            }
+    let root = rt.push_root(this);
+    let result = (|| -> Result<JsValue, VmError> {
+        let len = array_like_len(rt, realm, this)?;
+        let sep_units = match args.first().copied() {
+            None => vec![u16::from(b',')],
+            Some(v) if v.is_undefined() => vec![u16::from(b',')],
+            Some(v) => join_value_units(rt, realm, v)?,
         };
         let sep = match args.first().copied() {
             None => ",".to_string(),
@@ -1213,46 +1214,27 @@ fn proto_join(
                     rt.pop_roots(root);
                     return Err(e);
                 }
+                if (work & 1023) == 0 {
+                    rt.ensure_heap_bytes(out.len().saturating_mul(2).saturating_add(24))?;
+                }
             }
+            rt.ensure_heap_bytes(out.len().saturating_mul(2).saturating_add(24))?;
+            Ok(alloc_js_string_utf16(rt, &out))
+        })();
+        if let Some(key) = cycle_key {
+            JOIN_STACK.with(|stack| {
+                let mut stack = stack.borrow_mut();
+                if stack.last() == Some(&key) {
+                    stack.pop();
+                } else if let Some(pos) = stack.iter().rposition(|&k| k == key) {
+                    stack.remove(pos);
+                }
+            });
         }
-        if let Err(e) = rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24)) {
-            rt.pop_roots(root);
-            return Err(e);
-        }
-        let joined = parts.join(&sep);
-        let out = rt.alloc_string_value(&joined);
-        rt.pop_roots(root);
-        return Ok(out);
-    }
-    let id = require_array(this)?;
-    let sep = match args.first().copied() {
-        None => ",".to_string(),
-        Some(v) if v.is_undefined() => ",".to_string(),
-        Some(v) => rt.format_value(v),
-    };
-    let els = rt.heap.arrays.get(id.0).elements.clone();
-    let mut parts = Vec::with_capacity(els.len());
-    let mut work = 0usize;
-    let mut est_len = 0usize;
-    for el in els {
-        rt.work_step(&mut work)?;
-        let part = if el.is_nullish() {
-            String::new()
-        } else {
-            rt.format_value(el)
-        };
-        est_len = est_len.saturating_add(part.len()).saturating_add(sep.len());
-        if est_len > crate::vm::MAX_SINGLE_ALLOC_BYTES {
-            return Err(VmError::RangeError("Invalid string length".into()));
-        }
-        parts.push(part);
-        if (work & 1023) == 0 {
-            rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
-        }
-    }
-    rt.ensure_heap_bytes(est_len.saturating_mul(2).saturating_add(24))?;
-    let joined = parts.join(&sep);
-    Ok(rt.alloc_string_value(&joined))
+        inner
+    })();
+    rt.pop_roots(root);
+    result
 }
 
 fn proto_to_string(
