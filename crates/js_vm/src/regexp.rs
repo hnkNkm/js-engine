@@ -29,6 +29,10 @@ pub enum RegInst {
     WordBoundary {
         negated: bool,
     },
+    Lookahead {
+        sub: Box<CompiledRegExp>,
+        negated: bool,
+    },
     Split(usize, usize),
     Jmp(usize),
     Save(usize),
@@ -307,6 +311,12 @@ impl CompiledRegExp {
                     self.add_thread(list, pc + 1, saves, chars, idx, seen, gen);
                 }
             }
+            RegInst::Lookahead { sub, negated } => {
+                let matched = sub.match_at(chars, idx).is_some();
+                if matched != *negated {
+                    self.add_thread(list, pc + 1, saves, chars, idx, seen, gen);
+                }
+            }
             _ => {
                 list.push((pc, saves));
             }
@@ -507,12 +517,57 @@ impl RegCompiler {
             }
             '(' => {
                 self.pos += 1;
-                let non_capturing =
-                    self.peek() == Some('?') && self.chars.get(self.pos + 1) == Some(&':');
-                let group_idx = if non_capturing {
-                    self.pos += 2;
-                    None
-                } else {
+                if self.peek() == Some('?') {
+                    match self.chars.get(self.pos + 1).copied() {
+                        Some('=') | Some('!') => {
+                            let negated = self.chars.get(self.pos + 1).copied() == Some('!');
+                            self.pos += 2;
+                            let saved_group = self.next_group;
+                            self.next_group = 1;
+                            let inner = self.parse_alt()?;
+                            let sub_groups = self.next_group;
+                            self.next_group = saved_group;
+                            if self.peek() != Some(')') {
+                                return Err("unterminated '(' in regular expression".into());
+                            }
+                            self.pos += 1;
+                            let mut sub_code = Vec::new();
+                            sub_code.push(RegInst::Save(0));
+                            emit_node(&inner, &mut sub_code);
+                            sub_code.push(RegInst::Save(1));
+                            sub_code.push(RegInst::Match);
+                            let sub = CompiledRegExp {
+                                pattern: String::new(),
+                                flags: String::new(),
+                                global: false,
+                                ignore_case: self.ignore_case,
+                                multiline: false,
+                                dot_all: self.dot_all,
+                                sticky: true,
+                                num_groups: sub_groups,
+                                code: sub_code,
+                            };
+                            return Ok(RegNode::Inst(RegInst::Lookahead {
+                                sub: Box::new(sub),
+                                negated,
+                            }));
+                        }
+                        Some(':') => {
+                            self.pos += 2;
+                            let inner = self.parse_alt()?;
+                            if self.peek() != Some(')') {
+                                return Err("unterminated '(' in regular expression".into());
+                            }
+                            self.pos += 1;
+                            return Ok(RegNode::Group {
+                                group_idx: None,
+                                node: Box::new(inner),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                let group_idx = {
                     let g = self.next_group;
                     self.next_group += 1;
                     Some(g)
@@ -561,6 +616,14 @@ impl RegCompiler {
                     'n' => self.char_node('\n'),
                     'r' => self.char_node('\r'),
                     't' => self.char_node('\t'),
+                    'x' => {
+                        let ch = self.parse_hex_escape(2).unwrap_or('x');
+                        self.char_node(ch)
+                    }
+                    'u' => {
+                        let ch = self.parse_unicode_escape().unwrap_or('u');
+                        self.char_node(ch)
+                    }
                     other => self.char_node(other),
                 }
             }
@@ -647,10 +710,59 @@ impl RegCompiler {
                 'n' => Ok(Some('\n')),
                 'r' => Ok(Some('\r')),
                 't' => Ok(Some('\t')),
+                'x' => Ok(Some(self.parse_hex_escape(2).unwrap_or('x'))),
+                'u' => Ok(Some(self.parse_unicode_escape().unwrap_or('u'))),
                 other => Ok(Some(other)),
             }
         } else {
             Ok(Some(c))
+        }
+    }
+
+    fn parse_hex_escape(&mut self, digits: usize) -> Option<char> {
+        let saved = self.pos;
+        let mut val = 0u32;
+        for _ in 0..digits {
+            let c = self.peek()?;
+            let d = c.to_digit(16)?;
+            val = (val << 4) | d;
+            self.pos += 1;
+        }
+        char::from_u32(val).or_else(|| {
+            self.pos = saved;
+            None
+        })
+    }
+
+    fn parse_unicode_escape(&mut self) -> Option<char> {
+        if self.peek() == Some('{') {
+            let saved = self.pos;
+            self.pos += 1;
+            let mut val = 0u32;
+            let mut count = 0usize;
+            while let Some(c) = self.peek() {
+                if c == '}' {
+                    self.pos += 1;
+                    if count > 0 {
+                        if let Some(ch) = char::from_u32(val) {
+                            return Some(ch);
+                        }
+                    }
+                    self.pos = saved;
+                    return None;
+                }
+                let Some(d) = c.to_digit(16) else {
+                    self.pos = saved;
+                    return None;
+                };
+                val = val.saturating_mul(16).saturating_add(d);
+                count += 1;
+                self.pos += 1;
+            }
+            self.pos = saved;
+            None
+        } else {
+            self.parse_hex_escape(4)
         }
     }
 

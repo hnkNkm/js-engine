@@ -69,6 +69,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_object(buf_proto),
         PropertyFlags::NON_ENUM_CONST,
     );
+    define_method(rt, buf_backing, "isView", buf_is_view);
     rt.set_global(realm, AtomId::ARRAY_BUFFER, buf_ctor_val);
 
     // Shared TypedArray prototype methods
@@ -466,6 +467,26 @@ pub(crate) fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -
     obj
 }
 
+fn buf_is_view(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = args.first().copied().and_then(|v| v.as_object()) else {
+        return Ok(JsValue::FALSE);
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    if ex == ObjectRecord::NO_EXOTIC {
+        return Ok(JsValue::FALSE);
+    }
+    let is_view = matches!(
+        rt.heap.exotics.get(ex),
+        ExoticData::TypedArray(_) | ExoticData::DataView { .. }
+    );
+    Ok(JsValue::from_bool(is_view))
+}
+
 fn ctor_array_buffer(
     rt: &mut Runtime,
     realm: RealmId,
@@ -476,7 +497,17 @@ fn ctor_array_buffer(
     if !len.is_finite() || len < 0.0 {
         return Err(VmError::RangeError("invalid ArrayBuffer length".into()));
     }
-    let (obj, _) = alloc_buffer_obj(rt, realm, len as usize);
+    let byte_len = len as usize;
+    if let Some(byte_limit) = rt.heap.max_heap_bytes {
+        if rt.approx_heap_bytes().saturating_add(byte_len) >= byte_limit {
+            rt.collect_garbage();
+            if rt.approx_heap_bytes().saturating_add(byte_len) >= byte_limit {
+                return Err(VmError::OutOfMemory);
+            }
+        }
+    }
+    rt.gc_safepoint()?;
+    let (obj, _) = alloc_buffer_obj(rt, realm, byte_len);
     Ok(JsValue::from_object(obj))
 }
 
@@ -684,10 +715,38 @@ fn ta_set(
         .get(1)
         .map(|v| v.to_number_lossy().max(0.0) as usize)
         .unwrap_or(0);
-    if let Some(arr_id) = args.first().copied().and_then(|v| v.as_array()) {
+    let src = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if let Some(arr_id) = src.as_array() {
         let els = rt.heap.arrays.get(arr_id.0).elements.clone();
+        if offset.saturating_add(els.len()) > rec.length {
+            return Err(VmError::RangeError("offset is out of bounds".into()));
+        }
         for (i, el) in els.into_iter().enumerate() {
             write_ta_elem(rt, rec, offset + i, el);
+        }
+    } else if let Some(src_obj) = src.as_object() {
+        if let Some(src_rec) = get_typed_array(rt, src_obj) {
+            if offset.saturating_add(src_rec.length) > rec.length {
+                return Err(VmError::RangeError("offset is out of bounds".into()));
+            }
+            if src_rec.kind == rec.kind {
+                let es = rec.kind.elem_size();
+                let src_start = src_rec.byte_offset;
+                let src_end = src_start + src_rec.length * es;
+                let bytes = rt.heap.buffers.get(src_rec.buffer_id.0)[src_start..src_end].to_vec();
+                let dst_start = rec.byte_offset + offset * es;
+                let dst_end = dst_start + bytes.len();
+                rt.heap.buffers.get_mut(rec.buffer_id.0)[dst_start..dst_end]
+                    .copy_from_slice(&bytes);
+            } else {
+                let mut els = Vec::with_capacity(src_rec.length);
+                for i in 0..src_rec.length {
+                    els.push(read_ta_elem_mut(rt, src_rec, i));
+                }
+                for (i, el) in els.into_iter().enumerate() {
+                    write_ta_elem(rt, rec, offset + i, el);
+                }
+            }
         }
     }
     Ok(JsValue::UNDEFINED)

@@ -19,6 +19,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, str_proto, "at", proto_at);
     define_method(rt, str_proto, "slice", proto_slice);
     define_method(rt, str_proto, "substring", proto_substring);
+    define_method(rt, str_proto, "substr", proto_substr);
     define_method(rt, str_proto, "indexOf", proto_index_of);
     define_method(rt, str_proto, "lastIndexOf", proto_last_index_of);
     define_method(rt, str_proto, "includes", proto_includes);
@@ -351,6 +352,43 @@ fn proto_substring(
         std::mem::swap(&mut start, &mut end);
     }
     let out = String::from_utf16_lossy(&units[start..end]);
+    Ok(rt.alloc_string_value(&out))
+}
+
+fn proto_substr(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let s = rt.format_value(this);
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let len = units.len() as isize;
+    let mut start = args
+        .first()
+        .map(|v| v.to_number_lossy())
+        .map(|n| if n.is_nan() { 0 } else { n.trunc() as isize })
+        .unwrap_or(0);
+    if start < 0 {
+        start = (len + start).max(0);
+    } else if start > len {
+        start = len;
+    }
+    let count = match args.get(1) {
+        None => len - start,
+        Some(v) if v.is_undefined() => len - start,
+        Some(v) => {
+            let n = v.to_number_lossy();
+            if n.is_nan() || n <= 0.0 {
+                0
+            } else {
+                (n.trunc() as isize).min(len - start)
+            }
+        }
+    };
+    let s_idx = start as usize;
+    let e_idx = (start + count) as usize;
+    let out = String::from_utf16_lossy(&units[s_idx..e_idx]);
     Ok(rt.alloc_string_value(&out))
 }
 

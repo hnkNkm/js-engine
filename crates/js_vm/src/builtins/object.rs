@@ -63,6 +63,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         "getOwnPropertyDescriptor",
         object_get_own_property_descriptor,
     );
+    define_method(
+        rt,
+        backing,
+        "getOwnPropertyDescriptors",
+        object_get_own_property_descriptors,
+    );
     define_method(rt, backing, "getPrototypeOf", object_get_prototype_of);
     define_method(rt, backing, "setPrototypeOf", object_set_prototype_of);
     define_method(rt, backing, "freeze", object_freeze);
@@ -147,6 +153,7 @@ fn proto_to_string(
                 crate::heap::ExoticData::TypedArray(_) => "[object TypedArray]",
                 crate::heap::ExoticData::DataView { .. } => "[object DataView]",
                 crate::heap::ExoticData::Proxy { .. } => "[object Object]",
+                crate::heap::ExoticData::HtmlDda => "[object Object]",
             };
             return Ok(rt.alloc_string_value(label));
         }
@@ -232,7 +239,7 @@ fn proto_value_of(
 
 fn object_create(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -247,7 +254,16 @@ fn object_create(
     };
     rt.gc_safepoint()?;
     let obj = rt.heap.alloc_object(proto);
-    Ok(JsValue::from_object(obj))
+    let obj_val = JsValue::from_object(obj);
+    if let Some(&props) = args.get(1) {
+        if !props.is_undefined() {
+            let root = rt.push_root(obj_val);
+            let res = object_define_properties(rt, realm, JsValue::UNDEFINED, &[obj_val, props]);
+            rt.pop_roots(root);
+            res?;
+        }
+    }
+    Ok(obj_val)
 }
 
 fn object_keys(
@@ -390,6 +406,34 @@ fn object_entries(
     Ok(JsValue::from_array(rt.heap.alloc_array(entries)))
 }
 
+fn resolve_backing_object(rt: &Runtime, val: JsValue) -> Option<crate::arena::ObjectId> {
+    if let Some(obj) = val.as_object() {
+        Some(obj)
+    } else if let Some(fn_id) = val.as_function() {
+        rt.heap.functions.get(fn_id.0).backing_object
+    } else if let Some(nf_id) = val.as_native_fn() {
+        rt.heap.native_fns[nf_id.0 as usize].backing_object
+    } else if let Some(arr_id) = val.as_array() {
+        rt.heap.arrays.get(arr_id.0).props
+    } else {
+        None
+    }
+}
+
+fn ensure_backing_object(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+) -> Option<crate::arena::ObjectId> {
+    if let Some(obj) = rt.ensure_define_target(realm, val) {
+        Some(obj)
+    } else if let Some(arr_id) = val.as_array() {
+        Some(rt.heap.ensure_array_backing_object(arr_id))
+    } else {
+        None
+    }
+}
+
 fn object_assign(
     rt: &mut Runtime,
     realm: RealmId,
@@ -401,14 +445,14 @@ fn object_assign(
             "cannot convert undefined to object".into(),
         ));
     };
-    let Some(target) = target_val.as_object() else {
+    let Some(target) = ensure_backing_object(rt, realm, target_val) else {
         return Err(VmError::TypeError(
             "Object.assign target must be an object".into(),
         ));
     };
     let root_mark = rt.push_root(target_val);
     for &src_val in &args[1..] {
-        if let Some(src) = src_val.as_object() {
+        if let Some(src) = resolve_backing_object(rt, src_val) {
             let atoms = rt.heap.own_enumerable_atoms(src);
             for a in atoms {
                 if rt.atoms.get(a).starts_with('\0') {
@@ -425,12 +469,12 @@ fn object_assign(
 
 fn object_define_property(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(target) = target_val.as_object() else {
+    let Some(target) = ensure_backing_object(rt, realm, target_val) else {
         return Err(VmError::TypeError(
             "Object.defineProperty called on non-object".into(),
         ));
@@ -459,7 +503,17 @@ fn object_define_property(
         } else {
             Some(setter)
         };
-        rt.heap.define_accessor(target, key, g, s);
+        let mut flags = PropertyFlags::ACCESSOR;
+        let e = rt.heap.get_property(desc, AtomId::ENUMERABLE);
+        let c = rt.heap.get_property(desc, AtomId::CONFIGURABLE);
+        if rt.is_truthy(e) {
+            flags |= PropertyFlags::ENUMERABLE;
+        }
+        if rt.is_truthy(c) {
+            flags |= PropertyFlags::CONFIGURABLE;
+        }
+        rt.heap
+            .define_accessor_with_flags(target, key, g, s, PropertyFlags(flags));
         return Ok(target_val);
     }
 
@@ -489,19 +543,29 @@ fn object_get_own_property_descriptor(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(target) = target_val.as_object() else {
+    let Some(target) = resolve_backing_object(rt, target_val) else {
         return Ok(JsValue::UNDEFINED);
     };
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let key = rt.value_to_prop_key(key_val);
+    Ok(build_property_descriptor(rt, realm, target, key))
+}
+
+fn build_property_descriptor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    target: crate::arena::ObjectId,
+    key: PropKey,
+) -> JsValue {
     let shape = rt.heap.objects.get(target.0).shape;
     let Some(entry) = rt.heap.shapes.lookup_entry(shape, key) else {
-        return Ok(JsValue::UNDEFINED);
+        return JsValue::UNDEFINED;
     };
     let slots_id = rt.heap.objects.get(target.0).slots;
     let stored = rt.heap.prop_slots.get(slots_id.0).values[entry.offset as usize];
     let proto = rt.realms[realm.0 as usize].object_proto;
     let desc = rt.heap.alloc_object(Some(proto));
+    let root = rt.push_root(JsValue::from_object(desc));
     if entry.flags.is_accessor() {
         let pair = *rt.heap.accessors.get(stored.as_accessor().unwrap().0);
         let set_atom = rt.atoms.intern("set");
@@ -525,7 +589,48 @@ fn object_get_own_property_descriptor(
         AtomId::CONFIGURABLE,
         JsValue::from_bool(entry.flags.is_configurable()),
     );
-    Ok(JsValue::from_object(desc))
+    rt.pop_roots(root);
+    JsValue::from_object(desc)
+}
+
+fn object_get_own_property_descriptors(
+    rt: &mut Runtime,
+    realm: RealmId,
+    _this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if target_val.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    let proto = rt.realms[realm.0 as usize].object_proto;
+    let out = rt.heap.alloc_object(Some(proto));
+    let out_val = JsValue::from_object(out);
+    let root = rt.push_root(target_val);
+    rt.push_root(out_val);
+    if let Some(target) = resolve_backing_object(rt, target_val) {
+        let atoms = rt.heap.own_all_atoms(target);
+        for a in atoms {
+            if rt.atoms.get(a).starts_with('\0') {
+                continue;
+            }
+            let desc = build_property_descriptor(rt, realm, target, a.into());
+            if !desc.is_undefined() {
+                rt.heap.set_own_property_key(out, a.into(), desc);
+            }
+        }
+        let syms = rt.heap.own_symbol_keys(target);
+        for s in syms {
+            let desc = build_property_descriptor(rt, realm, target, s.into());
+            if !desc.is_undefined() {
+                rt.heap.set_own_property_key(out, s.into(), desc);
+            }
+        }
+    }
+    rt.pop_roots(root);
+    Ok(out_val)
 }
 
 fn object_get_prototype_of(
@@ -548,7 +653,40 @@ fn object_get_prototype_of(
             .map(JsValue::from_object)
             .unwrap_or(JsValue::NULL));
     }
-    if val.is_array() {
+    if val.is_function() || val.is_native_fn() {
+        let backing = if let Some(fid) = val.as_function() {
+            rt.heap.functions.get(fid.0).backing_object
+        } else if let Some(nf_id) = val.as_native_fn() {
+            rt.heap.native_fns[nf_id.0 as usize].backing_object
+        } else {
+            None
+        };
+        let obj_proto = rt.realms[realm.0 as usize].object_proto;
+        let fn_proto = rt.realms[realm.0 as usize].function_proto;
+        if let Some(b) = backing {
+            let shape = rt.heap.objects.get(b.0).shape;
+            if let Some(proto_obj) = rt.heap.shapes.get(shape).prototype {
+                if let Some(fn_val) = rt.find_fn_by_backing(proto_obj) {
+                    return Ok(fn_val);
+                }
+                if proto_obj != obj_proto {
+                    return Ok(JsValue::from_object(proto_obj));
+                }
+            }
+        }
+        return Ok(JsValue::from_object(fn_proto));
+    }
+    if let Some(arr_id) = val.as_array() {
+        if let Some(props) = rt.heap.arrays.get(arr_id.0).props {
+            let shape = rt.heap.objects.get(props.0).shape;
+            return Ok(rt
+                .heap
+                .shapes
+                .get(shape)
+                .prototype
+                .map(JsValue::from_object)
+                .unwrap_or(JsValue::NULL));
+        }
         return Ok(JsValue::from_object(
             rt.realms[realm.0 as usize].array_proto,
         ));
@@ -563,24 +701,30 @@ fn object_get_prototype_of(
 
 fn object_set_prototype_of(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let target_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let Some(target) = target_val.as_object() else {
+    let Some(target) = ensure_backing_object(rt, realm, target_val) else {
         return Err(VmError::TypeError(
             "Object.setPrototypeOf called on non-object".into(),
         ));
     };
     let proto_val = args.get(1).copied().unwrap_or(JsValue::NULL);
-    if !proto_val.is_null() && !proto_val.is_object() {
+    let new_proto = if proto_val.is_null() {
+        None
+    } else if let Some(p) = proto_val.as_object() {
+        Some(p)
+    } else if let Some(p) = ensure_backing_object(rt, realm, proto_val) {
+        Some(p)
+    } else {
         return Err(VmError::TypeError(
             "prototype must be an object or null".into(),
         ));
-    }
+    };
     if crate::builtins::proxy_reflect::get_proxy(rt, target).is_some() {
-        let ok = crate::builtins::proxy_reflect::proxy_set_proto(rt, _realm, target, proto_val)?;
+        let ok = crate::builtins::proxy_reflect::proxy_set_proto(rt, realm, target, proto_val)?;
         if !ok {
             return Err(VmError::TypeError(
                 "setPrototypeOf trap returned false".into(),
@@ -588,7 +732,7 @@ fn object_set_prototype_of(
         }
         return Ok(target_val);
     }
-    rt.heap.set_object_prototype(target, proto_val.as_object());
+    rt.heap.set_object_prototype(target, new_proto);
     Ok(target_val)
 }
 
@@ -659,7 +803,7 @@ fn object_has_own(
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let key_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let key: PropKey = rt.value_to_prop_key(key_val);
-    if let Some(obj) = target.as_object() {
+    if let Some(obj) = resolve_backing_object(rt, target) {
         let shape = rt.heap.objects.get(obj.0).shape;
         return Ok(JsValue::from_bool(
             rt.heap.shapes.lookup_entry(shape, key).is_some(),

@@ -171,7 +171,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
                     "  {pc:04}  {:<18} r{}, uv[{}]",
                     op.name(),
                     inst.a(),
-                    inst.b()
+                    inst.bx()
                 );
             }
             OpCode::GetProp | OpCode::SetProp => {

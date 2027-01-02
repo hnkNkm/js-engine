@@ -55,6 +55,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         JsValue::from_symbol(SymbolId::IS_CONCAT_SPREADABLE),
         PropertyFlags::NON_ENUM_CONST,
     );
+    rt.heap.set_own_property_with_flags(
+        backing,
+        AtomId::ASYNC_ITERATOR.into(),
+        JsValue::from_symbol(SymbolId::ASYNC_ITERATOR),
+        PropertyFlags::NON_ENUM_CONST,
+    );
     define_method(rt, backing, "for", static_for);
     define_method(rt, backing, "keyFor", static_key_for);
 

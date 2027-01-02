@@ -124,7 +124,7 @@ pub fn proxy_get(
         let key_val = prop_key_to_value(rt, key);
         rt.call_value(realm, trap, handler, &[target, key_val, receiver])
     } else {
-        forward_get(rt, realm, target, key)
+        forward_get(rt, realm, target, key, receiver)
     };
     rt.pop_roots(root);
     res
@@ -167,10 +167,8 @@ pub fn proxy_has(
         let key_val = prop_key_to_value(rt, key);
         let out = rt.call_value(realm, trap, handler, &[target, key_val])?;
         Ok(rt.is_truthy(out))
-    } else if let Some(t_id) = target.as_object() {
-        Ok(rt.heap.has_property(t_id, key))
     } else {
-        Ok(false)
+        Ok(has_target_property(rt, realm, target, key))
     };
     rt.pop_roots(root);
     res
@@ -313,36 +311,69 @@ pub fn proxy_set_proto(
     Ok(false)
 }
 
+fn has_target_property(rt: &Runtime, realm: RealmId, target: JsValue, key: PropKey) -> bool {
+    if let Some(obj_id) = target.as_object() {
+        rt.heap.has_property(obj_id, key)
+    } else if let Some(arr_id) = target.as_array() {
+        let own_prop_hit = if let Some(p) = rt.heap.arrays.get(arr_id.0).props {
+            rt.heap.has_property(p, key)
+        } else {
+            false
+        };
+        if own_prop_hit {
+            true
+        } else if let PropKey::Atom(atom) = key {
+            if atom == AtomId::LENGTH {
+                true
+            } else if let Ok(idx) = rt.atoms.get(atom).parse::<usize>() {
+                idx < rt.heap.arrays.get(arr_id.0).elements.len()
+            } else {
+                rt.heap
+                    .has_property(rt.realms[realm.0 as usize].array_proto, key)
+            }
+        } else {
+            rt.heap
+                .has_property(rt.realms[realm.0 as usize].array_proto, key)
+        }
+    } else {
+        false
+    }
+}
+
 fn forward_get(
     rt: &mut Runtime,
     realm: RealmId,
     target: JsValue,
     key: PropKey,
+    receiver: JsValue,
 ) -> Result<JsValue, VmError> {
     if let Some(obj_id) = target.as_object() {
-        rt.get_object_prop_with_getter(realm, obj_id, key)
+        rt.get_object_prop_with_receiver(realm, obj_id, receiver, key)
     } else if let Some(arr_id) = target.as_array() {
         if key == PropKey::Atom(AtomId::LENGTH) {
-            Ok(JsValue::from_int32(
+            return Ok(JsValue::from_int32(
                 rt.heap.arrays.get(arr_id.0).elements.len() as i32,
-            ))
-        } else if let PropKey::Atom(atom) = key {
+            ));
+        }
+        if let PropKey::Atom(atom) = key {
             if let Ok(idx) = rt.atoms.get(atom).parse::<usize>() {
-                Ok(rt
+                return Ok(rt
                     .heap
                     .arrays
                     .get(arr_id.0)
                     .elements
                     .get(idx)
                     .copied()
-                    .unwrap_or(JsValue::UNDEFINED))
-            } else {
-                let ap = rt.realms[realm.0 as usize].array_proto;
-                rt.get_object_prop_with_getter(realm, ap, key)
+                    .unwrap_or(JsValue::UNDEFINED));
             }
-        } else {
-            Ok(JsValue::UNDEFINED)
         }
+        if let Some(props) = rt.heap.arrays.get(arr_id.0).props {
+            if rt.heap.has_property(props, key) {
+                return rt.get_object_prop_with_receiver(realm, props, receiver, key);
+            }
+        }
+        let ap = rt.realms[realm.0 as usize].array_proto;
+        rt.get_object_prop_with_receiver(realm, ap, receiver, key)
     } else {
         Ok(JsValue::UNDEFINED)
     }
@@ -543,7 +574,7 @@ fn reflect_get(
             return proxy_get(rt, realm, obj_id, key, receiver);
         }
     }
-    forward_get(rt, realm, target, key)
+    forward_get(rt, realm, target, key, receiver)
 }
 
 fn reflect_set(
@@ -580,9 +611,10 @@ fn reflect_has(
         if get_proxy(rt, obj_id).is_some() {
             return Ok(JsValue::from_bool(proxy_has(rt, realm, obj_id, key)?));
         }
-        return Ok(JsValue::from_bool(rt.heap.has_property(obj_id, key)));
     }
-    Ok(JsValue::FALSE)
+    Ok(JsValue::from_bool(has_target_property(
+        rt, realm, target, key,
+    )))
 }
 
 fn reflect_delete_property(

@@ -13,7 +13,7 @@ pub enum Constant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpvalueDesc {
     pub is_local: bool,
-    pub index: u8,
+    pub index: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,14 +22,14 @@ pub struct ExceptionHandler {
     pub try_end: u32,
     pub handler_pc: u32,
     pub exception_reg: u8,
-    pub scope_close_reg: u8,
+    pub scope_close_reg: u16,
 }
 
 #[derive(Clone, Debug)]
 pub struct FunctionProto {
     pub name: Option<AtomId>,
     pub param_count: u8,
-    pub max_regs: u8,
+    pub max_regs: u16,
     pub ic_count: u16,
     pub is_async: bool,
     pub is_generator: bool,

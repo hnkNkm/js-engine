@@ -53,6 +53,7 @@ impl SymbolId {
     pub const TO_PRIMITIVE: Self = Self(2);
     pub const HAS_INSTANCE: Self = Self(3);
     pub const IS_CONCAT_SPREADABLE: Self = Self(4);
+    pub const ASYNC_ITERATOR: Self = Self(5);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

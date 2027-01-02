@@ -36,6 +36,7 @@ use crate::string::JsHeapString;
 use crate::value::JsValue;
 
 const DEFAULT_MAX_FUEL: u64 = 10_000_000;
+const DEFAULT_MAX_CALL_STACK_DEPTH: usize = 1024;
 
 #[derive(Clone, Debug)]
 struct CallFrame {
@@ -47,12 +48,14 @@ struct CallFrame {
     max_regs: usize,
     ret_reg: usize,
     this_val: JsValue,
+    new_target: JsValue,
     upvalues: Vec<UpvalueId>,
     raw_args: Vec<JsValue>,
     async_promise: Option<ObjectId>,
     active_generator: Option<ObjectId>,
     is_top: bool,
     is_construct: bool,
+    is_super_construct: bool,
 }
 
 #[derive(Debug, Default)]
@@ -71,15 +74,18 @@ pub struct Runtime {
     pub microtasks: MicrotaskQueue,
     pub interrupt: InterruptHandle,
     pub max_fuel: u64,
+    pub max_call_stack_depth: usize,
     pub last_disasm: Option<String>,
     regs: Vec<JsValue>,
     frames: Vec<CallFrame>,
     open_upvalues: Vec<(usize, UpvalueId)>,
     pub(crate) roots: Vec<JsValue>,
-    module_stack: Vec<(String, ObjectId)>,
+    module_stack: Vec<(String, ObjectId, ObjectId)>,
     gc_phase: GcPhase,
     fuel: u64,
+    interrupt_poll_counter: u32,
     rng_state: u64,
+    in_rejection_tracker: bool,
 }
 
 impl Default for Runtime {
@@ -98,6 +104,7 @@ impl Runtime {
             microtasks: MicrotaskQueue::new(),
             interrupt: InterruptHandle::new(),
             max_fuel: DEFAULT_MAX_FUEL,
+            max_call_stack_depth: DEFAULT_MAX_CALL_STACK_DEPTH,
             last_disasm: None,
             regs: Vec::with_capacity(256),
             frames: Vec::with_capacity(32),
@@ -106,7 +113,9 @@ impl Runtime {
             module_stack: Vec::new(),
             gc_phase: GcPhase::Idle,
             fuel: DEFAULT_MAX_FUEL,
+            interrupt_poll_counter: 0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            in_rejection_tracker: false,
         };
         let _default_realm = rt.create_realm();
         rt
@@ -176,6 +185,7 @@ impl Runtime {
             global_object,
             global_lexicals: HashMap::new(),
             module_cache: HashMap::new(),
+            promise_rejection_tracker: JsValue::UNDEFINED,
         });
         install_default_builtins(self, id);
         id
@@ -201,6 +211,83 @@ impl Runtime {
 
     pub fn set_max_heap_objects(&mut self, limit: Option<usize>) {
         self.heap.max_heap_objects = limit;
+    }
+
+    pub fn set_max_heap_bytes(&mut self, limit: Option<usize>) {
+        self.heap.max_heap_bytes = limit;
+    }
+
+    pub fn set_max_call_stack_depth(&mut self, depth: usize) {
+        self.max_call_stack_depth = depth;
+    }
+
+    pub fn set_promise_rejection_tracker(&mut self, realm: RealmId, callback: JsValue) {
+        self.realms[realm.0 as usize].promise_rejection_tracker = callback;
+    }
+
+    pub(crate) fn notify_promise_rejection(
+        &mut self,
+        promise: ObjectId,
+        reason: JsValue,
+        handled: bool,
+    ) {
+        if self.in_rejection_tracker {
+            return;
+        }
+        let realm = self.default_realm();
+        let tracker = self.realms[realm.0 as usize].promise_rejection_tracker;
+        if !tracker.is_function() && !tracker.is_native_fn() {
+            return;
+        }
+        self.in_rejection_tracker = true;
+        let root = self.push_root(JsValue::from_object(promise));
+        self.push_root(reason);
+        let _ = self.call_value(
+            realm,
+            tracker,
+            JsValue::UNDEFINED,
+            &[
+                JsValue::from_object(promise),
+                reason,
+                JsValue::from_bool(handled),
+            ],
+        );
+        self.pop_roots(root);
+        self.in_rejection_tracker = false;
+    }
+
+    pub fn approx_heap_bytes(&self) -> usize {
+        let mut total = 0usize;
+        total = total.saturating_add(self.heap.objects.live_count().saturating_mul(64));
+        total = total.saturating_add(self.heap.prop_slots.live_count().saturating_mul(96));
+        total = total.saturating_add(self.heap.accessors.live_count().saturating_mul(32));
+        total = total.saturating_add(self.heap.exotics.live_count().saturating_mul(64));
+        total = total.saturating_add(self.heap.functions.live_count().saturating_mul(80));
+        total = total.saturating_add(self.heap.upvalues.live_count().saturating_mul(24));
+        total = total.saturating_add(self.heap.bigints.live_count().saturating_mul(48));
+        total = total.saturating_add(self.heap.host_objects.live_count().saturating_mul(64));
+        total = total.saturating_add(self.heap.async_frames.live_count().saturating_mul(256));
+        for id in self.heap.buffers.iter_live_ids() {
+            total = total.saturating_add(self.heap.buffers.get(id).len());
+        }
+        for id in self.heap.arrays.iter_live_ids() {
+            total = total.saturating_add(
+                self.heap
+                    .arrays
+                    .get(id)
+                    .elements
+                    .len()
+                    .saturating_mul(std::mem::size_of::<JsValue>())
+                    .saturating_add(32),
+            );
+        }
+        for id in self.heap.strings.iter_live_ids() {
+            let s = self.heap.strings.get(id);
+            total = total.saturating_add(s.len_utf16().saturating_mul(2).saturating_add(24));
+        }
+        total = total.saturating_add(self.heap.protos.len().saturating_mul(128));
+        total = total.saturating_add(self.heap.shapes.shape_count().saturating_mul(64));
+        total
     }
 
     pub fn set_max_fuel(&mut self, max_fuel: u64) {
@@ -233,6 +320,155 @@ impl Runtime {
         } else {
             value
         }
+    }
+
+    pub fn delete_global_str(&mut self, realm: RealmId, name: &str) -> bool {
+        let atom = self.atoms.intern(name);
+        let global_obj = self.realms[realm.0 as usize].global_object;
+        self.heap.delete_own_property(global_obj, atom.into())
+    }
+
+    pub fn format_stack_trace(&self, kind_name: &str, message: &str) -> String {
+        let mut out = if message.is_empty() {
+            kind_name.to_string()
+        } else {
+            format!("{kind_name}: {message}")
+        };
+        for frame in self.frames.iter().rev() {
+            let fn_name = self.heap.protos[frame.proto_id as usize]
+                .name
+                .map(|a| self.atoms.get(a))
+                .unwrap_or("<anonymous>");
+            out.push_str("\n    at ");
+            out.push_str(fn_name);
+        }
+        if self.frames.is_empty() {
+            out.push_str("\n    at <script>");
+        }
+        out
+    }
+
+    pub fn has_pending_microtasks(&self) -> bool {
+        !self.microtasks.is_empty()
+    }
+
+    pub fn alloc_array_buffer(&mut self, realm: RealmId, bytes: Vec<u8>) -> JsValue {
+        let _ = self.gc_safepoint();
+        let buf_len = bytes.len();
+        let buf_id = self.heap.alloc_buffer(bytes);
+        let proto = self.realms[realm.0 as usize].array_buffer_proto;
+        let obj = self
+            .heap
+            .alloc_object_with_exotic(Some(proto), ExoticData::ArrayBuffer(buf_id));
+        self.heap.set_own_property_with_flags(
+            obj,
+            AtomId::BYTE_LENGTH.into(),
+            JsValue::from_int32(buf_len as i32),
+            PropertyFlags::NON_ENUM_CONST,
+        );
+        JsValue::from_object(obj)
+    }
+
+    pub fn read_buffer_bytes(&self, val: JsValue) -> Option<Vec<u8>> {
+        let obj_id = val.as_object()?;
+        let ex = self.heap.objects.get(obj_id.0).exotic;
+        if ex == ObjectRecord::NO_EXOTIC {
+            return None;
+        }
+        match self.heap.exotics.get(ex) {
+            ExoticData::ArrayBuffer(bid) => Some(self.heap.buffers.get(bid.0).clone()),
+            ExoticData::TypedArray(rec) => {
+                let buf = self.heap.buffers.get(rec.buffer_id.0);
+                let byte_len = rec.length.saturating_mul(rec.kind.elem_size());
+                let end = rec.byte_offset.saturating_add(byte_len).min(buf.len());
+                let start = rec.byte_offset.min(end);
+                Some(buf[start..end].to_vec())
+            }
+            ExoticData::DataView {
+                buffer_id,
+                byte_offset,
+                byte_length,
+                ..
+            } => {
+                let buf = self.heap.buffers.get(buffer_id.0);
+                let end = byte_offset.saturating_add(*byte_length).min(buf.len());
+                let start = (*byte_offset).min(end);
+                Some(buf[start..end].to_vec())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn with_array_buffer_bytes_mut(&mut self, val: JsValue, f: impl FnOnce(&mut [u8])) -> bool {
+        let Some(obj_id) = val.as_object() else {
+            return false;
+        };
+        let ex = self.heap.objects.get(obj_id.0).exotic;
+        if ex == ObjectRecord::NO_EXOTIC {
+            return false;
+        }
+        let (bid, offset, len) = match self.heap.exotics.get(ex) {
+            ExoticData::ArrayBuffer(bid) => (*bid, 0usize, None),
+            ExoticData::TypedArray(rec) => (
+                rec.buffer_id,
+                rec.byte_offset,
+                Some(rec.length.saturating_mul(rec.kind.elem_size())),
+            ),
+            ExoticData::DataView {
+                buffer_id,
+                byte_offset,
+                byte_length,
+                ..
+            } => (*buffer_id, *byte_offset, Some(*byte_length)),
+            _ => return false,
+        };
+        let buf = self.heap.buffers.get_mut(bid.0);
+        let start = offset.min(buf.len());
+        let end = match len {
+            Some(l) => offset.saturating_add(l).min(buf.len()),
+            None => buf.len(),
+        };
+        f(&mut buf[start..end]);
+        true
+    }
+
+    pub fn alloc_array(&mut self, elements: Vec<JsValue>) -> JsValue {
+        let _ = self.gc_safepoint();
+        JsValue::from_array(self.heap.alloc_array(elements))
+    }
+
+    pub fn alloc_object(&mut self, realm: RealmId) -> ObjectId {
+        let _ = self.gc_safepoint();
+        let proto = self.realms[realm.0 as usize].object_proto;
+        self.heap.alloc_object(Some(proto))
+    }
+
+    pub fn get_object_prop_str(
+        &mut self,
+        realm: RealmId,
+        obj: ObjectId,
+        key: &str,
+    ) -> Result<JsValue, VmError> {
+        let atom = self.atoms.intern(key);
+        self.get_object_prop_with_getter(realm, obj, atom.into())
+    }
+
+    pub fn set_object_prop_str(&mut self, _realm: RealmId, obj: ObjectId, key: &str, val: JsValue) {
+        let atom = self.atoms.intern(key);
+        self.heap.set_own_property(obj, atom, val);
+    }
+
+    pub fn read_string_value(&self, val: JsValue) -> Option<String> {
+        if val.is_string() {
+            Some(self.format_value(val))
+        } else {
+            None
+        }
+    }
+
+    pub fn read_array_values(&self, val: JsValue) -> Option<Vec<JsValue>> {
+        let arr_id = val.as_array()?;
+        Some(self.heap.arrays.get(arr_id.0).elements.clone())
     }
 
     pub fn push_root(&mut self, value: JsValue) -> usize {
@@ -602,12 +838,14 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val: snap.this_val,
+            new_target: JsValue::UNDEFINED,
             upvalues: snap.upvalues,
             raw_args: snap.raw_args,
             async_promise: None,
             active_generator: Some(gen_id),
             is_top: true,
             is_construct: false,
+            is_super_construct: false,
         });
 
         let root_mark = self.push_root(JsValue::from_object(gen_id));
@@ -680,12 +918,14 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val: snap.this_val,
+            new_target: JsValue::UNDEFINED,
             upvalues: snap.upvalues,
             raw_args: Vec::new(),
             async_promise: Some(snap.promise),
             active_generator: None,
             is_top: true,
             is_construct: false,
+            is_super_construct: false,
         });
         if is_reject {
             if let Err(err) =
@@ -762,6 +1002,25 @@ impl Runtime {
         Ok(chunk)
     }
 
+    pub fn mark_html_dda(&mut self, obj_id: ObjectId) -> bool {
+        let ex = self.heap.objects.get(obj_id.0).exotic;
+        if ex != ObjectRecord::NO_EXOTIC {
+            return false;
+        }
+        let ex_id = self.heap.exotics.alloc(ExoticData::HtmlDda);
+        self.heap.objects.get_mut(obj_id.0).exotic = ex_id;
+        true
+    }
+
+    #[inline]
+    pub fn is_html_dda(&self, val: JsValue) -> bool {
+        let Some(obj_id) = val.as_object() else {
+            return false;
+        };
+        let ex = self.heap.objects.get(obj_id.0).exotic;
+        ex != ObjectRecord::NO_EXOTIC && matches!(self.heap.exotics.get(ex), ExoticData::HtmlDda)
+    }
+
     pub fn eval_module(
         &mut self,
         realm: RealmId,
@@ -773,15 +1032,22 @@ impl Runtime {
         let (canonical_id, source) = if let Some(s) = source_override {
             (specifier.to_string(), s.to_string())
         } else {
+            if let Some(resolved) = self.hooks.resolve_module(referrer, specifier) {
+                if let Some(&cached) = self.realms[realm.0 as usize].module_cache.get(&resolved) {
+                    return Ok(cached);
+                }
+            }
             self.hooks
                 .load_module(referrer, specifier)
                 .map_err(VmError::RuntimeError)?
         };
-        if let Some(&cached) = self.realms[realm.0 as usize]
-            .module_cache
-            .get(&canonical_id)
-        {
-            return Ok(cached);
+        if source_override.is_none() {
+            if let Some(&cached) = self.realms[realm.0 as usize]
+                .module_cache
+                .get(&canonical_id)
+            {
+                return Ok(cached);
+            }
         }
         let object_proto = self.realms[realm.0 as usize].object_proto;
         let exports_obj = self.heap.alloc_object(Some(object_proto));
@@ -800,7 +1066,25 @@ impl Runtime {
             }
         };
 
-        self.module_stack.push((canonical_id.clone(), exports_obj));
+        let import_meta_obj = self.heap.alloc_object(Some(object_proto));
+        let meta_root = self.push_root(JsValue::from_object(import_meta_obj));
+        let url_val = self.alloc_string_value(&canonical_id);
+        self.push_root(url_val);
+        self.heap
+            .set_own_property(import_meta_obj, self.atoms.intern("url"), url_val);
+        let resolve_atom = self.atoms.intern("resolve");
+        let resolve_fn = self
+            .heap
+            .register_native_fn(resolve_atom, native_import_meta_resolve);
+        self.heap.set_own_property(
+            import_meta_obj,
+            resolve_atom,
+            JsValue::from_native_fn(resolve_fn),
+        );
+        self.pop_roots(meta_root);
+
+        self.module_stack
+            .push((canonical_id.clone(), exports_obj, import_meta_obj));
         let res = self.execute_chunk(realm, chunk);
         self.module_stack.pop();
 
@@ -851,6 +1135,12 @@ impl Runtime {
         let reg_base = self.regs.len();
         self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
 
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+
         let global_this = JsValue::from_object(self.realms[realm.0 as usize].global_object);
         self.frames.push(CallFrame {
             proto_id: entry_proto_id,
@@ -861,12 +1151,14 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val: global_this,
+            new_target: JsValue::UNDEFINED,
             upvalues: Vec::new(),
             raw_args: Vec::new(),
             async_promise: None,
             active_generator: None,
             is_top: true,
             is_construct: false,
+            is_super_construct: false,
         });
 
         let result = self.run_loop(self.frames.len() - 1);
@@ -991,6 +1283,12 @@ impl Runtime {
             None
         };
 
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+
         let reg_base = self.regs.len();
         self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
         let copy_count = param_count.min(args.len()).min(max_regs);
@@ -1006,12 +1304,14 @@ impl Runtime {
             max_regs,
             ret_reg: 0,
             this_val,
+            new_target: JsValue::UNDEFINED,
             upvalues,
             raw_args: args.to_vec(),
             async_promise,
             active_generator: None,
             is_top: true,
             is_construct: false,
+            is_super_construct: false,
         });
         let res = self.run_loop(target_depth);
         if let Some(p) = async_promise {
@@ -1216,6 +1516,14 @@ impl Runtime {
                 }
             }
         }
+        if let Some(byte_limit) = self.heap.max_heap_bytes {
+            if self.approx_heap_bytes() >= byte_limit {
+                self.collect_garbage();
+                if self.approx_heap_bytes() >= byte_limit {
+                    return Err(VmError::OutOfMemory);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1295,6 +1603,7 @@ impl Runtime {
             }
             tracer.mark_value(frame.func_val);
             tracer.mark_value(frame.this_val);
+            tracer.mark_value(frame.new_target);
             for &uv in &frame.upvalues {
                 tracer.mark_upvalue(uv);
             }
@@ -1317,8 +1626,9 @@ impl Runtime {
             tracer.mark_value(val);
         }
 
-        for &(_, exports_obj) in &self.module_stack {
+        for &(_, exports_obj, meta_obj) in &self.module_stack {
             tracer.mark_object(exports_obj);
+            tracer.mark_object(meta_obj);
         }
 
         for realm in &self.realms {
@@ -1354,6 +1664,7 @@ impl Runtime {
             for binding in realm.global_lexicals.values() {
                 tracer.mark_value(binding.value);
             }
+            tracer.mark_value(realm.promise_rejection_tracker);
             for &mod_obj in realm.module_cache.values() {
                 tracer.mark_object(mod_obj);
             }
@@ -1627,6 +1938,7 @@ impl Runtime {
                         tracer.mark_object(*buffer_obj);
                         tracer.mark_buffer(*buffer_id);
                     }
+                    ExoticData::HtmlDda => {}
                 }
             }
             GcNode::AsyncFrame(id) => {
@@ -1959,10 +2271,19 @@ impl Runtime {
 
     #[inline]
     fn tick_fuel(&mut self) -> Result<(), VmError> {
-        if self.fuel == 0 || self.interrupt.is_interrupted() {
+        if self.max_fuel > 0 {
+            if self.fuel == 0 {
+                return Err(VmError::Interrupted);
+            }
+            self.fuel -= 1;
+        }
+        if self.interrupt.is_interrupted() {
             return Err(VmError::Interrupted);
         }
-        self.fuel -= 1;
+        self.interrupt_poll_counter = self.interrupt_poll_counter.wrapping_add(1);
+        if (self.interrupt_poll_counter & 1023) == 0 && self.hooks.check_interrupt() {
+            return Err(VmError::Interrupted);
+        }
         Ok(())
     }
 
@@ -1994,8 +2315,8 @@ impl Runtime {
             let matched = self.heap.protos[proto_id as usize]
                 .exception_handlers
                 .iter()
-                .rev()
-                .find(|eh| cur_pc >= eh.try_start && cur_pc < eh.try_end)
+                .filter(|eh| cur_pc >= eh.try_start && cur_pc < eh.try_end)
+                .min_by_key(|eh| eh.try_end.saturating_sub(eh.try_start))
                 .copied();
             if let Some(eh) = matched {
                 let reg_base = self.frames[frame_idx].reg_base;
@@ -2089,14 +2410,25 @@ impl Runtime {
         } else {
             this_val
         };
-        let (new_max_regs, param_count, is_async, is_generator) = {
+        let (new_max_regs, param_count, is_async, is_generator, is_arrow) = {
             let p = &self.heap.protos[new_proto_id as usize];
             (
                 p.max_regs as usize,
                 p.param_count as usize,
                 p.is_async,
                 p.is_generator,
+                p.is_arrow,
             )
+        };
+        let new_target = if is_construct {
+            callee
+        } else if is_arrow {
+            self.frames
+                .last()
+                .map(|f| f.new_target)
+                .unwrap_or(JsValue::UNDEFINED)
+        } else {
+            JsValue::UNDEFINED
         };
         if is_generator {
             let mut regs = vec![JsValue::UNDEFINED; new_max_regs];
@@ -2125,6 +2457,12 @@ impl Runtime {
         } else {
             None
         };
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+
         let new_base = self.regs.len();
         self.regs
             .resize(new_base + new_max_regs, JsValue::UNDEFINED);
@@ -2139,12 +2477,14 @@ impl Runtime {
             max_regs: new_max_regs,
             ret_reg: ret_abs_reg,
             this_val: actual_this,
+            new_target,
             upvalues: new_upvalues,
             raw_args: args,
             async_promise,
             active_generator: None,
             is_top: false,
             is_construct,
+            is_super_construct: false,
         });
         Ok(None)
     }
@@ -2214,6 +2554,39 @@ impl Runtime {
                 OpCode::LoadThis => {
                     self.regs[reg_base + a] = self.frames[frame_idx].this_val;
                 }
+                OpCode::LoadNewTarget => {
+                    self.regs[reg_base + a] = self.frames[frame_idx].new_target;
+                }
+                OpCode::LoadImportMeta => {
+                    self.regs[reg_base + a] = self
+                        .module_stack
+                        .last()
+                        .map(|&(_, _, meta)| JsValue::from_object(meta))
+                        .unwrap_or(JsValue::UNDEFINED);
+                }
+                OpCode::GetLocalWide => {
+                    let slot = inst.bx() as usize;
+                    self.regs[reg_base + a] = self.regs[reg_base + slot];
+                }
+                OpCode::SetLocalWide => {
+                    let slot = inst.bx() as usize;
+                    self.regs[reg_base + slot] = self.regs[reg_base + a];
+                }
+                OpCode::LoadTdzWide => {
+                    let slot = inst.bx() as usize;
+                    self.regs[reg_base + slot] = JsValue::TDZ;
+                }
+                OpCode::CheckTdzWide => {
+                    let slot = inst.bx() as usize;
+                    if self.regs[reg_base + slot].is_tdz() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::ReferenceError(
+                                "cannot access lexical variable before initialization".into(),
+                            ))
+                        );
+                    }
+                }
                 OpCode::CheckTdz => {
                     if self.regs[reg_base + a].is_tdz() {
                         try_vm!(
@@ -2225,7 +2598,7 @@ impl Runtime {
                     }
                 }
                 OpCode::GetUpval => {
-                    let uv_idx = inst.b() as usize;
+                    let uv_idx = inst.bx() as usize;
                     let uv_id = self.frames[frame_idx].upvalues[uv_idx];
                     let val = match self.heap.upvalues.get(uv_id.0).state {
                         UpvalueState::Open(slot) => self.regs[slot],
@@ -2242,7 +2615,7 @@ impl Runtime {
                     self.regs[reg_base + a] = val;
                 }
                 OpCode::SetUpval => {
-                    let uv_idx = inst.b() as usize;
+                    let uv_idx = inst.bx() as usize;
                     let val = self.regs[reg_base + a];
                     let uv_id = self.frames[frame_idx].upvalues[uv_idx];
                     match self.heap.upvalues.get(uv_id.0).state {
@@ -2274,7 +2647,7 @@ impl Runtime {
                     }
                 }
                 OpCode::CloseUpvalues => {
-                    self.close_upvalues_from(reg_base + a);
+                    self.close_upvalues_from(reg_base + inst.bx() as usize);
                 }
                 OpCode::GetGlobal => {
                     let Constant::Atom(atom) =
@@ -2896,7 +3269,11 @@ impl Runtime {
                 }
                 OpCode::TypeOf => {
                     let v = self.regs[reg_base + inst.b() as usize];
-                    let atom = v.typeof_atom();
+                    let atom = if self.is_html_dda(v) {
+                        AtomId::UNDEFINED
+                    } else {
+                        v.typeof_atom()
+                    };
                     let s = self.atoms.get(atom);
                     self.regs[reg_base + a] = JsValue::try_from_inline_ascii(s)
                         .unwrap_or_else(|| JsValue::from_atom_str(atom));
@@ -3036,11 +3413,24 @@ impl Runtime {
                     let lhs = self.regs[reg_base + inst.b() as usize];
                     let rhs = self.regs[reg_base + inst.c() as usize];
                     let target_proto = self.get_ctor_prototype(rhs);
-                    let result = match (lhs.as_object(), lhs.as_host_object(), target_proto) {
-                        (Some(obj_id), _, Some(proto_id)) => {
+                    let result = match (
+                        lhs.as_object(),
+                        lhs.as_array(),
+                        lhs.as_host_object(),
+                        target_proto,
+                    ) {
+                        (Some(obj_id), _, _, Some(proto_id)) => {
                             self.is_in_proto_chain(obj_id, proto_id)
                         }
-                        (_, Some(host_id), Some(proto_id)) => {
+                        (_, Some(arr_id), _, Some(proto_id)) => {
+                            if let Some(backing) = self.heap.arrays.get(arr_id.0).props {
+                                self.is_in_proto_chain(backing, proto_id)
+                            } else {
+                                let arr_proto = self.realms[realm.0 as usize].array_proto;
+                                arr_proto == proto_id || self.is_in_proto_chain(arr_proto, proto_id)
+                            }
+                        }
+                        (_, _, Some(host_id), Some(proto_id)) => {
                             let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
                             let proto_opt = rc.borrow().prototype(self, realm);
                             match proto_opt {
@@ -3048,7 +3438,7 @@ impl Runtime {
                                 None => false,
                             }
                         }
-                        (_, _, Some(proto_id)) if lhs.is_function() => {
+                        (_, _, _, Some(proto_id)) if lhs.is_function() => {
                             let fn_proto = self.realms[realm.0 as usize].function_proto;
                             fn_proto == proto_id || self.is_in_proto_chain(fn_proto, proto_id)
                         }
@@ -3366,6 +3756,7 @@ impl Runtime {
                         .unwrap_or_default();
                     let cur_fn = self.frames[frame_idx].func_val;
                     let this_val = self.frames[frame_idx].this_val;
+                    let caller_new_target = self.frames[frame_idx].new_target;
                     let super_ctor = cur_fn.as_function().and_then(|fid| {
                         let backing = self.heap.functions.get(fid.0).backing_object?;
                         let s = self.heap.objects.get(backing.0).shape;
@@ -3373,11 +3764,29 @@ impl Runtime {
                         self.find_fn_by_backing(super_back)
                     });
                     if let Some(sc) = super_ctor {
-                        if let Some(ret) = try_vm!(
+                        match try_vm!(
                             realm,
                             self.invoke_dispatch(realm, reg_base + a, sc, this_val, args, false)
                         ) {
-                            self.regs[reg_base + a] = ret;
+                            Some(ret) => {
+                                if let Some(ret_obj) = ret.as_object() {
+                                    if let Some(derived_proto) =
+                                        self.get_ctor_prototype(caller_new_target)
+                                    {
+                                        self.heap
+                                            .set_object_prototype(ret_obj, Some(derived_proto));
+                                    }
+                                    self.frames[frame_idx].this_val = ret;
+                                } else if ret.is_array() || ret.is_function() {
+                                    self.frames[frame_idx].this_val = ret;
+                                }
+                                self.regs[reg_base + a] = self.frames[frame_idx].this_val;
+                            }
+                            None => {
+                                let last = self.frames.len() - 1;
+                                self.frames[last].is_super_construct = true;
+                                self.frames[last].new_target = caller_new_target;
+                            }
                         }
                     } else {
                         self.regs[reg_base + a] = this_val;
@@ -3556,7 +3965,7 @@ impl Runtime {
                     if let Some(p) = popped.async_promise {
                         resolve_promise(self, p, ret_val);
                         ret_val = JsValue::from_object(p);
-                    } else if popped.is_construct
+                    } else if (popped.is_construct || popped.is_super_construct)
                         && !ret_val.is_object()
                         && !ret_val.is_array()
                         && !ret_val.is_function()
@@ -3565,6 +3974,10 @@ impl Runtime {
                     }
                     if popped.is_top || self.frames.len() <= base_depth {
                         return Ok(ret_val);
+                    }
+                    if popped.is_super_construct {
+                        let caller_idx = self.frames.len() - 1;
+                        self.frames[caller_idx].this_val = ret_val;
                     }
                     self.regs[popped.ret_reg] = ret_val;
                 }
@@ -3617,7 +4030,7 @@ impl Runtime {
                     let referrer = self
                         .module_stack
                         .last()
-                        .map(|(id, _)| id.clone())
+                        .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
                     match self.eval_module(realm, &referrer, &spec, None, false) {
                         Ok(ns_obj) => {
@@ -3679,7 +4092,7 @@ impl Runtime {
                     let referrer = self
                         .module_stack
                         .last()
-                        .map(|(id, _)| id.clone())
+                        .map(|(id, _, _)| id.clone())
                         .unwrap_or_default();
                     let ns_obj = try_vm!(
                         realm,
@@ -3694,7 +4107,7 @@ impl Runtime {
                         unreachable!("ExportBinding expects atom constant");
                     };
                     let val = self.regs[reg_base + a];
-                    if let Some(&(_, exports_obj)) = self.module_stack.last() {
+                    if let Some(&(_, exports_obj, _)) = self.module_stack.last() {
                         self.heap.set_own_property(exports_obj, export_atom, val);
                     } else {
                         try_vm!(
@@ -3709,7 +4122,11 @@ impl Runtime {
         }
     }
 
-    fn ensure_define_target(&mut self, realm: RealmId, val: JsValue) -> Option<ObjectId> {
+    pub(crate) fn ensure_define_target(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+    ) -> Option<ObjectId> {
         if let Some(obj_id) = val.as_object() {
             Some(obj_id)
         } else if let Some(fn_id) = val.as_function() {
@@ -3723,7 +4140,7 @@ impl Runtime {
         }
     }
 
-    fn find_fn_by_backing(&self, backing: ObjectId) -> Option<JsValue> {
+    pub(crate) fn find_fn_by_backing(&self, backing: ObjectId) -> Option<JsValue> {
         for fid in self.heap.functions.iter_live_ids() {
             if self.heap.functions.get(fid).backing_object == Some(backing) {
                 return Some(JsValue::from_function(crate::arena::FunctionId(fid)));
@@ -4103,6 +4520,23 @@ impl Runtime {
             let key = self.value_to_prop_key(key_val);
             return self.host_get_prop(realm, host_id, key);
         }
+        if obj_val.is_function() || obj_val.is_native_fn() {
+            let key = self.value_to_prop_key(key_val);
+            let backing = if let Some(fid) = obj_val.as_function() {
+                self.heap.functions.get(fid.0).backing_object
+            } else if let Some(nf_id) = obj_val.as_native_fn() {
+                self.heap.native_fns[nf_id.0 as usize].backing_object
+            } else {
+                None
+            };
+            if let Some(b) = backing {
+                if self.heap.has_property(b, key) {
+                    return self.get_object_prop_with_receiver(realm, b, obj_val, key);
+                }
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            return self.get_object_prop_with_receiver(realm, fn_proto, obj_val, key);
+        }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
                 "cannot read element of null or undefined".into(),
@@ -4168,6 +4602,12 @@ impl Runtime {
         if let Some(host_id) = obj_val.as_host_object() {
             let key = self.value_to_prop_key(key_val);
             return self.host_set_prop(realm, host_id, key, val);
+        }
+        if obj_val.is_function() || obj_val.is_native_fn() {
+            let key = self.value_to_prop_key(key_val);
+            if let Some(backing) = self.ensure_define_target(realm, obj_val) {
+                return self.set_object_prop_with_setter(realm, backing, key, val);
+            }
         }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
@@ -4318,6 +4758,9 @@ impl Runtime {
     }
 
     pub fn is_truthy(&self, v: JsValue) -> bool {
+        if self.is_html_dda(v) {
+            return false;
+        }
         if let Some(b) = v.is_truthy_non_string() {
             return b;
         }
@@ -4402,7 +4845,7 @@ impl Runtime {
     }
 
     pub fn abstract_eq(&self, a: JsValue, b: JsValue) -> bool {
-        if a.is_nullish() && b.is_nullish() {
+        if (a.is_nullish() || self.is_html_dda(a)) && (b.is_nullish() || self.is_html_dda(b)) {
             return true;
         }
         if (a.is_number() && b.is_number())
@@ -4579,6 +5022,7 @@ impl Runtime {
                     ExoticData::WeakSet(_) => return "[object WeakSet]".into(),
                     ExoticData::WeakRef(_) => return "[object WeakRef]".into(),
                     ExoticData::Proxy { .. } => return "[object Object]".into(),
+                    ExoticData::HtmlDda => return "[object HTMLAllCollection]".into(),
                     ExoticData::ArrayBuffer(_) => return "[object ArrayBuffer]".into(),
                     ExoticData::DataView { .. } => return "[object DataView]".into(),
                     ExoticData::TypedArray(ta) => {
@@ -4753,6 +5197,32 @@ fn numeric_mul(lhs: JsValue, rhs: JsValue) -> JsValue {
         return JsValue::from_f64(prod as f64);
     }
     JsValue::from_number(lhs.to_number_lossy() * rhs.to_number_lossy())
+}
+
+fn native_import_meta_resolve(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let spec = args
+        .first()
+        .map(|&v| rt.format_value(v))
+        .unwrap_or_default();
+    let referrer = this_val
+        .as_object()
+        .map(|obj| {
+            let url_atom = rt.atoms.intern("url");
+            let v = rt.heap.get_property(obj, url_atom);
+            if v.is_string() {
+                rt.format_value(v)
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let resolved = rt.hooks.resolve_module(&referrer, &spec).unwrap_or(spec);
+    Ok(rt.alloc_string_value(&resolved))
 }
 
 #[cfg(test)]

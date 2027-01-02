@@ -273,7 +273,8 @@ fn clone_value(
                 | ExoticData::WeakMap(_)
                 | ExoticData::WeakSet(_)
                 | ExoticData::WeakRef(_)
-                | ExoticData::Proxy { .. } => {
+                | ExoticData::Proxy { .. }
+                | ExoticData::HtmlDda => {
                     return Err(VmError::TypeError("Object cannot be cloned".into()));
                 }
             }

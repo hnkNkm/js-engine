@@ -78,6 +78,15 @@ pub trait HostHooks {
     ) -> Result<(String, String), String> {
         Err(format!("module loader not configured for {specifier:?}"))
     }
+    fn resolve_module(&mut self, _referrer: &str, _specifier: &str) -> Option<String> {
+        None
+    }
+    fn check_interrupt(&mut self) -> bool {
+        false
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
 }
 
 pub struct StdoutHostHooks;
@@ -183,6 +192,7 @@ pub struct RealmData {
     /// but not yet initialized.
     pub global_lexicals: HashMap<AtomId, GlobalLexicalBinding>,
     pub module_cache: HashMap<String, ObjectId>,
+    pub promise_rejection_tracker: JsValue,
 }
 
 #[derive(Clone, Debug)]

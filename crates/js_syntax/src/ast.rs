@@ -230,6 +230,8 @@ pub enum ExprKind {
     },
     This,
     Super,
+    NewTarget,
+    ImportMeta,
     Ident(AtomId),
     Await(ExprId),
     Yield {

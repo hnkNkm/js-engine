@@ -79,7 +79,7 @@ impl ChunkBuilder {
 #[derive(Clone, Debug)]
 struct Local {
     name: AtomId,
-    reg: u8,
+    slot: u16,
     scope_depth: u32,
     is_const: bool,
     is_captured: bool,
@@ -112,6 +112,8 @@ struct FnCompiler {
     scope_depth: u32,
     next_reg: u8,
     max_regs: u8,
+    next_spill_slot: u16,
+    max_spill_slot: u16,
     ic_count: u16,
     loops: Vec<LoopCtx>,
     finally_stack: Vec<(StmtId, usize)>,
@@ -120,8 +122,8 @@ struct FnCompiler {
 }
 
 enum ResolvedVar {
-    Local { reg: u8, is_const: bool },
-    Upvalue { index: u8, is_const: bool },
+    Local { slot: u16, is_const: bool },
+    Upvalue { index: u16, is_const: bool },
     Global,
 }
 
@@ -285,6 +287,8 @@ impl FnCompiler {
             scope_depth: 0,
             next_reg: 0,
             max_regs: 0,
+            next_spill_slot: 256,
+            max_spill_slot: 256,
             ic_count: 0,
             loops: Vec::new(),
             finally_stack: Vec::new(),
@@ -399,43 +403,115 @@ impl FnCompiler {
         self.scope_depth += 1;
     }
 
+    fn alloc_local_slot(&mut self, span: Span) -> Result<u16, CompileError> {
+        if self.next_spill_slot == 256 && self.next_reg < 160 {
+            let r = self.alloc_reg(span)?;
+            return Ok(u16::from(r));
+        }
+        let s = self.next_spill_slot;
+        if s == u16::MAX {
+            return Err(CompileError {
+                message: "function exceeded 65535 local slot limit".into(),
+                span,
+            });
+        }
+        self.next_spill_slot += 1;
+        if self.next_spill_slot > self.max_spill_slot {
+            self.max_spill_slot = self.next_spill_slot;
+        }
+        Ok(s)
+    }
+
+    fn emit_load_local(&mut self, dst: u8, slot: u16) {
+        if let Ok(r) = u8::try_from(slot) {
+            if dst != r {
+                self.emit(Instruction::abc(OpCode::Move, dst, r, 0));
+            }
+        } else {
+            self.emit(Instruction::abx(OpCode::GetLocalWide, dst, slot));
+        }
+    }
+
+    fn emit_store_local(&mut self, slot: u16, src: u8) {
+        if let Ok(r) = u8::try_from(slot) {
+            if r != src {
+                self.emit(Instruction::abc(OpCode::Move, r, src, 0));
+            }
+        } else {
+            self.emit(Instruction::abx(OpCode::SetLocalWide, src, slot));
+        }
+    }
+
+    fn emit_load_tdz(&mut self, slot: u16) {
+        if let Ok(r) = u8::try_from(slot) {
+            self.emit(Instruction::abx(OpCode::LoadTdz, r, 0));
+        } else {
+            self.emit(Instruction::abx(OpCode::LoadTdzWide, 0, slot));
+        }
+    }
+
+    fn emit_check_tdz(&mut self, slot: u16) {
+        if let Ok(r) = u8::try_from(slot) {
+            self.emit(Instruction::abx(OpCode::CheckTdz, r, 0));
+        } else {
+            self.emit(Instruction::abx(OpCode::CheckTdzWide, 0, slot));
+        }
+    }
+
+    fn emit_load_undefined_local(&mut self, slot: u16, span: Span) -> Result<(), CompileError> {
+        if let Ok(r) = u8::try_from(slot) {
+            self.emit(Instruction::abx(OpCode::LoadUndefined, r, 0));
+        } else {
+            let saved = self.next_reg;
+            let tmp = self.alloc_temp(span)?;
+            self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+            self.emit(Instruction::abx(OpCode::SetLocalWide, tmp, slot));
+            self.next_reg = saved;
+        }
+        Ok(())
+    }
+
     fn end_scope(&mut self) {
         let depth = self.scope_depth;
-        let mut first_captured: Option<u8> = None;
+        let mut first_captured: Option<u16> = None;
         let mut pop_count = 0usize;
         for local in self.locals.iter().rev() {
             if local.scope_depth < depth {
                 break;
             }
             if local.is_captured {
-                first_captured = Some(local.reg);
+                first_captured = Some(local.slot);
             }
             pop_count += 1;
         }
-        if let Some(first_reg) = first_captured {
-            self.emit(Instruction::abx(OpCode::CloseUpvalues, first_reg, 0));
+        if let Some(first_slot) = first_captured {
+            self.emit(Instruction::abx(OpCode::CloseUpvalues, 0, first_slot));
         }
         for _ in 0..pop_count {
             let local = self.locals.pop().unwrap();
-            if local.reg + 1 == self.next_reg {
-                self.next_reg = local.reg;
+            if let Ok(r) = u8::try_from(local.slot) {
+                if r + 1 == self.next_reg {
+                    self.next_reg = r;
+                }
+            } else if local.slot + 1 == self.next_spill_slot {
+                self.next_spill_slot = local.slot;
             }
         }
         self.scope_depth -= 1;
     }
 
     fn emit_close_to_depth(&mut self, target_depth: u32) {
-        let mut first_captured: Option<u8> = None;
+        let mut first_captured: Option<u16> = None;
         for local in self.locals.iter().rev() {
             if local.scope_depth <= target_depth {
                 break;
             }
             if local.is_captured {
-                first_captured = Some(local.reg);
+                first_captured = Some(local.slot);
             }
         }
-        if let Some(reg) = first_captured {
-            self.emit(Instruction::abx(OpCode::CloseUpvalues, reg, 0));
+        if let Some(slot) = first_captured {
+            self.emit(Instruction::abx(OpCode::CloseUpvalues, 0, slot));
         }
     }
 
@@ -444,22 +520,43 @@ impl FnCompiler {
         name: AtomId,
         is_const: bool,
         span: Span,
-    ) -> Result<u8, CompileError> {
+    ) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
         for local in self.locals.iter().rev() {
             if local.scope_depth < depth {
                 break;
             }
             if local.name == name {
-                return Ok(local.reg);
+                return Ok(local.slot);
+            }
+        }
+        let slot = self.alloc_local_slot(span)?;
+        self.locals.push(Local {
+            name,
+            slot,
+            scope_depth: depth,
+            is_const,
+            is_captured: false,
+        });
+        Ok(slot)
+    }
+
+    fn declare_param_local(&mut self, name: AtomId, span: Span) -> Result<u8, CompileError> {
+        let depth = self.scope_depth;
+        for local in self.locals.iter().rev() {
+            if local.scope_depth < depth {
+                break;
+            }
+            if local.name == name {
+                return Ok(local.slot as u8);
             }
         }
         let reg = self.alloc_reg(span)?;
         self.locals.push(Local {
             name,
-            reg,
+            slot: u16::from(reg),
             scope_depth: depth,
-            is_const,
+            is_const: false,
             is_captured: false,
         });
         Ok(reg)
@@ -470,7 +567,7 @@ impl FnCompiler {
         name: AtomId,
         is_const: bool,
         span: Span,
-    ) -> Result<u8, CompileError> {
+    ) -> Result<u16, CompileError> {
         let depth = self.scope_depth;
         for local in self.locals.iter().rev() {
             if local.scope_depth < depth {
@@ -483,40 +580,40 @@ impl FnCompiler {
                 });
             }
         }
-        let reg = self.alloc_reg(span)?;
+        let slot = self.alloc_local_slot(span)?;
         self.locals.push(Local {
             name,
-            reg,
+            slot,
             scope_depth: depth,
             is_const,
             is_captured: false,
         });
-        self.emit(Instruction::abx(OpCode::LoadTdz, reg, 0));
-        Ok(reg)
+        self.emit_load_tdz(slot);
+        Ok(slot)
     }
 
-    fn lookup_local_in_self(&self, name: AtomId) -> Option<(usize, u8, bool)> {
+    fn lookup_local_in_self(&self, name: AtomId) -> Option<(usize, u16, bool)> {
         for (i, local) in self.locals.iter().enumerate().rev() {
             if local.name == name {
-                return Some((i, local.reg, local.is_const));
+                return Some((i, local.slot, local.is_const));
             }
         }
         None
     }
 
-    fn add_upvalue(&mut self, is_local: bool, index: u8, span: Span) -> Result<u8, CompileError> {
+    fn add_upvalue(&mut self, is_local: bool, index: u16, span: Span) -> Result<u16, CompileError> {
         for (i, uv) in self.upvalues.iter().enumerate() {
             if uv.is_local == is_local && uv.index == index {
-                return Ok(i as u8);
+                return Ok(i as u16);
             }
         }
-        if self.upvalues.len() >= 255 {
+        if self.upvalues.len() >= u16::MAX as usize {
             return Err(CompileError {
-                message: "closure exceeded 255 upvalue limit".into(),
+                message: "closure exceeded 65535 upvalue limit".into(),
                 span,
             });
         }
-        let idx = self.upvalues.len() as u8;
+        let idx = self.upvalues.len() as u16;
         self.upvalues.push(UpvalueDesc { is_local, index });
         Ok(idx)
     }
@@ -525,13 +622,13 @@ impl FnCompiler {
         &mut self,
         name: AtomId,
         span: Span,
-    ) -> Result<Option<(u8, bool)>, CompileError> {
+    ) -> Result<Option<(u16, bool)>, CompileError> {
         let Some(enclosing) = self.enclosing.as_deref_mut() else {
             return Ok(None);
         };
-        if let Some((local_idx, reg, is_const)) = enclosing.lookup_local_in_self(name) {
+        if let Some((local_idx, slot, is_const)) = enclosing.lookup_local_in_self(name) {
             enclosing.locals[local_idx].is_captured = true;
-            let uv_idx = self.add_upvalue(true, reg, span)?;
+            let uv_idx = self.add_upvalue(true, slot, span)?;
             return Ok(Some((uv_idx, is_const)));
         }
         if let Some((parent_uv_idx, is_const)) = enclosing.resolve_upvalue(name, span)? {
@@ -542,8 +639,8 @@ impl FnCompiler {
     }
 
     fn resolve_var(&mut self, name: AtomId, span: Span) -> Result<ResolvedVar, CompileError> {
-        if let Some((_, reg, is_const)) = self.lookup_local_in_self(name) {
-            return Ok(ResolvedVar::Local { reg, is_const });
+        if let Some((_, slot, is_const)) = self.lookup_local_in_self(name) {
+            return Ok(ResolvedVar::Local { slot, is_const });
         }
         if let Some((index, is_const)) = self.resolve_upvalue(name, span)? {
             return Ok(ResolvedVar::Upvalue { index, is_const });
@@ -922,10 +1019,18 @@ impl FnCompiler {
             let stmt = arena.stmt(stmt_id);
             if let StmtKind::FunctionDecl(data) = &stmt.kind {
                 let name = data.name.expect("function decl must have name");
-                let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
+                let (_, slot, _) = self.lookup_local_in_self(name).unwrap();
                 let proto_id = self.compile_function_proto(data, arena, builder)?;
                 let nested_idx = self.add_nested_proto(proto_id, data.span)?;
-                self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+                if let Ok(reg) = u8::try_from(slot) {
+                    self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+                } else {
+                    let saved = self.next_reg;
+                    let tmp = self.alloc_temp(data.span)?;
+                    self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                    self.emit_store_local(slot, tmp);
+                    self.next_reg = saved;
+                }
             }
         }
         Ok(())
@@ -958,7 +1063,7 @@ impl FnCompiler {
                         self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
                     }
                 } else if let Some(vk) = var_kind {
-                    let reg = if vk == VarKind::Var {
+                    let slot = if vk == VarKind::Var {
                         if let Some((_, r, _)) = self.lookup_local_in_self(*name) {
                             r
                         } else {
@@ -969,18 +1074,14 @@ impl FnCompiler {
                             .expect("lexical binding must be hoisted")
                             .1
                     };
-                    if reg != src_reg {
-                        self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
-                    }
+                    self.emit_store_local(slot, src_reg);
                 } else {
                     match self.resolve_var(*name, span)? {
-                        ResolvedVar::Local { reg, .. } => {
-                            if reg != src_reg {
-                                self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
-                            }
+                        ResolvedVar::Local { slot, .. } => {
+                            self.emit_store_local(slot, src_reg);
                         }
                         ResolvedVar::Upvalue { index, .. } => {
-                            self.emit(Instruction::abc(OpCode::SetUpval, src_reg, index, 0));
+                            self.emit(Instruction::abx(OpCode::SetUpval, src_reg, index));
                         }
                         ResolvedVar::Global => {
                             let atom_idx = self.add_const(Constant::Atom(*name), span)?;
@@ -1200,7 +1301,7 @@ impl FnCompiler {
         let mut param_regs = Vec::with_capacity(fixed_params);
         for p in data.params.iter().filter(|p| !p.is_rest) {
             let r = match &p.pattern {
-                BindingPattern::Ident(atom) => child.declare_local(*atom, false, data.span)?,
+                BindingPattern::Ident(atom) => child.declare_param_local(*atom, data.span)?,
                 _ => child.alloc_reg(data.span)?,
             };
             param_regs.push((p, r));
@@ -1236,23 +1337,32 @@ impl FnCompiler {
             if let Some(rp) = rest_param {
                 let rest_reg = match &rp.pattern {
                     BindingPattern::Ident(atom) => child.declare_local(*atom, false, data.span)?,
-                    _ => child.alloc_temp(data.span)?,
+                    _ => u16::from(child.alloc_temp(data.span)?),
                 };
-                child.emit(Instruction::abc(
-                    OpCode::RestArgs,
-                    rest_reg,
-                    fixed_params as u8,
-                    0,
-                ));
+                if let Ok(r) = u8::try_from(rest_reg) {
+                    child.emit(Instruction::abc(OpCode::RestArgs, r, fixed_params as u8, 0));
+                } else {
+                    let saved = child.next_reg;
+                    let tmp = child.alloc_temp(data.span)?;
+                    child.emit(Instruction::abc(
+                        OpCode::RestArgs,
+                        tmp,
+                        fixed_params as u8,
+                        0,
+                    ));
+                    child.emit_store_local(rest_reg, tmp);
+                    child.next_reg = saved;
+                }
                 if !matches!(rp.pattern, BindingPattern::Ident(_)) {
                     let mut names = Vec::new();
                     collect_pattern_idents(&rp.pattern, &mut names);
                     for name in names {
                         child.declare_lexical_in_current_scope(name, false, data.span)?;
                     }
+                    let rest_src = rest_reg as u8;
                     child.bind_pattern(
                         &rp.pattern,
-                        rest_reg,
+                        rest_src,
                         Some(VarKind::Let),
                         false,
                         data.span,
@@ -1513,10 +1623,15 @@ impl FnCompiler {
     }
 
     fn finish(self) -> FunctionProto {
+        let total_regs = if self.max_spill_slot > 256 {
+            self.max_spill_slot
+        } else {
+            u16::from(self.max_regs)
+        };
         FunctionProto {
             name: self.name,
             param_count: self.param_count,
-            max_regs: self.max_regs.max(self.param_count).max(1),
+            max_regs: total_regs.max(u16::from(self.param_count)).max(1),
             ic_count: self.ic_count,
             is_async: self.is_async,
             is_generator: self.is_generator,
@@ -1616,8 +1731,8 @@ impl FnCompiler {
                     match spec {
                         ImportSpecifier::Namespace(local) => {
                             if !is_script {
-                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
-                                    self.emit(Instruction::abc(OpCode::Move, reg, ns_reg, 0));
+                                if let Some((_, slot, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit_store_local(slot, ns_reg);
                                 } else {
                                     let c = self.add_const(Constant::Atom(*local), stmt.span)?;
                                     self.emit(Instruction::abx(OpCode::SetGlobal, ns_reg, c));
@@ -1633,8 +1748,8 @@ impl FnCompiler {
                             self.emit(Instruction::abc(OpCode::GetProp, val_reg, ns_reg, 0));
                             self.emit(Instruction::prop_extra(dc, ic));
                             if !is_script {
-                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
-                                    self.emit(Instruction::abc(OpCode::Move, reg, val_reg, 0));
+                                if let Some((_, slot, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit_store_local(slot, val_reg);
                                 } else {
                                     let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
                                     self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
@@ -1650,8 +1765,8 @@ impl FnCompiler {
                             self.emit(Instruction::abc(OpCode::GetProp, val_reg, ns_reg, 0));
                             self.emit(Instruction::prop_extra(ic_atom, ic));
                             if !is_script {
-                                if let Some((_, reg, _)) = self.lookup_local_in_self(*local) {
-                                    self.emit(Instruction::abc(OpCode::Move, reg, val_reg, 0));
+                                if let Some((_, slot, _)) = self.lookup_local_in_self(*local) {
+                                    self.emit_store_local(slot, val_reg);
                                 } else {
                                     let lc = self.add_const(Constant::Atom(*local), stmt.span)?;
                                     self.emit(Instruction::abx(OpCode::SetGlobal, val_reg, lc));
@@ -1714,12 +1829,12 @@ impl FnCompiler {
                     for n in names {
                         let c = self.add_const(Constant::Atom(n), stmt.span)?;
                         match self.resolve_var(n, stmt.span)? {
-                            ResolvedVar::Local { reg, .. } => {
-                                self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
-                                self.emit(Instruction::abc(OpCode::Move, tmp, reg, 0));
+                            ResolvedVar::Local { slot, .. } => {
+                                self.emit_check_tdz(slot);
+                                self.emit_load_local(tmp, slot);
                             }
                             ResolvedVar::Upvalue { index, .. } => {
-                                self.emit(Instruction::abc(OpCode::GetUpval, tmp, index, 0));
+                                self.emit(Instruction::abx(OpCode::GetUpval, tmp, index));
                             }
                             ResolvedVar::Global => {
                                 self.emit(Instruction::abx(OpCode::GetGlobal, tmp, c));
@@ -1734,12 +1849,12 @@ impl FnCompiler {
                 for spec in specifiers {
                     let ec = self.add_const(Constant::Atom(spec.exported), stmt.span)?;
                     match self.resolve_var(spec.local, stmt.span)? {
-                        ResolvedVar::Local { reg, .. } => {
-                            self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
-                            self.emit(Instruction::abc(OpCode::Move, tmp, reg, 0));
+                        ResolvedVar::Local { slot, .. } => {
+                            self.emit_check_tdz(slot);
+                            self.emit_load_local(tmp, slot);
                         }
                         ResolvedVar::Upvalue { index, .. } => {
-                            self.emit(Instruction::abc(OpCode::GetUpval, tmp, index, 0));
+                            self.emit(Instruction::abx(OpCode::GetUpval, tmp, index));
                         }
                         ResolvedVar::Global => {
                             let lc = self.add_const(Constant::Atom(spec.local), stmt.span)?;
@@ -1760,11 +1875,19 @@ impl FnCompiler {
                     self.emit(Instruction::abx(OpCode::InitGlobalLexical, tmp, c));
                     self.next_reg = tmp;
                 } else {
-                    let reg = self
+                    let slot = self
                         .lookup_local_in_self(name)
                         .expect("class decl must be hoisted")
                         .1;
-                    self.compile_class(data, reg, arena, builder)?;
+                    if let Ok(reg) = u8::try_from(slot) {
+                        self.compile_class(data, reg, arena, builder)?;
+                    } else {
+                        let saved = self.next_reg;
+                        let tmp = self.alloc_temp(data.span)?;
+                        self.compile_class(data, tmp, arena, builder)?;
+                        self.emit_store_local(slot, tmp);
+                        self.next_reg = saved;
+                    }
                 }
                 Ok(())
             }
@@ -1909,7 +2032,7 @@ impl FnCompiler {
                 body,
             } => {
                 self.begin_scope();
-                let mut let_loop_vars: Vec<(AtomId, u8, bool)> = Vec::new();
+                let mut let_loop_vars: Vec<(AtomId, u16, bool)> = Vec::new();
                 if let Some(init_stmt_id) = init {
                     let init_stmt = arena.stmt(*init_stmt_id);
                     if let StmtKind::VarDecl {
@@ -1920,14 +2043,26 @@ impl FnCompiler {
                         for d in decls {
                             if let BindingPattern::Ident(name) = d.pattern {
                                 let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
-                                let reg =
+                                let slot =
                                     self.declare_lexical_in_current_scope(name, is_const, d.span)?;
-                                if let Some(init_expr) = d.init {
-                                    self.compile_expr(init_expr, reg, arena, builder)?;
+                                if let Ok(reg) = u8::try_from(slot) {
+                                    if let Some(init_expr) = d.init {
+                                        self.compile_expr(init_expr, reg, arena, builder)?;
+                                    } else {
+                                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                                    }
                                 } else {
-                                    self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                                    let saved = self.next_reg;
+                                    let tmp = self.alloc_temp(d.span)?;
+                                    if let Some(init_expr) = d.init {
+                                        self.compile_expr(init_expr, tmp, arena, builder)?;
+                                    } else {
+                                        self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
+                                    }
+                                    self.emit_store_local(slot, tmp);
+                                    self.next_reg = saved;
                                 }
-                                let_loop_vars.push((name, reg, is_const));
+                                let_loop_vars.push((name, slot, is_const));
                             } else {
                                 let mut names = Vec::new();
                                 collect_pattern_idents(&d.pattern, &mut names);
@@ -1986,11 +2121,21 @@ impl FnCompiler {
                 let mut iter_regs = Vec::new();
                 if !let_loop_vars.is_empty() {
                     self.begin_scope();
-                    for &(name, outer_reg, is_const) in &let_loop_vars {
-                        let inner_reg =
+                    for &(name, outer_slot, is_const) in &let_loop_vars {
+                        let inner_slot =
                             self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
-                        self.emit(Instruction::abc(OpCode::Move, inner_reg, outer_reg, 0));
-                        iter_regs.push((outer_reg, inner_reg));
+                        if let (Ok(ir), Ok(or)) =
+                            (u8::try_from(inner_slot), u8::try_from(outer_slot))
+                        {
+                            self.emit(Instruction::abc(OpCode::Move, ir, or, 0));
+                        } else {
+                            let saved = self.next_reg;
+                            let tmp = self.alloc_temp(stmt.span)?;
+                            self.emit_load_local(tmp, outer_slot);
+                            self.emit_store_local(inner_slot, tmp);
+                            self.next_reg = saved;
+                        }
+                        iter_regs.push((outer_slot, inner_slot));
                     }
                 }
 
@@ -1998,8 +2143,18 @@ impl FnCompiler {
 
                 let continue_pc = self.code.len();
                 if !iter_regs.is_empty() {
-                    for &(outer_reg, inner_reg) in &iter_regs {
-                        self.emit(Instruction::abc(OpCode::Move, outer_reg, inner_reg, 0));
+                    for &(outer_slot, inner_slot) in &iter_regs {
+                        if let (Ok(or), Ok(ir)) =
+                            (u8::try_from(outer_slot), u8::try_from(inner_slot))
+                        {
+                            self.emit(Instruction::abc(OpCode::Move, or, ir, 0));
+                        } else {
+                            let saved = self.next_reg;
+                            let tmp = self.alloc_temp(stmt.span)?;
+                            self.emit_load_local(tmp, inner_slot);
+                            self.emit_store_local(outer_slot, tmp);
+                            self.next_reg = saved;
+                        }
                     }
                     self.end_scope();
                 }
@@ -2071,12 +2226,12 @@ impl FnCompiler {
                     idx_reg,
                 ));
                 if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
-                    let reg = self.declare_lexical_in_current_scope(
+                    let slot = self.declare_lexical_in_current_scope(
                         *target_name,
                         *var_kind == Some(VarKind::Const),
                         stmt.span,
                     )?;
-                    self.emit(Instruction::abc(OpCode::Move, reg, key_val_reg, 0));
+                    self.emit_store_local(slot, key_val_reg);
                 } else {
                     self.bind_pattern(
                         &BindingPattern::Ident(*target_name),
@@ -2249,7 +2404,11 @@ impl FnCompiler {
                 catch_body,
                 finally_body,
             } => {
-                let scope_close_reg = self.next_reg;
+                let scope_close_reg = if self.next_spill_slot > 256 {
+                    self.next_spill_slot
+                } else {
+                    u16::from(self.next_reg)
+                };
                 let loop_len = self.loops.len();
                 if let Some(fb) = finally_body {
                     self.finally_stack.push((*fb, loop_len));
@@ -2284,9 +2443,9 @@ impl FnCompiler {
                     }
                     self.begin_scope();
                     if let Some(param) = catch_param {
-                        let p_reg =
+                        let p_slot =
                             self.declare_lexical_in_current_scope(*param, false, stmt.span)?;
-                        self.emit(Instruction::abc(OpCode::Move, p_reg, exc_reg, 0));
+                        self.emit_store_local(p_slot, exc_reg);
                     }
                     self.compile_stmt(*cb, arena, builder, false)?;
                     self.end_scope();
@@ -2606,15 +2765,19 @@ impl FnCompiler {
                 self.emit(Instruction::abc(OpCode::ImportAsync, dst, spec_reg, 0));
                 self.next_reg = saved;
             }
+            ExprKind::NewTarget => {
+                self.emit(Instruction::abx(OpCode::LoadNewTarget, dst, 0));
+            }
+            ExprKind::ImportMeta => {
+                self.emit(Instruction::abx(OpCode::LoadImportMeta, dst, 0));
+            }
             ExprKind::Ident(atom) => match self.resolve_var(*atom, span)? {
-                ResolvedVar::Local { reg, .. } => {
-                    self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
-                    if dst != reg {
-                        self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
-                    }
+                ResolvedVar::Local { slot, .. } => {
+                    self.emit_check_tdz(slot);
+                    self.emit_load_local(dst, slot);
                 }
                 ResolvedVar::Upvalue { index, .. } => {
-                    self.emit(Instruction::abc(OpCode::GetUpval, dst, index, 0));
+                    self.emit(Instruction::abx(OpCode::GetUpval, dst, index));
                 }
                 ResolvedVar::Global => {
                     if *atom == AtomId::ARGUMENTS && self.enclosing.is_some() {
@@ -3307,20 +3470,29 @@ impl FnCompiler {
             let target_kind = arena.expr(target).kind.clone();
             match target_kind {
                 ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
-                    ResolvedVar::Local { reg, is_const } => {
+                    ResolvedVar::Local { slot, is_const } => {
                         if is_const {
                             return Err(CompileError {
                                 message: "assignment to constant variable".into(),
                                 span,
                             });
                         }
-                        self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
-                        let skip_jmp = self.emit_jump(skip_op, reg);
-                        self.compile_expr(value, reg, arena, builder)?;
-                        let end_pc = self.code.len();
-                        self.patch_jump(skip_jmp, end_pc, span)?;
-                        if dst != reg {
-                            self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                        self.emit_check_tdz(slot);
+                        if let Ok(reg) = u8::try_from(slot) {
+                            let skip_jmp = self.emit_jump(skip_op, reg);
+                            self.compile_expr(value, reg, arena, builder)?;
+                            let end_pc = self.code.len();
+                            self.patch_jump(skip_jmp, end_pc, span)?;
+                            if dst != reg {
+                                self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                            }
+                        } else {
+                            self.emit_load_local(dst, slot);
+                            let skip_jmp = self.emit_jump(skip_op, dst);
+                            self.compile_expr(value, dst, arena, builder)?;
+                            self.emit_store_local(slot, dst);
+                            let end_pc = self.code.len();
+                            self.patch_jump(skip_jmp, end_pc, span)?;
                         }
                     }
                     ResolvedVar::Upvalue { index, is_const } => {
@@ -3330,10 +3502,10 @@ impl FnCompiler {
                                 span,
                             });
                         }
-                        self.emit(Instruction::abc(OpCode::GetUpval, dst, index, 0));
+                        self.emit(Instruction::abx(OpCode::GetUpval, dst, index));
                         let skip_jmp = self.emit_jump(skip_op, dst);
                         self.compile_expr(value, dst, arena, builder)?;
-                        self.emit(Instruction::abc(OpCode::SetUpval, dst, index, 0));
+                        self.emit(Instruction::abx(OpCode::SetUpval, dst, index));
                         let end_pc = self.code.len();
                         self.patch_jump(skip_jmp, end_pc, span)?;
                     }
@@ -3434,7 +3606,7 @@ impl FnCompiler {
         }
         match target_kind {
             ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
-                ResolvedVar::Local { reg, is_const } => {
+                ResolvedVar::Local { slot, is_const } => {
                     if is_const {
                         return Err(CompileError {
                             message: "assignment to constant variable".into(),
@@ -3442,17 +3614,34 @@ impl FnCompiler {
                         });
                     }
                     if let Some(bin_op) = compound_op {
-                        self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
-                        let saved = self.next_reg;
-                        let rhs = self.alloc_temp(span)?;
-                        self.compile_expr(value, rhs, arena, builder)?;
-                        self.emit(Instruction::abc(bin_op, reg, reg, rhs));
-                        self.next_reg = saved;
-                    } else {
+                        self.emit_check_tdz(slot);
+                        if let Ok(reg) = u8::try_from(slot) {
+                            let saved = self.next_reg;
+                            let rhs = self.alloc_temp(span)?;
+                            self.compile_expr(value, rhs, arena, builder)?;
+                            self.emit(Instruction::abc(bin_op, reg, reg, rhs));
+                            self.next_reg = saved;
+                            if dst != reg {
+                                self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                            }
+                        } else {
+                            let saved = self.next_reg;
+                            let lhs = self.alloc_temp(span)?;
+                            let rhs = self.alloc_temp(span)?;
+                            self.emit_load_local(lhs, slot);
+                            self.compile_expr(value, rhs, arena, builder)?;
+                            self.emit(Instruction::abc(bin_op, dst, lhs, rhs));
+                            self.emit_store_local(slot, dst);
+                            self.next_reg = saved;
+                        }
+                    } else if let Ok(reg) = u8::try_from(slot) {
                         self.compile_expr(value, reg, arena, builder)?;
-                    }
-                    if dst != reg {
-                        self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                        if dst != reg {
+                            self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                        }
+                    } else {
+                        self.compile_expr(value, dst, arena, builder)?;
+                        self.emit_store_local(slot, dst);
                     }
                 }
                 ResolvedVar::Upvalue { index, is_const } => {
@@ -3466,13 +3655,13 @@ impl FnCompiler {
                     if let Some(bin_op) = compound_op {
                         let lhs = self.alloc_temp(span)?;
                         let rhs = self.alloc_temp(span)?;
-                        self.emit(Instruction::abc(OpCode::GetUpval, lhs, index, 0));
+                        self.emit(Instruction::abx(OpCode::GetUpval, lhs, index));
                         self.compile_expr(value, rhs, arena, builder)?;
                         self.emit(Instruction::abc(bin_op, dst, lhs, rhs));
                     } else {
                         self.compile_expr(value, dst, arena, builder)?;
                     }
-                    self.emit(Instruction::abc(OpCode::SetUpval, dst, index, 0));
+                    self.emit(Instruction::abx(OpCode::SetUpval, dst, index));
                     self.next_reg = saved;
                 }
                 ResolvedVar::Global => {
@@ -3565,26 +3754,41 @@ impl FnCompiler {
         let target_kind = arena.expr(target).kind.clone();
         match target_kind {
             ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
-                ResolvedVar::Local { reg, is_const } => {
+                ResolvedVar::Local { slot, is_const } => {
                     if is_const {
                         return Err(CompileError {
                             message: "update of constant variable".into(),
                             span,
                         });
                     }
-                    self.emit(Instruction::abx(OpCode::CheckTdz, reg, 0));
+                    self.emit_check_tdz(slot);
                     let saved = self.next_reg;
                     let old_reg = self.alloc_temp(span)?;
                     let one_reg = self.alloc_temp(span)?;
-                    self.emit(Instruction::abc(OpCode::ToNumber, old_reg, reg, 0));
-                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
-                    self.emit(Instruction::abc(bin_op, reg, old_reg, one_reg));
-                    if prefix {
-                        if dst != reg {
-                            self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                    if let Ok(reg) = u8::try_from(slot) {
+                        self.emit(Instruction::abc(OpCode::ToNumber, old_reg, reg, 0));
+                        self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                        self.emit(Instruction::abc(bin_op, reg, old_reg, one_reg));
+                        if prefix {
+                            if dst != reg {
+                                self.emit(Instruction::abc(OpCode::Move, dst, reg, 0));
+                            }
+                        } else {
+                            self.emit(Instruction::abc(OpCode::Move, dst, old_reg, 0));
                         }
                     } else {
-                        self.emit(Instruction::abc(OpCode::Move, dst, old_reg, 0));
+                        let new_reg = self.alloc_temp(span)?;
+                        self.emit_load_local(old_reg, slot);
+                        self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
+                        self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
+                        self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
+                        self.emit_store_local(slot, new_reg);
+                        self.emit(Instruction::abc(
+                            OpCode::Move,
+                            dst,
+                            if prefix { new_reg } else { old_reg },
+                            0,
+                        ));
                     }
                     self.next_reg = saved;
                 }
@@ -3599,11 +3803,11 @@ impl FnCompiler {
                     let old_reg = self.alloc_temp(span)?;
                     let new_reg = self.alloc_temp(span)?;
                     let one_reg = self.alloc_temp(span)?;
-                    self.emit(Instruction::abc(OpCode::GetUpval, old_reg, index, 0));
+                    self.emit(Instruction::abx(OpCode::GetUpval, old_reg, index));
                     self.emit(Instruction::abc(OpCode::ToNumber, old_reg, old_reg, 0));
                     self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
                     self.emit(Instruction::abc(bin_op, new_reg, old_reg, one_reg));
-                    self.emit(Instruction::abc(OpCode::SetUpval, new_reg, index, 0));
+                    self.emit(Instruction::abx(OpCode::SetUpval, new_reg, index));
                     self.emit(Instruction::abc(
                         OpCode::Move,
                         dst,
@@ -3702,16 +3906,14 @@ impl FnCompiler {
         let kind = arena.expr(target).kind.clone();
         match kind {
             ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
-                ResolvedVar::Local { reg, is_const } => {
+                ResolvedVar::Local { slot, is_const } => {
                     if is_const {
                         return Err(CompileError {
                             message: "assignment to constant variable".into(),
                             span,
                         });
                     }
-                    if reg != src_reg {
-                        self.emit(Instruction::abc(OpCode::Move, reg, src_reg, 0));
-                    }
+                    self.emit_store_local(slot, src_reg);
                 }
                 ResolvedVar::Upvalue { index, is_const } => {
                     if is_const {
@@ -3720,7 +3922,7 @@ impl FnCompiler {
                             span,
                         });
                     }
-                    self.emit(Instruction::abc(OpCode::SetUpval, src_reg, index, 0));
+                    self.emit(Instruction::abx(OpCode::SetUpval, src_reg, index));
                 }
                 ResolvedVar::Global => {
                     let atom_idx = self.add_const(Constant::Atom(atom), span)?;
@@ -4102,7 +4304,7 @@ mod tests {
         let text = disassemble_chunk(&chunk, &atoms);
         assert!(text.contains("== proto #0 <script>"));
         assert!(text.contains("LOAD_SMI"));
-        assert!(text.contains("SET_GLOBAL"));
+        assert!(text.contains("DECLARE_GLOBAL_LEXICAL"));
         assert!(text.contains("GET_GLOBAL"));
         assert!(text.contains("\"x\""));
         assert!(text.contains("RETURN"));

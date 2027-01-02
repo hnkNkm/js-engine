@@ -164,6 +164,9 @@ pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str)
     rt.push_root(name_val);
     let msg_val = rt.alloc_string_value(message);
     rt.push_root(msg_val);
+    let stack_str = rt.format_stack_trace(&kind_name, message);
+    let stack_val = rt.alloc_string_value(&stack_str);
+    rt.push_root(stack_val);
     rt.heap.set_own_property_with_flags(
         obj,
         AtomId::NAME.into(),
@@ -174,6 +177,12 @@ pub fn make_error(rt: &mut Runtime, realm: RealmId, kind: AtomId, message: &str)
         obj,
         AtomId::MESSAGE.into(),
         msg_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        obj,
+        AtomId::STACK.into(),
+        stack_val,
         PropertyFlags::BUILTIN_METHOD,
     );
     rt.pop_roots(saved);

@@ -193,6 +193,10 @@ impl ShapeTree {
         &self.shapes[id.0 as usize]
     }
 
+    pub fn shape_count(&self) -> usize {
+        self.shapes.len()
+    }
+
     #[inline]
     pub fn lookup(&self, id: ShapeId, key: PropKey) -> Option<u32> {
         self.shapes[id.0 as usize].lookup(key)

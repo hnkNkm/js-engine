@@ -31,6 +31,7 @@ pub enum PromiseReaction {
 pub struct PromiseRecord {
     pub state: PromiseState,
     pub reactions: Vec<PromiseReaction>,
+    pub handled: bool,
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
@@ -77,6 +78,7 @@ pub fn alloc_promise(rt: &mut Runtime, realm: RealmId) -> ObjectId {
         ExoticData::Promise(PromiseRecord {
             state: PromiseState::Pending,
             reactions: Vec::new(),
+            handled: false,
         }),
     )
 }
@@ -117,17 +119,23 @@ pub fn reject_promise(rt: &mut Runtime, promise: ObjectId, reason: JsValue) {
     if ex == ObjectRecord::NO_EXOTIC {
         return;
     }
-    let reactions = match rt.heap.exotics.get_mut(ex) {
+    let (reactions, notify_unhandled) = match rt.heap.exotics.get_mut(ex) {
         ExoticData::Promise(rec) => {
             if !matches!(rec.state, PromiseState::Pending) {
                 return;
             }
             rec.state = PromiseState::Rejected(reason);
-            std::mem::take(&mut rec.reactions)
+            let reactions = std::mem::take(&mut rec.reactions);
+            let has_reaction = !reactions.is_empty();
+            rec.handled = has_reaction;
+            (reactions, !has_reaction)
         }
         _ => return,
     };
     schedule_reactions(rt, reactions, reason, true);
+    if notify_unhandled {
+        rt.notify_promise_rejection(promise, reason, false);
+    }
 }
 
 fn schedule_reactions(
@@ -160,19 +168,29 @@ fn schedule_reactions(
 
 pub fn attach_reaction(rt: &mut Runtime, promise: ObjectId, reaction: PromiseReaction) {
     let ex = rt.heap.objects.get(promise.0).exotic;
-    let state = match rt.heap.exotics.get_mut(ex) {
+    let (state, notify_handled) = match rt.heap.exotics.get_mut(ex) {
         ExoticData::Promise(rec) => {
             if matches!(rec.state, PromiseState::Pending) {
+                rec.handled = true;
                 rec.reactions.push(reaction);
                 return;
             }
-            rec.state.clone()
+            let notify_handled = matches!(rec.state, PromiseState::Rejected(_)) && !rec.handled;
+            if notify_handled {
+                rec.handled = true;
+            }
+            (rec.state.clone(), notify_handled)
         }
         _ => return,
     };
     match state {
         PromiseState::Fulfilled(v) => schedule_reactions(rt, vec![reaction], v, false),
-        PromiseState::Rejected(r) => schedule_reactions(rt, vec![reaction], r, true),
+        PromiseState::Rejected(r) => {
+            if notify_handled {
+                rt.notify_promise_rejection(promise, r, true);
+            }
+            schedule_reactions(rt, vec![reaction], r, true);
+        }
         PromiseState::Pending => unreachable!(),
     }
 }

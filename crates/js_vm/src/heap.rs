@@ -95,6 +95,7 @@ pub enum ExoticData {
         byte_offset: usize,
         byte_length: usize,
     },
+    HtmlDda,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +218,7 @@ pub struct Heap {
     pub gc_threshold: usize,
     pub stress_gc: bool,
     pub max_heap_objects: Option<usize>,
+    pub max_heap_bytes: Option<usize>,
     pub incremental_active: bool,
     pub barrier_buffer: Vec<JsValue>,
 }
@@ -250,6 +252,10 @@ impl Heap {
                 description: Some(AtomId::IS_CONCAT_SPREADABLE),
                 registry_key: None,
             },
+            SymbolEntry {
+                description: Some(AtomId::ASYNC_ITERATOR),
+                registry_key: None,
+            },
         ];
         Self {
             objects: TypedArena::new(),
@@ -276,6 +282,7 @@ impl Heap {
             gc_threshold: 2048,
             stress_gc: false,
             max_heap_objects: None,
+            max_heap_bytes: None,
             incremental_active: false,
             barrier_buffer: Vec::new(),
         }
@@ -569,6 +576,23 @@ impl Heap {
         getter: Option<JsValue>,
         setter: Option<JsValue>,
     ) {
+        self.define_accessor_with_flags(
+            obj_id,
+            key,
+            getter,
+            setter,
+            PropertyFlags::DEFAULT_ACCESSOR,
+        );
+    }
+
+    pub fn define_accessor_with_flags(
+        &mut self,
+        obj_id: ObjectId,
+        key: PropKey,
+        getter: Option<JsValue>,
+        setter: Option<JsValue>,
+        flags: PropertyFlags,
+    ) {
         let rec = *self.objects.get(obj_id.0);
         if let Some(entry) = self.shapes.lookup_entry(rec.shape, key) {
             if entry.flags.is_accessor() {
@@ -600,7 +624,7 @@ impl Heap {
             obj_id,
             key,
             JsValue::from_accessor(acc_id),
-            PropertyFlags::DEFAULT_ACCESSOR,
+            PropertyFlags(flags.0 | PropertyFlags::ACCESSOR),
         );
     }
 

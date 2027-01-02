@@ -1290,7 +1290,7 @@ impl<'a> Parser<'a> {
                     span,
                 ))
             }
-            TokenKind::New => self.parse_new(),
+            TokenKind::New if self.peek_at(1).kind != TokenKind::Dot => self.parse_new(),
             _ => self.parse_postfix(),
         }
     }
@@ -1661,6 +1661,38 @@ impl<'a> Parser<'a> {
             TokenKind::PrivateIdent(atom) if self.peek_at(1).kind == TokenKind::In => {
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::String(atom), tok.span))
+            }
+            TokenKind::New if self.peek_at(1).kind == TokenKind::Dot => {
+                let start = self.advance().span;
+                self.advance(); // '.'
+                let tok = self.cur();
+                if let TokenKind::Ident(atom) = tok.kind {
+                    if atom == self.atoms.intern("target") {
+                        let end = self.advance().span;
+                        return Ok(self.arena.alloc_expr(ExprKind::NewTarget, start.merge(end)));
+                    }
+                }
+                Err(ParseError {
+                    message: "expected 'target' after 'new.'".into(),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Import if self.peek_at(1).kind == TokenKind::Dot => {
+                let start = self.advance().span;
+                self.advance(); // '.'
+                let tok = self.cur();
+                if let TokenKind::Ident(atom) = tok.kind {
+                    if atom == self.atoms.intern("meta") {
+                        let end = self.advance().span;
+                        return Ok(self
+                            .arena
+                            .alloc_expr(ExprKind::ImportMeta, start.merge(end)));
+                    }
+                }
+                Err(ParseError {
+                    message: "expected 'meta' after 'import.'".into(),
+                    span: tok.span,
+                })
             }
             TokenKind::Import if self.peek_at(1).kind == TokenKind::LParen => {
                 let start = self.advance().span;
