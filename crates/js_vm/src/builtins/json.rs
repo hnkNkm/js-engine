@@ -34,41 +34,36 @@ fn json_parse(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let input_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let src = if input_val.is_string() {
-        // Replace lone surrogates in the raw input with JSON `\uXXXX` escapes
-        // so the byte-oriented parser can preserve exact UTF-16 code units.
-        let units = js_string_utf16(rt, input_val).unwrap_or_default();
-        let mut out = String::new();
-        let mut i = 0usize;
-        while i < units.len() {
-            let u = units[i];
-            if (0xD800..=0xDBFF).contains(&u) {
-                if let Some(&low) = units.get(i + 1) {
-                    if (0xDC00..=0xDFFF).contains(&low) {
-                        let cp = 0x10000 + (((u - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
-                        if let Some(ch) = char::from_u32(cp) {
-                            out.push(ch);
-                            i += 2;
-                            continue;
-                        }
+    // Replace lone surrogates in the raw input with JSON `\uXXXX` escapes so
+    // the byte-oriented parser can preserve exact UTF-16 code units.
+    let units = json_to_string_spec(rt, realm, input_val)?;
+    let mut src = String::new();
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if let Some(&low) = units.get(i + 1) {
+                if (0xDC00..=0xDFFF).contains(&low) {
+                    let cp = 0x10000 + (((u - 0xD800) as u32) << 10) + (low - 0xDC00) as u32;
+                    if let Some(ch) = char::from_u32(cp) {
+                        src.push(ch);
+                        i += 2;
+                        continue;
                     }
                 }
-                out.push_str(&format!("\\u{u:04X}"));
-                i += 1;
-            } else if (0xDC00..=0xDFFF).contains(&u) {
-                out.push_str(&format!("\\u{u:04X}"));
-                i += 1;
-            } else {
-                if let Some(ch) = char::from_u32(u as u32) {
-                    out.push(ch);
-                }
-                i += 1;
             }
+            src.push_str(&format!("\\u{u:04X}"));
+            i += 1;
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            src.push_str(&format!("\\u{u:04X}"));
+            i += 1;
+        } else {
+            if let Some(ch) = char::from_u32(u as u32) {
+                src.push(ch);
+            }
+            i += 1;
         }
-        out
-    } else {
-        rt.format_value(input_val)
-    };
+    }
     let mut parser = JsonParser {
         bytes: src.as_bytes(),
         src: &src,
@@ -468,16 +463,27 @@ fn json_stringify(
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let indent = match args.get(2).copied() {
-        Some(v) if v.is_number() => {
-            let n = (v.to_number_lossy() as i32).clamp(0, 10) as usize;
-            " ".repeat(n)
-        }
-        Some(v) if v.is_string() => {
-            let s = rt.format_value(v);
-            s.chars().take(10).collect()
-        }
-        _ => String::new(),
+    let replacer = build_json_replacer(
+        rt,
+        realm,
+        args.get(1).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let gap = compute_json_gap(
+        rt,
+        realm,
+        args.get(2).copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let root_mark = rt.roots.len();
+    let holder = if matches!(replacer, JsonReplacer::Function(_)) {
+        let proto = rt.realms[realm.0 as usize].object_proto;
+        let wrapper = rt.heap.alloc_object(Some(proto));
+        let empty_key = rt.atoms.intern("");
+        rt.heap.set_own_property(wrapper, empty_key, value);
+        let holder = JsValue::from_object(wrapper);
+        rt.push_root(holder);
+        holder
+    } else {
+        JsValue::UNDEFINED
     };
     let mut visited = HashSet::new();
     let mut work = 0usize;
@@ -485,18 +491,18 @@ fn json_stringify(
         return Ok(JsValue::UNDEFINED);
     };
     ensure_json_output(rt, out.len())?;
-    Ok(rt.alloc_string_value(&out))
+    Ok(alloc_js_string_utf16(rt, out.units()))
 }
 
 fn stringify_value(
     rt: &mut Runtime,
     realm: RealmId,
-    mut val: JsValue,
-    indent: &str,
+    val: JsValue,
+    key: JsValue,
+    holder: JsValue,
     depth: usize,
-    visited: &mut HashSet<u64>,
-    work: &mut usize,
-) -> Result<Option<String>, VmError> {
+    state: &mut StringifyState,
+) -> Result<Option<Utf16Buf>, VmError> {
     if depth > MAX_JSON_DEPTH {
         return Err(VmError::RangeError(
             "JSON.stringify nesting depth limit exceeded".into(),
@@ -512,17 +518,25 @@ fn stringify_value(
             rt.pop_roots(mark);
             val = converted?;
         }
-    } else if let Some(host_id) = val.as_host_object() {
-        let to_json = rt.host_get_prop(realm, host_id, AtomId::TO_JSON.into())?;
-        if rt.is_callable_value(to_json) {
+        if let JsonReplacer::Function(repl_fn) = *state.replacer {
             let mark = rt.roots.len();
-            rt.push_root(val);
-            let converted = rt.call_value(realm, to_json, val, &[]);
+            rt.push_root(holder);
+            rt.push_root(key);
+            rt.push_root(current);
+            rt.push_root(repl_fn);
+            let res = rt.call_value(realm, repl_fn, holder, &[key, current]);
             rt.pop_roots(mark);
-            val = converted?;
+            current = res?;
         }
     }
 
+fn stringify_serialized(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+    depth: usize,
+    state: &mut StringifyState,
+) -> Result<Option<Utf16Buf>, VmError> {
     if val.is_undefined() || val.is_function() || val.is_symbol() {
         return Ok(None);
     }
@@ -532,69 +546,66 @@ fn stringify_value(
         }
     }
     if val.is_null() {
-        return Ok(Some("null".into()));
+        return Ok(Some(Utf16Buf::from_str("null")));
     }
     if let Some(b) = val.as_bool() {
-        return Ok(Some(if b { "true".into() } else { "false".into() }));
+        return Ok(Some(Utf16Buf::from_str(if b { "true" } else { "false" })));
     }
     if let Some(n) = val.as_number() {
         return Ok(Some(if n.is_finite() {
-            rt.format_value(val)
+            Utf16Buf::from_str(&rt.format_value(val))
         } else {
-            "null".into()
+            Utf16Buf::from_str("null")
         }));
     }
     if val.is_string() {
         let units = js_string_utf16(rt, val).unwrap_or_default();
-        return Ok(Some(escape_json_string_utf16(rt, work, &units)?));
+        let escaped = escape_json_string_utf16(rt, &mut state.work, &units)?;
+        return Ok(Some(Utf16Buf::from_str(&escaped)));
     }
     if let Some(arr_id) = val.as_array() {
         let bits = val.raw_bits();
-        if !visited.insert(bits) {
+        if !state.visited.insert(bits) {
             return Err(VmError::TypeError(
                 "Converting circular structure to JSON".into(),
             ));
         }
         let els = rt.heap.arrays.get(arr_id.0).elements.clone();
         if els.is_empty() {
-            visited.remove(&bits);
-            return Ok(Some("[]".into()));
+            state.visited.remove(&bits);
+            return Ok(Some(Utf16Buf::from_str("[]")));
         }
-        let mut out = String::from("[");
+        let mut out = Utf16Buf::from_str("[");
         let next_depth = depth + 1;
         for (i, el) in els.into_iter().enumerate() {
-            rt.work_step(work)?;
+            rt.work_step(&mut state.work)?;
             if (i & 1023) == 0 {
                 ensure_json_output(rt, out.len())?;
             }
             if i > 0 {
                 out.push(',');
             }
-            if !indent.is_empty() {
+            if !state.gap.is_empty() {
                 out.push('\n');
-                for _ in 0..next_depth {
-                    out.push_str(indent);
-                }
+                out.push_indent(state.gap, next_depth);
             }
             match stringify_value(rt, realm, el, indent, next_depth, visited, work)? {
                 Some(s) => out.push_str(&s),
                 None => out.push_str("null"),
             }
         }
-        if !indent.is_empty() {
+        if !state.gap.is_empty() {
             out.push('\n');
-            for _ in 0..depth {
-                out.push_str(indent);
-            }
+            out.push_indent(state.gap, depth);
         }
         out.push(']');
-        visited.remove(&bits);
+        state.visited.remove(&bits);
         ensure_json_output(rt, out.len())?;
         return Ok(Some(out));
     }
     if let Some(obj_id) = val.as_object() {
         let bits = val.raw_bits();
-        if !visited.insert(bits) {
+        if !state.visited.insert(bits) {
             return Err(VmError::TypeError(
                 "Converting circular structure to JSON".into(),
             ));
@@ -657,74 +668,43 @@ fn stringify_value(
                             out.push_str(indent);
                         }
                     }
-                    out.push_str(&p);
-                }
-                if !indent.is_empty() {
-                    out.push('\n');
-                    for _ in 0..depth {
-                        out.push_str(indent);
-                    }
-                }
-                out.push('}');
-                ensure_json_output(rt, out.len())?;
-                Ok(Some(out))
-            })();
-            rt.pop_roots(mark);
-            visited.remove(&bits);
-            return res;
-        }
-        let keys = rt.heap.own_enumerable_atoms(obj_id);
-        let mut pairs = Vec::new();
-        for a in keys {
-            rt.work_step(work)?;
-            if rt.atoms.get(a).starts_with('\0') {
-                continue;
+                    Ok(())
+                })();
+                rt.pop_roots(mark);
+                res?;
             }
-            let prop_val = rt.get_object_prop_with_getter(realm, obj_id, a.into())?;
-            if let Some(s) =
-                stringify_value(rt, realm, prop_val, indent, next_depth, visited, work)?
-            {
-                let mut entry = match rt.atoms.utf16_units(a) {
-                    Some(units) => {
-                        let units = units.to_vec();
-                        escape_json_string_utf16(rt, work, &units)?
+            _ => {
+                let keys = rt.heap.own_enumerable_atoms(obj_id);
+                for a in keys {
+                    rt.work_step(&mut state.work)?;
+                    if rt.atoms.get(a).starts_with('\0') {
+                        continue;
                     }
                     None => {
                         let k = rt.atoms.get(a).to_string();
                         escape_json_string(rt, work, &k)?
                     }
-                };
-                if indent.is_empty() {
-                    entry.push(':');
-                } else {
-                    entry.push_str(": ");
                 }
-                entry.push_str(&s);
-                pairs.push(entry);
             }
         }
-        visited.remove(&bits);
+        state.visited.remove(&bits);
         if pairs.is_empty() {
-            return Ok(Some("{}".into()));
+            return Ok(Some(Utf16Buf::from_str("{}")));
         }
-        let mut out = String::from("{");
+        let mut out = Utf16Buf::from_str("{");
         for (i, p) in pairs.into_iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            if !indent.is_empty() {
+            if !state.gap.is_empty() {
                 out.push('\n');
-                for _ in 0..next_depth {
-                    out.push_str(indent);
-                }
+                out.push_indent(state.gap, next_depth);
             }
-            out.push_str(&p);
+            out.push_buf(&p);
         }
-        if !indent.is_empty() {
+        if !state.gap.is_empty() {
             out.push('\n');
-            for _ in 0..depth {
-                out.push_str(indent);
-            }
+            out.push_indent(state.gap, depth);
         }
         out.push('}');
         ensure_json_output(rt, out.len())?;
@@ -732,7 +712,7 @@ fn stringify_value(
     }
     if let Some(host_id) = val.as_host_object() {
         let bits = val.raw_bits();
-        if !visited.insert(bits) {
+        if !state.visited.insert(bits) {
             return Err(VmError::TypeError(
                 "Converting circular structure to JSON".into(),
             ));
@@ -755,19 +735,20 @@ fn stringify_value(
                         rt.pop_roots(item_mark);
                         return Err(err);
                     }
-                };
-                rt.push_root(prop_val);
-                let out = stringify_value(rt, realm, prop_val, indent, next_depth, visited, work);
-                rt.pop_roots(item_mark);
-                if let Some(s) = out? {
-                    let mut entry = match rt.atoms.utf16_units(atom) {
-                        Some(units) => {
-                            let units = units.to_vec();
-                            escape_json_string_utf16(rt, work, &units)?
-                        }
-                        None => {
-                            let k = rt.atoms.get(atom).to_string();
-                            escape_json_string(rt, work, &k)?
+                }
+            } else {
+                let keys = rt.host_enumerable_own_keys(realm, host_id, false)?;
+                for key in keys {
+                    rt.work_step(&mut state.work)?;
+                    let PropKey::Atom(atom) = key else {
+                        continue;
+                    };
+                    let item_mark = rt.roots.len();
+                    let prop_val = match rt.host_get_prop(realm, host_id, key) {
+                        Ok(value) => value,
+                        Err(err) => {
+                            rt.pop_roots(item_mark);
+                            return Err(err);
                         }
                     };
                     if indent.is_empty() {
@@ -775,38 +756,32 @@ fn stringify_value(
                     } else {
                         entry.push_str(": ");
                     }
-                    entry.push_str(&s);
-                    pairs.push(entry);
                 }
             }
             if pairs.is_empty() {
-                return Ok(Some("{}".into()));
+                return Ok(Some(Utf16Buf::from_str("{}")));
             }
-            let mut out = String::from("{");
+            let mut out = Utf16Buf::from_str("{");
             for (i, p) in pairs.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                if !indent.is_empty() {
+                if !state.gap.is_empty() {
                     out.push('\n');
-                    for _ in 0..next_depth {
-                        out.push_str(indent);
-                    }
+                    out.push_indent(state.gap, next_depth);
                 }
-                out.push_str(&p);
+                out.push_buf(&p);
             }
-            if !indent.is_empty() {
+            if !state.gap.is_empty() {
                 out.push('\n');
-                for _ in 0..depth {
-                    out.push_str(indent);
-                }
+                out.push_indent(state.gap, depth);
             }
             out.push('}');
             ensure_json_output(rt, out.len())?;
             Ok(Some(out))
         })();
         rt.pop_roots(mark);
-        visited.remove(&bits);
+        state.visited.remove(&bits);
         return res;
     }
     Ok(None)

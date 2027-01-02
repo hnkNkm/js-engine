@@ -3,7 +3,7 @@ use js_common::AtomId;
 use crate::arena::RealmId;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
-use crate::shape::PropertyFlags;
+use crate::shape::{PropKey, PropertyFlags};
 use crate::string::{alloc_js_string_utf16, js_string_utf16};
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -20,6 +20,125 @@ fn string_units(rt: &Runtime, val: JsValue) -> Vec<u16> {
         }
     }
     rt.format_value(val).encode_utf16().collect()
+}
+
+fn require_string_this(rt: &Runtime, this: JsValue) -> Result<JsValue, VmError> {
+    if this.is_string() {
+        return Ok(this);
+    }
+    if let Some(obj_id) = this.as_object() {
+        if let Some(string_val) = rt.string_wrapper_value(obj_id) {
+            return Ok(string_val);
+        }
+    }
+    Err(VmError::TypeError(
+        "String.prototype method called on non-string receiver".into(),
+    ))
+}
+
+fn to_primitive_string_hint(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = val.as_object() else {
+        return Ok(val);
+    };
+    let root = rt.push_root(val);
+    let result = (|| -> Result<JsValue, VmError> {
+        let to_prim = rt.get_object_prop_with_getter(
+            realm,
+            obj_id,
+            PropKey::Symbol(crate::arena::SymbolId::TO_PRIMITIVE),
+        )?;
+        if !to_prim.is_nullish() {
+            if !rt.is_callable_value(to_prim) {
+                return Err(VmError::TypeError("@@toPrimitive is not a function".into()));
+            }
+            let hint_val = rt.alloc_string_value("string");
+            let mark = rt.push_root(hint_val);
+            let res = rt.call_value(realm, to_prim, val, &[hint_val]);
+            rt.pop_roots(mark);
+            let prim = res?;
+            if prim.is_object() || prim.is_array() || prim.is_function() {
+                return Err(VmError::TypeError(
+                    "Cannot convert object to primitive value".into(),
+                ));
+            }
+            return Ok(prim);
+        }
+        for m_atom in [AtomId::TO_STRING, AtomId::VALUE_OF] {
+            let m = rt.get_object_prop_with_getter(realm, obj_id, m_atom.into())?;
+            if rt.is_callable_value(m) {
+                let mark = rt.push_root(m);
+                let res = rt.call_value(realm, m, val, &[]);
+                rt.pop_roots(mark);
+                let prim = res?;
+                if !prim.is_object() && !prim.is_array() && !prim.is_function() {
+                    return Ok(prim);
+                }
+            }
+        }
+        Err(VmError::TypeError(
+            "Cannot convert object to primitive value".into(),
+        ))
+    })();
+    rt.pop_roots(root);
+    result
+}
+
+fn to_string_units_spec(
+    rt: &mut Runtime,
+    realm: RealmId,
+    val: JsValue,
+) -> Result<Vec<u16>, VmError> {
+    let prim = if val.is_object() || val.is_array() || val.is_function() {
+        to_primitive_string_hint(rt, realm, val)?
+    } else {
+        val
+    };
+    if prim.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
+    if prim.is_string() {
+        return Ok(js_string_utf16(rt, prim).unwrap_or_default());
+    }
+    Ok(rt.format_value(prim).encode_utf16().collect())
+}
+
+fn require_this_string_units(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+) -> Result<Vec<u16>, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "String.prototype method called on null or undefined".into(),
+        ));
+    }
+    if this.is_string() {
+        return Ok(js_string_utf16(rt, this).unwrap_or_default());
+    }
+    to_string_units_spec(rt, realm, this)
+}
+
+fn require_this_string_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+) -> Result<JsValue, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "String.prototype method called on null or undefined".into(),
+        ));
+    }
+    if this.is_string() {
+        return Ok(this);
+    }
+    let units = to_string_units_spec(rt, realm, this)?;
+    Ok(alloc_js_string_utf16(rt, &units))
 }
 
 fn ensure_string_output(rt: &mut Runtime, byte_len: usize, message: &str) -> Result<(), VmError> {
@@ -170,7 +289,7 @@ fn invoke_string_replacer_units(
     let res = rt.call_value(realm, repl_fn, JsValue::UNDEFINED, &call_args);
     rt.pop_roots(root);
     let val = res?;
-    Ok(string_units(rt, val))
+    to_string_units_spec(rt, realm, val)
 }
 
 fn expand_string_replacement(
@@ -382,9 +501,10 @@ fn static_raw(
     }
     let mut out: Vec<u16> = Vec::new();
     let subs = if args.len() > 1 { &args[1..] } else { &[] };
-    let mut_append = |rt: &mut Runtime, out: &mut Vec<u16>, val: JsValue| {
-        let units = string_units(rt, val);
+    let mut_append = |rt: &mut Runtime, out: &mut Vec<u16>, val: JsValue| -> Result<(), VmError> {
+        let units = to_string_units_spec(rt, realm, val)?;
         out.extend_from_slice(&units);
+        Ok(())
     };
     let mut work = 0usize;
     if let Some(raw_arr) = raw_val.as_array() {
@@ -395,10 +515,10 @@ fn static_raw(
             if (work & 1023) == 0 {
                 ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
             }
-            mut_append(rt, &mut out, el);
+            mut_append(rt, &mut out, el)?;
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    mut_append(rt, &mut out, sub);
+                    mut_append(rt, &mut out, sub)?;
                 }
             }
         }
@@ -412,10 +532,10 @@ fn static_raw(
             }
             let k_atom = rt.atoms.intern(&i.to_string());
             let el = rt.get_object_prop_with_getter(realm, raw_obj, k_atom.into())?;
-            mut_append(rt, &mut out, el);
+            mut_append(rt, &mut out, el)?;
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    mut_append(rt, &mut out, sub);
+                    mut_append(rt, &mut out, sub)?;
                 }
             }
         }
@@ -430,7 +550,7 @@ fn static_raw(
             out.push(unit);
             if i + 1 < len {
                 if let Some(&sub) = subs.get(i) {
-                    mut_append(rt, &mut out, sub);
+                    mut_append(rt, &mut out, sub)?;
                 }
             }
         }
@@ -445,31 +565,16 @@ fn proto_to_string(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if this.is_string() {
-        return Ok(this);
-    }
-    if let Some(obj_id) = this.as_object() {
-        if let Some(string_val) = rt.string_wrapper_value(obj_id) {
-            return Ok(string_val);
-        }
-    }
-    let s = rt.format_value(this);
-    Ok(rt.alloc_string_value(&s))
+    require_string_this(rt, this)
 }
 
 fn proto_value_of(
-    _rt: &mut Runtime,
+    rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    if this.is_string() {
-        Ok(this)
-    } else {
-        Err(VmError::TypeError(
-            "String.prototype.valueOf called on non-string".into(),
-        ))
-    }
+    require_string_this(rt, this)
 }
 
 fn proto_char_at(
@@ -485,7 +590,7 @@ fn proto_char_at(
     if idx < 0 {
         return Ok(JsValue::EMPTY_STR);
     }
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     if (idx as usize) >= units.len() {
         return Ok(JsValue::EMPTY_STR);
     }
@@ -508,7 +613,7 @@ fn proto_char_code_at(
     if idx < 0 {
         return Ok(JsValue::NAN);
     }
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     match units.get(idx as usize) {
         Some(&u) => Ok(JsValue::from_int32(u as i32)),
         None => Ok(JsValue::NAN),
@@ -528,7 +633,7 @@ fn proto_code_point_at(
     if idx < 0 {
         return Ok(JsValue::UNDEFINED);
     }
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let Some(&unit) = units.get(idx as usize) else {
         return Ok(JsValue::UNDEFINED);
     };
@@ -551,7 +656,7 @@ fn proto_at(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let len = units.len() as i64;
     let raw = args
         .first()
@@ -582,7 +687,7 @@ fn proto_slice(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let len = units.len();
     let start = args
         .first()
@@ -606,7 +711,7 @@ fn proto_substring(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let len = units.len();
     let mut start = args
         .first()
@@ -629,7 +734,7 @@ fn proto_substr(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let len = units.len() as isize;
     let mut start = args
         .first()
@@ -658,10 +763,15 @@ fn proto_substr(
     Ok(alloc_js_string_utf16(rt, &units[s_idx..e_idx]))
 }
 
-fn arg_string_units(rt: &Runtime, args: &[JsValue], index: usize) -> Vec<u16> {
+fn arg_string_units(
+    rt: &mut Runtime,
+    realm: RealmId,
+    args: &[JsValue],
+    index: usize,
+) -> Result<Vec<u16>, VmError> {
     match args.get(index) {
-        Some(&v) => string_units(rt, v),
-        None => "undefined".encode_utf16().collect(),
+        Some(&v) => to_string_units_spec(rt, realm, v),
+        None => Ok("undefined".encode_utf16().collect()),
     }
 }
 
@@ -705,8 +815,8 @@ fn proto_index_of(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay_units = string_units(rt, this);
-    let needle_units = arg_string_units(rt, args, 0);
+    let hay_units = require_this_string_units(rt, _r, this)?;
+    let needle_units = arg_string_units(rt, _r, args, 0)?;
     let from = clamp_start_position(args, 1, hay_units.len());
     if needle_units.is_empty() {
         return Ok(JsValue::from_int32(from.min(hay_units.len()) as i32));
@@ -730,8 +840,8 @@ fn proto_last_index_of(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay_units = string_units(rt, this);
-    let needle_units = arg_string_units(rt, args, 0);
+    let hay_units = require_this_string_units(rt, _r, this)?;
+    let needle_units = arg_string_units(rt, _r, args, 0)?;
     let pos = match args.get(1) {
         None => f64::INFINITY,
         Some(v) if v.is_undefined() => f64::INFINITY,
@@ -775,8 +885,8 @@ fn proto_includes(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay_units = string_units(rt, this);
-    let needle_units = arg_string_units(rt, args, 0);
+    let hay_units = require_this_string_units(rt, _r, this)?;
+    let needle_units = arg_string_units(rt, _r, args, 0)?;
     let from = clamp_start_position(args, 1, hay_units.len());
     if from > hay_units.len() {
         return Ok(JsValue::from_bool(false));
@@ -792,8 +902,8 @@ fn proto_starts_with(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay_units = string_units(rt, this);
-    let needle_units = arg_string_units(rt, args, 0);
+    let hay_units = require_this_string_units(rt, _r, this)?;
+    let needle_units = arg_string_units(rt, _r, args, 0)?;
     let start = clamp_start_position(args, 1, hay_units.len());
     let matches = start + needle_units.len() <= hay_units.len()
         && hay_units[start..start + needle_units.len()] == needle_units[..];
@@ -806,16 +916,22 @@ fn proto_ends_with(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let hay_units = string_units(rt, this);
-    let needle_units = arg_string_units(rt, args, 0);
+    let hay_units = require_this_string_units(rt, _r, this)?;
+    let needle_units = arg_string_units(rt, _r, args, 0)?;
     let end = clamp_end_position(args, 1, hay_units.len());
     let matches =
         needle_units.len() <= end && hay_units[end - needle_units.len()..end] == needle_units[..];
     Ok(JsValue::from_bool(matches))
 }
 
-fn trim_with(rt: &mut Runtime, this: JsValue, start: bool, end: bool) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+fn trim_with(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    start: bool,
+    end: bool,
+) -> Result<JsValue, VmError> {
+    let units = require_this_string_units(rt, realm, this)?;
     let (from, to) = trim_units(&units, start, end);
     if from >= to {
         Ok(JsValue::EMPTY_STR)
@@ -830,7 +946,7 @@ fn proto_trim(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    trim_with(rt, this, true, true)
+    trim_with(rt, _r, this, true, true)
 }
 
 fn proto_trim_start(
@@ -839,7 +955,7 @@ fn proto_trim_start(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    trim_with(rt, this, true, false)
+    trim_with(rt, _r, this, true, false)
 }
 
 fn proto_trim_end(
@@ -848,7 +964,7 @@ fn proto_trim_end(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    trim_with(rt, this, false, true)
+    trim_with(rt, _r, this, false, true)
 }
 
 fn proto_to_lower(
@@ -857,7 +973,7 @@ fn proto_to_lower(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let mapped = map_case_units(&units, false);
     Ok(alloc_js_string_utf16(rt, &mapped))
 }
@@ -868,7 +984,7 @@ fn proto_to_upper(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let mapped = map_case_units(&units, true);
     Ok(alloc_js_string_utf16(rt, &mapped))
 }
@@ -879,7 +995,7 @@ fn proto_repeat(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let n = args.first().map(|v| v.to_number_lossy()).unwrap_or(0.0);
     if !n.is_finite() || n < 0.0 {
         return Err(VmError::RangeError("invalid repeat count".into()));
@@ -952,10 +1068,10 @@ fn proto_pad_start(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let target = pad_target(args)?;
     let fill_units = match args.get(1) {
-        Some(v) if !v.is_undefined() => string_units(rt, *v),
+        Some(v) if !v.is_undefined() => to_string_units_spec(rt, _r, *v)?,
         _ => vec![u16::from(b' ')],
     };
     let cur_len = units.len();
@@ -975,10 +1091,10 @@ fn proto_pad_end(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, _r, this)?;
     let target = pad_target(args)?;
     let fill_units = match args.get(1) {
-        Some(v) if !v.is_undefined() => string_units(rt, *v),
+        Some(v) if !v.is_undefined() => to_string_units_spec(rt, _r, *v)?,
         _ => vec![u16::from(b' ')],
     };
     let cur_len = units.len();
@@ -1051,7 +1167,7 @@ fn proto_split(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     let sep_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(method) = crate::builtins::regexp::get_symbol_method(
         rt,
@@ -1070,7 +1186,7 @@ fn proto_split(
         return Ok(JsValue::from_array(rt.heap.alloc_array(vec![string_val])));
     }
     let s_units = string_units(rt, string_val);
-    let sep_units = string_units(rt, sep_val);
+    let sep_units = to_string_units_spec(rt, realm, sep_val)?;
     let root = rt.roots.len();
     let mut parts: Vec<JsValue> = Vec::new();
     let mut work = 0usize;
@@ -1120,7 +1236,7 @@ fn proto_replace(
 ) -> Result<JsValue, VmError> {
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     if let Some(method) = crate::builtins::regexp::get_symbol_method(
         rt,
         realm,
@@ -1137,13 +1253,13 @@ fn proto_replace(
     }
     let repl_fn = repl_val.is_function().then_some(repl_val);
     let s_units = string_units(rt, string_val);
-    let search_units = string_units(rt, search_val);
+    let search_units = to_string_units_spec(rt, realm, search_val)?;
     if let Some(pos) = find_units_from(&s_units, &search_units, 0) {
         let end = pos + search_units.len();
         let repl_units = match repl_fn {
             Some(f) => invoke_string_replacer_units(rt, realm, f, &s_units, pos, end)?,
             None => {
-                let repl_src = string_units(rt, repl_val);
+                let repl_src = to_string_units_spec(rt, realm, repl_val)?;
                 expand_string_replacement(rt, &repl_src, &s_units, pos, end)?
             }
         };
@@ -1165,7 +1281,7 @@ fn proto_replace_all(
 ) -> Result<JsValue, VmError> {
     let search_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let repl_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     if let Some(method) = crate::builtins::regexp::get_symbol_method(
         rt,
         realm,
@@ -1189,9 +1305,9 @@ fn proto_replace_all(
     }
     let repl_fn = repl_val.is_function().then_some(repl_val);
     let s_units = string_units(rt, string_val);
-    let search_units = string_units(rt, search_val);
+    let search_units = to_string_units_spec(rt, realm, search_val)?;
     let fixed_repl = if repl_fn.is_none() {
-        Some(string_units(rt, repl_val))
+        Some(to_string_units_spec(rt, realm, repl_val)?)
     } else {
         None
     };
@@ -1252,7 +1368,7 @@ fn proto_match(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(method) =
         crate::builtins::regexp::get_symbol_method(rt, realm, arg, crate::arena::SymbolId::MATCH)?
@@ -1284,7 +1400,7 @@ fn proto_match_all(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if crate::builtins::regexp::is_regexp(rt, realm, arg)?
         && !crate::builtins::regexp::flags_contains_g(rt, realm, arg)?
@@ -1326,7 +1442,7 @@ fn proto_search(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let string_val = crate::builtins::regexp::to_string_value(rt, realm, this)?;
+    let string_val = require_this_string_value(rt, realm, this)?;
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if let Some(method) =
         crate::builtins::regexp::get_symbol_method(rt, realm, arg, crate::arena::SymbolId::SEARCH)?
@@ -1358,11 +1474,11 @@ fn proto_concat(
     this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let mut out = string_units(rt, this);
+    let mut out = require_this_string_units(rt, _r, this)?;
     let mut work = 0usize;
     for &a in args {
         rt.work_step(&mut work)?;
-        out.extend_from_slice(&string_units(rt, a));
+        out.extend_from_slice(&to_string_units_spec(rt, _r, a)?);
         if (work & 1023) == 0 {
             ensure_string_output(rt, out.len().saturating_mul(2), "Invalid string length")?;
         }
@@ -1377,7 +1493,7 @@ fn proto_string_iterator(
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
-    let units = string_units(rt, this);
+    let units = require_this_string_units(rt, realm, this)?;
     let root = rt.roots.len();
     let mut chars = Vec::new();
     let mut work = 0usize;
