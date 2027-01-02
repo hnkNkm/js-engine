@@ -139,6 +139,12 @@ pub trait HostObject: Any {
     fn trace(&self, tracer: &mut dyn TraceSink);
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalLexicalBinding {
+    pub value: JsValue,
+    pub is_const: bool,
+}
+
 #[derive(Debug)]
 pub struct RealmData {
     pub id: RealmId,
@@ -171,7 +177,11 @@ pub struct RealmData {
     pub eval_error_proto: ObjectId,
     pub aggregate_error_proto: ObjectId,
     pub global_object: ObjectId,
-    pub globals: HashMap<AtomId, JsValue>,
+    /// Script top-level `let`/`const`/`class` bindings. These live in the global
+    /// lexical environment and intentionally shadow (but do not become) properties
+    /// of `global_object`. `value == JsValue::TDZ` means the binding is declared
+    /// but not yet initialized.
+    pub global_lexicals: HashMap<AtomId, GlobalLexicalBinding>,
     pub module_cache: HashMap<String, ObjectId>,
 }
 

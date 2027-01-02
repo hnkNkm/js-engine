@@ -23,8 +23,8 @@ use crate::builtins::promise::{
     PromiseState,
 };
 use crate::embedder::{
-    HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue, RealmData,
-    StdoutHostHooks, VmError,
+    GlobalLexicalBinding, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,
+    RealmData, StdoutHostHooks, VmError,
 };
 use crate::gc::{GcNode, TraceSink, Tracer};
 use crate::heap::{
@@ -174,7 +174,7 @@ impl Runtime {
             eval_error_proto,
             aggregate_error_proto,
             global_object,
-            globals: HashMap::new(),
+            global_lexicals: HashMap::new(),
             module_cache: HashMap::new(),
         });
         install_default_builtins(self, id);
@@ -209,15 +209,30 @@ impl Runtime {
     }
 
     pub fn set_global(&mut self, realm: RealmId, name: AtomId, value: JsValue) {
-        self.realms[realm.0 as usize].globals.insert(name, value);
+        let global_obj = self.realms[realm.0 as usize].global_object;
+        self.heap.set_own_property_with_flags(
+            global_obj,
+            name.into(),
+            value,
+            PropertyFlags::BUILTIN_METHOD,
+        );
     }
 
     pub fn get_global(&self, realm: RealmId, name: AtomId) -> JsValue {
-        self.realms[realm.0 as usize]
-            .globals
-            .get(&name)
-            .copied()
-            .unwrap_or(JsValue::UNDEFINED)
+        if let Some(binding) = self.realms[realm.0 as usize].global_lexicals.get(&name) {
+            return if binding.value.is_tdz() {
+                JsValue::UNDEFINED
+            } else {
+                binding.value
+            };
+        }
+        let global_obj = self.realms[realm.0 as usize].global_object;
+        let value = self.heap.get_property_key(global_obj, name.into());
+        if value.is_accessor() {
+            JsValue::UNDEFINED
+        } else {
+            value
+        }
     }
 
     pub fn push_root(&mut self, value: JsValue) -> usize {
@@ -831,6 +846,7 @@ impl Runtime {
             self.heap.register_proto(proto);
         }
         let entry_proto_id = base_proto_id + entry_local;
+        self.precheck_global_declarations(realm, entry_proto_id)?;
         let max_regs = self.heap.protos[entry_proto_id as usize].max_regs as usize;
         let reg_base = self.regs.len();
         self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
@@ -862,6 +878,54 @@ impl Runtime {
             }
         }
         result
+    }
+
+    fn precheck_global_declarations(&self, realm: RealmId, proto_id: u32) -> Result<(), VmError> {
+        let proto = &self.heap.protos[proto_id as usize];
+        let realm_data = &self.realms[realm.0 as usize];
+        let global_obj = realm_data.global_object;
+        let mut pc = 0usize;
+        while pc < proto.code.len() {
+            let inst = proto.code[pc];
+            match inst.op() {
+                OpCode::DeclareGlobalLexical => {
+                    if let Constant::Atom(atom) = proto.constants[inst.bx() as usize] {
+                        let name = self.atoms.get(atom);
+                        if realm_data.global_lexicals.contains_key(&atom) {
+                            return Err(VmError::SyntaxError(format!(
+                                "Identifier '{name}' has already been declared"
+                            )));
+                        }
+                        if let Some((_, flags)) =
+                            self.heap.lookup_own_property_entry(global_obj, atom.into())
+                        {
+                            if !flags.is_configurable() {
+                                return Err(VmError::SyntaxError(format!(
+                                    "Identifier '{name}' has already been declared"
+                                )));
+                            }
+                        }
+                    }
+                    pc += 1;
+                }
+                OpCode::DeclareGlobalVar => {
+                    if let Constant::Atom(atom) = proto.constants[inst.bx() as usize] {
+                        if realm_data.global_lexicals.contains_key(&atom) {
+                            let name = self.atoms.get(atom);
+                            return Err(VmError::SyntaxError(format!(
+                                "Identifier '{name}' has already been declared"
+                            )));
+                        }
+                    }
+                    pc += 1;
+                }
+                OpCode::GetProp | OpCode::SetProp | OpCode::NewRegExp | OpCode::DefineAccessor => {
+                    pc += 2
+                }
+                _ => pc += 1,
+            }
+        }
+        Ok(())
     }
 
     pub fn call_value(
@@ -1287,8 +1351,8 @@ impl Runtime {
             tracer.mark_object(realm.eval_error_proto);
             tracer.mark_object(realm.aggregate_error_proto);
             tracer.mark_object(realm.global_object);
-            for &val in realm.globals.values() {
-                tracer.mark_value(val);
+            for binding in realm.global_lexicals.values() {
+                tracer.mark_value(binding.value);
             }
             for &mod_obj in realm.module_cache.values() {
                 tracer.mark_object(mod_obj);
@@ -2218,7 +2282,170 @@ impl Runtime {
                     else {
                         unreachable!("GetGlobal expects atom constant");
                     };
-                    self.regs[reg_base + a] = self.get_global(realm, atom);
+                    if let Some(binding) = self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .get(&atom)
+                        .copied()
+                    {
+                        if binding.value.is_tdz() {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!(
+                                    "cannot access '{name}' before initialization"
+                                )))
+                            );
+                        }
+                        self.regs[reg_base + a] = binding.value;
+                    } else {
+                        let global_obj = self.realms[realm.0 as usize].global_object;
+                        if self.heap.has_property(global_obj, atom.into()) {
+                            let val = try_vm!(
+                                realm,
+                                self.get_object_prop_with_getter(realm, global_obj, atom.into())
+                            );
+                            self.regs[reg_base + a] = val;
+                        } else {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!("{name} is not defined")))
+                            );
+                        }
+                    }
+                }
+                OpCode::GetGlobalOrUndef => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("GetGlobalOrUndef expects atom constant");
+                    };
+                    if let Some(binding) = self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .get(&atom)
+                        .copied()
+                    {
+                        if binding.value.is_tdz() {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!(
+                                    "cannot access '{name}' before initialization"
+                                )))
+                            );
+                        }
+                        self.regs[reg_base + a] = binding.value;
+                    } else {
+                        let global_obj = self.realms[realm.0 as usize].global_object;
+                        if self.heap.has_property(global_obj, atom.into()) {
+                            let val = try_vm!(
+                                realm,
+                                self.get_object_prop_with_getter(realm, global_obj, atom.into())
+                            );
+                            self.regs[reg_base + a] = val;
+                        } else {
+                            self.regs[reg_base + a] = JsValue::UNDEFINED;
+                        }
+                    }
+                }
+                OpCode::DeclareGlobalVar => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("DeclareGlobalVar expects atom constant");
+                    };
+                    if self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .contains_key(&atom)
+                    {
+                        let name = self.atoms.get(atom).to_string();
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(format!(
+                                "Identifier '{name}' has already been declared"
+                            )))
+                        );
+                    }
+                    let global_obj = self.realms[realm.0 as usize].global_object;
+                    if !self.heap.has_own_property(global_obj, atom.into()) {
+                        if self.heap.is_extensible(global_obj) {
+                            self.heap.set_own_property_with_flags(
+                                global_obj,
+                                atom.into(),
+                                JsValue::UNDEFINED,
+                                PropertyFlags::GLOBAL_VAR,
+                            );
+                        } else {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::SyntaxError(format!(
+                                    "Cannot declare global variable '{name}'"
+                                )))
+                            );
+                        }
+                    }
+                }
+                OpCode::DeclareGlobalLexical => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("DeclareGlobalLexical expects atom constant");
+                    };
+                    let is_const = inst.a() != 0;
+                    let name = self.atoms.get(atom).to_string();
+                    if self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .contains_key(&atom)
+                    {
+                        try_vm!(
+                            realm,
+                            Err(VmError::SyntaxError(format!(
+                                "Identifier '{name}' has already been declared"
+                            )))
+                        );
+                    }
+                    let global_obj = self.realms[realm.0 as usize].global_object;
+                    if let Some((_, flags)) =
+                        self.heap.lookup_own_property_entry(global_obj, atom.into())
+                    {
+                        if !flags.is_configurable() {
+                            try_vm!(
+                                realm,
+                                Err(VmError::SyntaxError(format!(
+                                    "Identifier '{name}' has already been declared"
+                                )))
+                            );
+                        }
+                    }
+                    self.realms[realm.0 as usize].global_lexicals.insert(
+                        atom,
+                        GlobalLexicalBinding {
+                            value: JsValue::TDZ,
+                            is_const,
+                        },
+                    );
+                }
+                OpCode::InitGlobalLexical => {
+                    let Constant::Atom(atom) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("InitGlobalLexical expects atom constant");
+                    };
+                    let val = self.regs[reg_base + a];
+                    self.heap.write_barrier(val);
+                    let realm_data = &mut self.realms[realm.0 as usize];
+                    if let Some(binding) = realm_data.global_lexicals.get_mut(&atom) {
+                        binding.value = val;
+                    } else {
+                        realm_data.global_lexicals.insert(
+                            atom,
+                            GlobalLexicalBinding {
+                                value: val,
+                                is_const: false,
+                            },
+                        );
+                    }
                 }
                 OpCode::SetGlobal => {
                     let Constant::Atom(atom) =
@@ -2227,7 +2454,45 @@ impl Runtime {
                         unreachable!("SetGlobal expects atom constant");
                     };
                     let val = self.regs[reg_base + a];
-                    self.set_global(realm, atom, val);
+                    if let Some(binding) = self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .get(&atom)
+                        .copied()
+                    {
+                        if binding.value.is_tdz() {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::ReferenceError(format!(
+                                    "cannot access '{name}' before initialization"
+                                )))
+                            );
+                        }
+                        if binding.is_const {
+                            let name = self.atoms.get(atom).to_string();
+                            try_vm!(
+                                realm,
+                                Err(VmError::TypeError(format!(
+                                    "Assignment to constant variable '{name}'"
+                                )))
+                            );
+                        }
+                        self.heap.write_barrier(val);
+                        if let Some(binding) =
+                            self.realms[realm.0 as usize].global_lexicals.get_mut(&atom)
+                        {
+                            binding.value = val;
+                        }
+                    } else {
+                        // Sloppy-mode unresolved assignment creates a property on the
+                        // global object. Strict-mode scripts (a later phase) will need
+                        // to reject this path with a ReferenceError.
+                        let global_obj = self.realms[realm.0 as usize].global_object;
+                        try_vm!(
+                            realm,
+                            self.set_object_prop_with_setter(realm, global_obj, atom.into(), val)
+                        );
+                    }
                 }
                 OpCode::Closure => {
                     try_vm!(realm, self.gc_safepoint());
@@ -2850,6 +3115,23 @@ impl Runtime {
                     let key_val = self.regs[reg_base + inst.b() as usize];
                     let val = self.regs[reg_base + inst.c() as usize];
                     try_vm!(realm, self.eval_set_elem(realm, obj_val, key_val, val));
+                }
+                OpCode::DeleteGlobal => {
+                    let Constant::Atom(key) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    else {
+                        unreachable!("DeleteGlobal expects atom constant");
+                    };
+                    let ok = if self.realms[realm.0 as usize]
+                        .global_lexicals
+                        .contains_key(&key)
+                    {
+                        false
+                    } else {
+                        let global_obj = self.realms[realm.0 as usize].global_object;
+                        self.heap.delete_own_property(global_obj, key.into())
+                    };
+                    self.regs[reg_base + a] = JsValue::from_bool(ok);
                 }
                 OpCode::DeleteProp => {
                     let Constant::Atom(key) =

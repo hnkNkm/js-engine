@@ -617,6 +617,22 @@ impl Heap {
         true
     }
 
+    pub fn has_own_property(&self, obj_id: ObjectId, key: PropKey) -> bool {
+        let rec = self.objects.get(obj_id.0);
+        self.shapes.lookup_entry(rec.shape, key).is_some()
+    }
+
+    pub fn lookup_own_property_entry(
+        &self,
+        obj_id: ObjectId,
+        key: PropKey,
+    ) -> Option<(JsValue, PropertyFlags)> {
+        let rec = self.objects.get(obj_id.0);
+        let entry = self.shapes.lookup_entry(rec.shape, key)?;
+        let val = self.prop_slots.get(rec.slots.0).values[entry.offset as usize];
+        Some((val, entry.flags))
+    }
+
     pub fn has_property(&self, obj_id: ObjectId, key: PropKey) -> bool {
         let mut cur = Some(obj_id);
         let mut hops = 0usize;

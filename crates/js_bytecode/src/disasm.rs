@@ -52,12 +52,25 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::LoadTdz
             | OpCode::LoadThis
             | OpCode::CheckTdz
-            | OpCode::CloseUpvalues
             | OpCode::NewObject
             | OpCode::Throw
             | OpCode::Return
-            | OpCode::LoadArguments => {
+            | OpCode::LoadArguments
+            | OpCode::LoadNewTarget
+            | OpCode::LoadImportMeta => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} r{}", op.name(), inst.a());
+            }
+            OpCode::CloseUpvalues | OpCode::LoadTdzWide | OpCode::CheckTdzWide => {
+                let _ = writeln!(out, "  {pc:04}  {:<18} slot[{}]", op.name(), inst.bx());
+            }
+            OpCode::GetLocalWide | OpCode::SetLocalWide => {
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} r{}, slot[{}]",
+                    op.name(),
+                    inst.a(),
+                    inst.bx()
+                );
             }
             OpCode::LoadBool => {
                 let _ = writeln!(
@@ -77,10 +90,25 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
                     inst.sbx()
                 );
             }
+            OpCode::DeclareGlobalLexical => {
+                let c = format_const(proto.constants.get(inst.bx() as usize), atoms);
+                let kind = if inst.a() != 0 { "const" } else { "let" };
+                let _ = writeln!(
+                    out,
+                    "  {pc:04}  {:<18} {kind}, k[{}] ({})",
+                    op.name(),
+                    inst.bx(),
+                    c
+                );
+            }
             OpCode::LoadConst
             | OpCode::GetGlobal
+            | OpCode::GetGlobalOrUndef
+            | OpCode::DeclareGlobalVar
+            | OpCode::InitGlobalLexical
             | OpCode::SetGlobal
             | OpCode::DeleteProp
+            | OpCode::DeleteGlobal
             | OpCode::ImportModule
             | OpCode::ExportBinding => {
                 let c = format_const(proto.constants.get(inst.bx() as usize), atoms);

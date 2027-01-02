@@ -17,8 +17,8 @@ pub use arena::{
     NativeFnId, ObjectId, PropStorageId, RealmId, ShapeId, StringId, SymbolId, UpvalueId,
 };
 pub use embedder::{
-    BufferHostHooks, HostHooks, HostObject, InterruptHandle, MicrotaskJob, MicrotaskQueue,
-    RealmData, StdoutHostHooks, VmError,
+    BufferHostHooks, GlobalLexicalBinding, HostHooks, HostObject, InterruptHandle, MicrotaskJob,
+    MicrotaskQueue, RealmData, StdoutHostHooks, VmError,
 };
 pub use gc::{GcNode, TraceSink};
 pub use heap::{NativeFn, ObjectRecord};

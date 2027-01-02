@@ -40,8 +40,8 @@ UTF-8 source
 
 ### Runtime / Realm and global state
 - `Runtime` (`crates/js_vm/src/vm.rs`) owns `atoms: AtomTable`, `heap: Heap`, `realms: Vec<RealmData>`, `hooks: Box<dyn HostHooks>`, `microtasks: MicrotaskQueue`, `interrupt: InterruptHandle`, register/frame stacks, roots, module stack, and GC phase.
-- `RealmData` (`crates/js_vm/src/embedder.rs`) owns per-realm prototypes, `global_object`, `globals: HashMap<AtomId, JsValue>`, and `module_cache`.
-- **Important**: script globals live in `RealmData.globals`, not on `global_object`. `globalThis` points at the separate `global_object`; built-ins and top-level script declarations are inserted into `globals`, so they are not automatically properties of `globalThis`.
+- `RealmData` (`crates/js_vm/src/embedder.rs`) owns per-realm prototypes, `global_object`, `global_lexicals: HashMap<AtomId, GlobalLexicalBinding>`, `module_cache`, and `promise_rejection_tracker`.
+- **Important**: the realm's `global_object` is the single source of truth for global object bindings (`globalThis`, built-ins, `var`/function declarations, host globals set via `set_global`/`set_global_str`, and global property assignments). Script top-level `let`/`const`/`class` bindings live in `global_lexicals`, shadow the global object from identifier lookup, are not exposed as `globalThis` properties, and support TDZ (`JsValue::TDZ`) plus const assignment checks. Missing identifier reads throw `ReferenceError`; `typeof` compiles to `GetGlobalOrUndef` so undeclared names yield `"undefined"` without throwing.
 
 ### Value, heap, and object model
 - `JsValue(u64)` (`crates/js_vm/src/value.rs`) is a NaN-boxed value: canonical NaN, inline ASCII SSO strings (1–6 bytes), and tagged 16-bit sub-tag + 32-bit arena ID. Tags include Undefined/Null/Boolean/TDZ/EmptyString/Int32/AtomString/HeapString/Object/Array/Function/NativeFn/HostObject/Symbol/Accessor/BigInt.
@@ -57,10 +57,10 @@ UTF-8 source
 - `FunctionProto::nested_protos` are chunk-relative IDs; `Runtime::execute_chunk` patches them by the chunk's base proto ID.
 - Exception handling uses `ExceptionHandler` tables + `try_vm!` in `run_loop`; `VmError::{Interrupted, OutOfMemory}` are uncatchable.
 - Fuel: `DEFAULT_MAX_FUEL = 10_000_000`; decremented on calls/backward jumps via `tick_fuel`. `InterruptHandle` wraps `Arc<AtomicBool>` for cross-thread interruption. Fuel resets only at top-level `execute_chunk` when the frame stack is empty; nested module execution does not reset it.
-- Script vs module compilation: script top-level declarations compile to global stores (`SetGlobal` into `RealmData.globals`); module top-level declarations are local registers; `import`/`export` compile to `ImportModule`/`ExportBinding`/`ImportAsync`. `eval_module` inserts the namespace into `module_cache` before execution for cycles; imported bindings are copied property values (not live bindings).
+- Script vs module compilation: script compilation emits `DeclareGlobalLexical` (TDZ prelude) / `InitGlobalLexical` for top-level lexical bindings and `DeclareGlobalVar` / `SetGlobal` for global object properties; module top-level declarations (including `var`) are local registers; `import`/`export` compile to `ImportModule`/`ExportBinding`/`ImportAsync`. Redeclaration conflicts are compile-time `SyntaxError`s (and are checked against existing realm globals before script execution). `eval_module` inserts the namespace into `module_cache` before execution for cycles; imported bindings are copied property values (not live bindings).
 
 ### GC and async
-- Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping → Idle` via `Runtime::gc_step(work_budget)`; `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces `max_heap_objects` (`VmError::OutOfMemory`). Roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, realm prototypes/globals, microtasks, async/generator frames, and `HostObject::trace`.
+- Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping → Idle` via `Runtime::gc_step(work_budget)`; `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces `max_heap_objects` (`VmError::OutOfMemory`). Roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, realm prototypes/global object/global lexical bindings, microtasks, async/generator frames, and `HostObject::trace`.
 - `Heap::write_barrier` buffers mutations during incremental marking. Ephemeron handling marks `WeakMap` values when keys are live; sweep prunes dead weak keys and clears `WeakRef`.
 - **No Rust async**: JS async is explicit `MicrotaskQueue` jobs (`Call`, `PromiseReaction`, `ResumeAsync`) + `SuspendedAsyncFrame` / `GeneratorState`. Embedders and tests must call `Runtime::drain_microtasks(realm)` to run Promise reactions and async continuations.
 - `HostHooks` (`console_log`, `now_millis`, `load_module`) is injected via `Runtime::new(Box<dyn HostHooks>)`. Built-in implementations: `StdoutHostHooks` (default), `BufferHostHooks` (deterministic tests), `CliHostHooks`, `Test262Hooks`.
@@ -78,12 +78,12 @@ UTF-8 source
 | `crates/js_bytecode/src/` | `isa.rs` (opcodes, 32-bit instruction), `chunk.rs` (constants/protos/exception handlers), `compiler.rs` (scope/TDZ/upvalue/class/module compiler), `disasm.rs`. |
 | `crates/js_vm/src/` | Core VM: `vm.rs` (`Runtime`, dispatch loop, exceptions, GC, async/generators, property access), `heap.rs`, `shape.rs`, `arena.rs`, `value.rs`, `gc.rs`, `embedder.rs`, `string.rs`, `bigint.rs`, `regexp.rs`, `lib.rs`. |
 | `crates/js_vm/src/builtins/` | One file per built-in family (`object.rs`, `array.rs`, `string.rs`, `number_math.rs`, `promise.rs`, `collections.rs`, `typed_array.rs`, `proxy_reflect.rs`, `weak.rs`, `clone.rs`, etc.); `mod.rs` defines `install_default_builtins` and `define_method` helpers. |
-| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage10_weakref_clone.rs` (49 `#[test]` functions). |
+| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage12_global_environment.rs` (`stage12_global_environment.rs` covers globalThis unification, ReferenceError/typeof, script lexical TDZ/const, redeclaration, GC roots, and module isolation). |
 | `crates/js_vm/examples/browser_dom.rs` | Reference embedder: DOM-like `HostObject`s, prototypes, `instanceof`, events, promises, GC tracing. |
 | `crates/js_cli/src/main.rs` | Standalone CLI/REPL, `CliHostHooks` file module loader, execution flags. |
 | `crates/js_ffi/src/lib.rs` | C ABI (`rlib`/`staticlib`/`cdylib`) + inline ABI tests; sole `unsafe` site. |
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
-| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (57 `.js` files under `built-ins/` and `language/`). |
+| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (61 `.js` files under `built-ins/` and `language/`). |
 | `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
 | `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates, Nix devshell/package, direnv (`use flake`). |
 
@@ -205,12 +205,12 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 - **Locations**:
   - `crates/js_common/src/{atom.rs,span.rs,string_util.rs}` — inline unit tests (atoms, spans/diagnostics incl. UTF-8 boundary clamping, string encoding).
   - `crates/js_syntax/src/{lexer.rs,parser.rs}` — inline unit tests (14 tests: lexer/ASI/templates/regex/private names; parser precedence/ASI/arrows/destructuring/modules/classes/errors).
-  - `crates/js_bytecode/src/{isa.rs,compiler.rs}` — inline unit tests (8 tests: ISA encoding, compiler/upvalues/modules/errors, disassembler).
-  - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage10_weakref_clone.rs`; `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations.
+  - `crates/js_bytecode/src/{isa.rs,compiler.rs}` — inline unit tests (10 tests: ISA encoding, compiler/upvalues/modules/errors, script lexical redeclaration checks, module `var` locality, disassembler).
+  - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage12_global_environment.rs`; `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations.
   - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
   - `crates/js_ffi/src/lib.rs` — 2 inline C ABI tests.
   - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
-  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (57 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 55`.
+  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (61 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 55`.
   - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.
   - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
 - **Test conventions**:

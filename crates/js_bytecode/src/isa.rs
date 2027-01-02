@@ -93,6 +93,17 @@ pub enum OpCode {
     Yield = 81,
     ImportAsync = 82,
     InitTemplateObject = 83,
+    GetGlobalOrUndef = 84,
+    DeclareGlobalVar = 85,
+    GetLocalWide = 86,
+    SetLocalWide = 87,
+    LoadTdzWide = 88,
+    CheckTdzWide = 89,
+    LoadNewTarget = 90,
+    LoadImportMeta = 91,
+    DeclareGlobalLexical = 92,
+    InitGlobalLexical = 93,
+    DeleteGlobal = 94,
 }
 
 impl OpCode {
@@ -183,6 +194,17 @@ impl OpCode {
             81 => Self::Yield,
             82 => Self::ImportAsync,
             83 => Self::InitTemplateObject,
+            84 => Self::GetGlobalOrUndef,
+            85 => Self::DeclareGlobalVar,
+            86 => Self::GetLocalWide,
+            87 => Self::SetLocalWide,
+            88 => Self::LoadTdzWide,
+            89 => Self::CheckTdzWide,
+            90 => Self::LoadNewTarget,
+            91 => Self::LoadImportMeta,
+            92 => Self::DeclareGlobalLexical,
+            93 => Self::InitGlobalLexical,
+            94 => Self::DeleteGlobal,
             _ => return None,
         })
     }
@@ -274,6 +296,17 @@ impl OpCode {
             Self::Yield => "YIELD",
             Self::ImportAsync => "IMPORT_ASYNC",
             Self::InitTemplateObject => "INIT_TEMPLATE_OBJ",
+            Self::GetGlobalOrUndef => "GET_GLOBAL_OR_UNDEF",
+            Self::DeclareGlobalVar => "DECLARE_GLOBAL_VAR",
+            Self::GetLocalWide => "GET_LOCAL_WIDE",
+            Self::SetLocalWide => "SET_LOCAL_WIDE",
+            Self::LoadTdzWide => "LOAD_TDZ_WIDE",
+            Self::CheckTdzWide => "CHECK_TDZ_WIDE",
+            Self::LoadNewTarget => "LOAD_NEW_TARGET",
+            Self::LoadImportMeta => "LOAD_IMPORT_META",
+            Self::DeclareGlobalLexical => "DECLARE_GLOBAL_LEXICAL",
+            Self::InitGlobalLexical => "INIT_GLOBAL_LEXICAL",
+            Self::DeleteGlobal => "DELETE_GLOBAL",
         }
     }
 }
@@ -416,10 +449,14 @@ mod tests {
     fn opcode_from_u8_and_name_cover_all_defined_values() {
         assert_eq!(OpCode::from_u8(0), Some(OpCode::LoadUndefined));
         assert_eq!(OpCode::from_u8(83), Some(OpCode::InitTemplateObject));
-        assert_eq!(OpCode::from_u8(84), None);
+        assert_eq!(OpCode::from_u8(91), Some(OpCode::LoadImportMeta));
+        assert_eq!(OpCode::from_u8(92), Some(OpCode::DeclareGlobalLexical));
+        assert_eq!(OpCode::from_u8(93), Some(OpCode::InitGlobalLexical));
+        assert_eq!(OpCode::from_u8(94), Some(OpCode::DeleteGlobal));
+        assert_eq!(OpCode::from_u8(95), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=83u8 {
+        for v in 0..=94u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());
@@ -430,5 +467,7 @@ mod tests {
         assert_eq!(OpCode::SetGlobal.name(), "SET_GLOBAL");
         assert_eq!(OpCode::JumpIfNotUndef.name(), "JMP_IF_NOT_UNDEF");
         assert_eq!(OpCode::InitTemplateObject.name(), "INIT_TEMPLATE_OBJ");
+        assert_eq!(OpCode::InitGlobalLexical.name(), "INIT_GLOBAL_LEXICAL");
+        assert_eq!(OpCode::DeleteGlobal.name(), "DELETE_GLOBAL");
     }
 }

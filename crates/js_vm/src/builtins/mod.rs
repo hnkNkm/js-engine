@@ -49,17 +49,35 @@ pub fn define_method_atom(rt: &mut Runtime, obj: ObjectId, atom: AtomId, func: N
 }
 
 pub fn install_default_builtins(rt: &mut Runtime, realm: RealmId) {
-    // console.log
+    // console.log (host-style global: non-enumerable, writable, configurable)
     let obj_proto = rt.realms[realm.0 as usize].object_proto;
     let console_obj = rt.heap.alloc_object(Some(obj_proto));
     define_method_atom(rt, console_obj, AtomId::LOG, native_console_log);
     rt.set_global(realm, AtomId::CONSOLE, JsValue::from_object(console_obj));
 
-    // globalThis, NaN, Infinity
+    // globalThis is a writable/configurable non-enumerable property.
     let global_obj = rt.realms[realm.0 as usize].global_object;
     rt.set_global(realm, AtomId::GLOBAL_THIS, JsValue::from_object(global_obj));
-    rt.set_global(realm, AtomId::NAN, JsValue::NAN);
-    rt.set_global(realm, AtomId::INFINITY, JsValue::from_f64(f64::INFINITY));
+
+    // undefined / NaN / Infinity are non-writable, non-enumerable, non-configurable.
+    rt.heap.set_own_property_with_flags(
+        global_obj,
+        AtomId::UNDEFINED.into(),
+        JsValue::UNDEFINED,
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        global_obj,
+        AtomId::NAN.into(),
+        JsValue::NAN,
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
+        global_obj,
+        AtomId::INFINITY.into(),
+        JsValue::from_f64(f64::INFINITY),
+        PropertyFlags::NON_ENUM_CONST,
+    );
 
     error::install(rt, realm);
     function::install(rt, realm);

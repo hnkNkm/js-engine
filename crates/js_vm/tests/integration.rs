@@ -330,7 +330,7 @@ fn host_object_dom_cycle_is_collected_by_tracing_gc() {
     rt.eval_script(
         realm,
         r#"
-        const wrapper = { node: el };
+        let wrapper = { node: el };
         el.onclick = () => wrapper.node;
         "#,
         false,

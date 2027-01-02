@@ -17,6 +17,7 @@ pub struct CompileError {
 pub fn compile_program(program: &Program, arena: &AstArena) -> Result<BytecodeChunk, CompileError> {
     let mut builder = ChunkBuilder { protos: Vec::new() };
     let mut ctx = FnCompiler::new(None, 0, false, false, false, None);
+    ctx.is_script = true;
 
     let script_result_reg = ctx.alloc_reg(Span::DUMMY)?;
     ctx.emit(Instruction::abx(
@@ -99,6 +100,7 @@ struct FnCompiler {
     is_async: bool,
     is_generator: bool,
     is_arrow: bool,
+    is_script: bool,
     pending_super_fields: Vec<ClassField>,
     pending_labels: Vec<AtomId>,
     code: Vec<Instruction>,
@@ -145,6 +147,117 @@ fn collect_pattern_idents(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
     }
 }
 
+fn collect_hoisted_var_names(stmt_id: StmtId, arena: &AstArena, out: &mut Vec<(AtomId, Span)>) {
+    let stmt = arena.stmt(stmt_id);
+    match &stmt.kind {
+        StmtKind::VarDecl {
+            kind: VarKind::Var,
+            decls,
+        } => {
+            let mut names = Vec::new();
+            for d in decls {
+                names.clear();
+                collect_pattern_idents(&d.pattern, &mut names);
+                for &name in &names {
+                    out.push((name, d.span));
+                }
+            }
+        }
+        StmtKind::Block(list) => {
+            for &s in list {
+                collect_hoisted_var_names(s, arena, out);
+            }
+        }
+        StmtKind::If {
+            consequent,
+            alternate,
+            ..
+        } => {
+            collect_hoisted_var_names(*consequent, arena, out);
+            if let Some(alt) = alternate {
+                collect_hoisted_var_names(*alt, arena, out);
+            }
+        }
+        StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
+            collect_hoisted_var_names(*body, arena, out);
+        }
+        StmtKind::For { init, body, .. } => {
+            if let Some(init_stmt) = init {
+                collect_hoisted_var_names(*init_stmt, arena, out);
+            }
+            collect_hoisted_var_names(*body, arena, out);
+        }
+        StmtKind::ForIn {
+            var_kind: Some(VarKind::Var),
+            target_name,
+            body,
+            ..
+        } => {
+            out.push((*target_name, stmt.span));
+            collect_hoisted_var_names(*body, arena, out);
+        }
+        StmtKind::ForOf {
+            var_kind: Some(VarKind::Var),
+            target,
+            body,
+            ..
+        } => {
+            let mut names = Vec::new();
+            collect_pattern_idents(target, &mut names);
+            for name in names {
+                out.push((name, stmt.span));
+            }
+            collect_hoisted_var_names(*body, arena, out);
+        }
+        StmtKind::Switch { cases, .. } => {
+            for c in cases {
+                for &s in &c.body {
+                    collect_hoisted_var_names(s, arena, out);
+                }
+            }
+        }
+        StmtKind::Try {
+            block,
+            catch_body,
+            finally_body,
+            ..
+        } => {
+            collect_hoisted_var_names(*block, arena, out);
+            if let Some(cb) = catch_body {
+                collect_hoisted_var_names(*cb, arena, out);
+            }
+            if let Some(fb) = finally_body {
+                collect_hoisted_var_names(*fb, arena, out);
+            }
+        }
+        StmtKind::Labeled { body, .. } => {
+            collect_hoisted_var_names(*body, arena, out);
+        }
+        StmtKind::ExportNamed {
+            decl: Some(inner), ..
+        } => {
+            collect_hoisted_var_names(*inner, arena, out);
+        }
+        _ => {}
+    }
+}
+
+fn push_script_lexical(
+    lexicals: &mut Vec<(AtomId, bool, Span)>,
+    name: AtomId,
+    is_const: bool,
+    span: Span,
+) -> Result<(), CompileError> {
+    if lexicals.iter().any(|&(existing, _, _)| existing == name) {
+        return Err(CompileError {
+            message: "Identifier has already been declared".into(),
+            span,
+        });
+    }
+    lexicals.push((name, is_const, span));
+    Ok(())
+}
+
 impl FnCompiler {
     fn new(
         name: Option<AtomId>,
@@ -160,6 +273,7 @@ impl FnCompiler {
             is_async,
             is_generator,
             is_arrow,
+            is_script: false,
             pending_super_fields: Vec::new(),
             pending_labels: Vec::new(),
             code: Vec::new(),
@@ -444,73 +558,158 @@ impl FnCompiler {
         builder: &mut ChunkBuilder,
         is_script: bool,
     ) -> Result<(), CompileError> {
-        for &stmt_id in stmts {
-            self.hoist_vars_in_stmt(stmt_id, arena, is_script)?;
-        }
-        if !is_script {
+        if is_script {
+            // Script declarations are global. `let`/`const`/`class` bindings live
+            // in the global lexical environment and are instantiated uninitialized
+            // (TDZ) before any script statement runs; `var`/function declarations
+            // become properties of the global object.
+            let mut lexicals: Vec<(AtomId, bool, Span)> = Vec::new();
             for &stmt_id in stmts {
                 let stmt = arena.stmt(stmt_id);
                 match &stmt.kind {
-                    StmtKind::Import { specifiers, .. } => {
-                        for spec in specifiers {
-                            let local = match spec {
-                                ImportSpecifier::Namespace(l)
-                                | ImportSpecifier::Default(l)
-                                | ImportSpecifier::Named { local: l, .. } => *l,
-                            };
-                            self.declare_local(local, true, stmt.span)?;
-                        }
-                    }
-                    StmtKind::ExportNamed {
-                        decl: Some(d_id), ..
-                    } => {
-                        let inner = arena.stmt(*d_id);
-                        match &inner.kind {
-                            StmtKind::VarDecl { kind, decls }
-                                if matches!(kind, VarKind::Let | VarKind::Const) =>
-                            {
-                                let mut names = Vec::new();
-                                for d in decls {
-                                    collect_pattern_idents(&d.pattern, &mut names);
-                                    for name in names.drain(..) {
-                                        self.declare_lexical_in_current_scope(
-                                            name,
-                                            *kind == VarKind::Const,
-                                            d.span,
-                                        )?;
-                                    }
-                                }
-                            }
-                            StmtKind::ClassDecl(data) => {
-                                if let Some(name) = data.name {
-                                    self.declare_lexical_in_current_scope(name, false, data.span)?;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
                     StmtKind::VarDecl { kind, decls }
                         if matches!(kind, VarKind::Let | VarKind::Const) =>
                     {
+                        let is_const = *kind == VarKind::Const;
                         let mut names = Vec::new();
                         for d in decls {
+                            names.clear();
                             collect_pattern_idents(&d.pattern, &mut names);
-                            for name in names.drain(..) {
-                                self.declare_lexical_in_current_scope(
-                                    name,
-                                    *kind == VarKind::Const,
-                                    d.span,
-                                )?;
+                            for &name in &names {
+                                push_script_lexical(&mut lexicals, name, is_const, d.span)?;
                             }
                         }
                     }
                     StmtKind::ClassDecl(data) => {
                         if let Some(name) = data.name {
-                            self.declare_lexical_in_current_scope(name, false, data.span)?;
+                            push_script_lexical(&mut lexicals, name, false, data.span)?;
                         }
                     }
                     _ => {}
                 }
+            }
+
+            let mut var_decls: Vec<(AtomId, Span)> = Vec::new();
+            for &stmt_id in stmts {
+                let stmt = arena.stmt(stmt_id);
+                match &stmt.kind {
+                    StmtKind::FunctionDecl(data) => {
+                        var_decls
+                            .push((data.name.expect("function decl must have name"), data.span));
+                    }
+                    _ => collect_hoisted_var_names(stmt_id, arena, &mut var_decls),
+                }
+            }
+            for &(name, span) in &var_decls {
+                if lexicals.iter().any(|&(lex, _, _)| lex == name) {
+                    return Err(CompileError {
+                        message: "Identifier has already been declared".into(),
+                        span,
+                    });
+                }
+            }
+
+            for &(name, is_const, span) in &lexicals {
+                let atom_idx = self.add_const(Constant::Atom(name), span)?;
+                let flags = if is_const { 1u8 } else { 0u8 };
+                self.emit(Instruction::abx(
+                    OpCode::DeclareGlobalLexical,
+                    flags,
+                    atom_idx,
+                ));
+            }
+
+            let mut seen_vars: Vec<AtomId> = Vec::new();
+            for &(name, span) in &var_decls {
+                if seen_vars.contains(&name) {
+                    continue;
+                }
+                seen_vars.push(name);
+                let atom_idx = self.add_const(Constant::Atom(name), span)?;
+                self.emit(Instruction::abx(OpCode::DeclareGlobalVar, 0, atom_idx));
+            }
+
+            for &stmt_id in stmts {
+                let stmt = arena.stmt(stmt_id);
+                if let StmtKind::FunctionDecl(data) = &stmt.kind {
+                    let name = data.name.expect("function decl must have name");
+                    let proto_id = self.compile_function_proto(data, arena, builder)?;
+                    let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                    let tmp = self.alloc_temp(data.span)?;
+                    self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                    let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
+                    self.emit(Instruction::abx(OpCode::SetGlobal, tmp, atom_idx));
+                    self.next_reg = tmp;
+                }
+            }
+            return Ok(());
+        }
+
+        for &stmt_id in stmts {
+            self.hoist_vars_in_stmt(stmt_id, arena)?;
+        }
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            match &stmt.kind {
+                StmtKind::Import { specifiers, .. } => {
+                    for spec in specifiers {
+                        let local = match spec {
+                            ImportSpecifier::Namespace(l)
+                            | ImportSpecifier::Default(l)
+                            | ImportSpecifier::Named { local: l, .. } => *l,
+                        };
+                        self.declare_local(local, true, stmt.span)?;
+                    }
+                }
+                StmtKind::ExportNamed {
+                    decl: Some(d_id), ..
+                } => {
+                    let inner = arena.stmt(*d_id);
+                    match &inner.kind {
+                        StmtKind::VarDecl { kind, decls }
+                            if matches!(kind, VarKind::Let | VarKind::Const) =>
+                        {
+                            let mut names = Vec::new();
+                            for d in decls {
+                                collect_pattern_idents(&d.pattern, &mut names);
+                                for name in names.drain(..) {
+                                    self.declare_lexical_in_current_scope(
+                                        name,
+                                        *kind == VarKind::Const,
+                                        d.span,
+                                    )?;
+                                }
+                            }
+                        }
+                        StmtKind::ClassDecl(data) => {
+                            if let Some(name) = data.name {
+                                self.declare_lexical_in_current_scope(name, false, data.span)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                StmtKind::VarDecl { kind, decls }
+                    if matches!(kind, VarKind::Let | VarKind::Const) =>
+                {
+                    let mut names = Vec::new();
+                    for d in decls {
+                        collect_pattern_idents(&d.pattern, &mut names);
+                        for name in names.drain(..) {
+                            self.declare_lexical_in_current_scope(
+                                name,
+                                *kind == VarKind::Const,
+                                d.span,
+                            )?;
+                        }
+                    }
+                }
+                StmtKind::ClassDecl(data) => {
+                    if let Some(name) = data.name {
+                        self.declare_lexical_in_current_scope(name, false, data.span)?;
+                    }
+                }
+                _ => {}
             }
         }
         for &stmt_id in stmts {
@@ -518,21 +717,11 @@ impl FnCompiler {
             match &stmt.kind {
                 StmtKind::FunctionDecl(data) => {
                     let name = data.name.expect("function decl must have name");
-                    if is_script {
-                        let proto_id = self.compile_function_proto(data, arena, builder)?;
-                        let nested_idx = self.add_nested_proto(proto_id, data.span)?;
-                        let tmp = self.alloc_temp(data.span)?;
-                        self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
-                        let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
-                        self.emit(Instruction::abx(OpCode::SetGlobal, tmp, atom_idx));
-                        self.next_reg = tmp;
-                    } else {
-                        self.declare_local(name, false, data.span)?;
-                    }
+                    self.declare_local(name, false, data.span)?;
                 }
                 StmtKind::ExportNamed {
                     decl: Some(d_id), ..
-                } if !is_script => {
+                } => {
                     if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
                         let name = data.name.expect("function decl must have name");
                         self.declare_local(name, false, data.span)?;
@@ -541,32 +730,47 @@ impl FnCompiler {
                 _ => {}
             }
         }
-        if !is_script {
-            for &stmt_id in stmts {
-                let stmt = arena.stmt(stmt_id);
-                match &stmt.kind {
-                    StmtKind::FunctionDecl(data) => {
+        for &stmt_id in stmts {
+            let stmt = arena.stmt(stmt_id);
+            match &stmt.kind {
+                StmtKind::FunctionDecl(data) => {
+                    let name = data.name.expect("function decl must have name");
+                    let (_, slot, _) = self.lookup_local_in_self(name).unwrap();
+                    let proto_id = self.compile_function_proto(data, arena, builder)?;
+                    let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                    if let Ok(reg) = u8::try_from(slot) {
+                        self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
+                    } else {
+                        let saved = self.next_reg;
+                        let tmp = self.alloc_temp(data.span)?;
+                        self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                        self.emit_store_local(slot, tmp);
+                        self.next_reg = saved;
+                    }
+                }
+                StmtKind::ExportNamed {
+                    decl: Some(d_id), ..
+                } => {
+                    if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
                         let name = data.name.expect("function decl must have name");
-                        let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
+                        let (_, slot, _) = self.lookup_local_in_self(name).unwrap();
                         let proto_id = self.compile_function_proto(data, arena, builder)?;
                         let nested_idx = self.add_nested_proto(proto_id, data.span)?;
-                        self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
-                    }
-                    StmtKind::ExportNamed {
-                        decl: Some(d_id), ..
-                    } => {
-                        if let StmtKind::FunctionDecl(data) = &arena.stmt(*d_id).kind {
-                            let name = data.name.expect("function decl must have name");
-                            let (_, reg, _) = self.lookup_local_in_self(name).unwrap();
-                            let proto_id = self.compile_function_proto(data, arena, builder)?;
-                            let nested_idx = self.add_nested_proto(proto_id, data.span)?;
+                        let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
+                        if let Ok(reg) = u8::try_from(slot) {
                             self.emit(Instruction::abx(OpCode::Closure, reg, nested_idx));
-                            let atom_idx = self.add_const(Constant::Atom(name), data.span)?;
                             self.emit(Instruction::abx(OpCode::ExportBinding, reg, atom_idx));
+                        } else {
+                            let saved = self.next_reg;
+                            let tmp = self.alloc_temp(data.span)?;
+                            self.emit(Instruction::abx(OpCode::Closure, tmp, nested_idx));
+                            self.emit_store_local(slot, tmp);
+                            self.emit(Instruction::abx(OpCode::ExportBinding, tmp, atom_idx));
+                            self.next_reg = saved;
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
         Ok(())
@@ -576,26 +780,26 @@ impl FnCompiler {
         &mut self,
         stmt_id: StmtId,
         arena: &AstArena,
-        is_script: bool,
     ) -> Result<(), CompileError> {
         let stmt = arena.stmt(stmt_id);
         match &stmt.kind {
             StmtKind::VarDecl {
                 kind: VarKind::Var,
                 decls,
-            } if !is_script => {
+            } => {
                 let mut names = Vec::new();
                 for d in decls {
+                    names.clear();
                     collect_pattern_idents(&d.pattern, &mut names);
                     for name in names.drain(..) {
-                        let reg = self.declare_local(name, false, d.span)?;
-                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                        let slot = self.declare_local(name, false, d.span)?;
+                        self.emit_load_undefined_local(slot, d.span)?;
                     }
                 }
             }
             StmtKind::Block(list) => {
                 for &s in list {
-                    self.hoist_vars_in_stmt(s, arena, is_script)?;
+                    self.hoist_vars_in_stmt(s, arena)?;
                 }
             }
             StmtKind::If {
@@ -603,19 +807,19 @@ impl FnCompiler {
                 alternate,
                 ..
             } => {
-                self.hoist_vars_in_stmt(*consequent, arena, is_script)?;
+                self.hoist_vars_in_stmt(*consequent, arena)?;
                 if let Some(alt) = alternate {
-                    self.hoist_vars_in_stmt(*alt, arena, is_script)?;
+                    self.hoist_vars_in_stmt(*alt, arena)?;
                 }
             }
             StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } => {
-                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+                self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::For { init, body, .. } => {
                 if let Some(init_stmt) = init {
-                    self.hoist_vars_in_stmt(*init_stmt, arena, is_script)?;
+                    self.hoist_vars_in_stmt(*init_stmt, arena)?;
                 }
-                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+                self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::ForIn {
                 var_kind: Some(VarKind::Var),
@@ -623,11 +827,9 @@ impl FnCompiler {
                 body,
                 ..
             } => {
-                if !is_script {
-                    let reg = self.declare_local(*target_name, false, stmt.span)?;
-                    self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
-                }
-                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+                let slot = self.declare_local(*target_name, false, stmt.span)?;
+                self.emit_load_undefined_local(slot, stmt.span)?;
+                self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::ForOf {
                 var_kind: Some(VarKind::Var),
@@ -635,20 +837,18 @@ impl FnCompiler {
                 body,
                 ..
             } => {
-                if !is_script {
-                    let mut names = Vec::new();
-                    collect_pattern_idents(target, &mut names);
-                    for name in names {
-                        let reg = self.declare_local(name, false, stmt.span)?;
-                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
-                    }
+                let mut names = Vec::new();
+                collect_pattern_idents(target, &mut names);
+                for name in names {
+                    let slot = self.declare_local(name, false, stmt.span)?;
+                    self.emit_load_undefined_local(slot, stmt.span)?;
                 }
-                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+                self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::Switch { cases, .. } => {
                 for c in cases {
                     for &s in &c.body {
-                        self.hoist_vars_in_stmt(s, arena, is_script)?;
+                        self.hoist_vars_in_stmt(s, arena)?;
                     }
                 }
             }
@@ -658,21 +858,21 @@ impl FnCompiler {
                 finally_body,
                 ..
             } => {
-                self.hoist_vars_in_stmt(*block, arena, is_script)?;
+                self.hoist_vars_in_stmt(*block, arena)?;
                 if let Some(cb) = catch_body {
-                    self.hoist_vars_in_stmt(*cb, arena, is_script)?;
+                    self.hoist_vars_in_stmt(*cb, arena)?;
                 }
                 if let Some(fb) = finally_body {
-                    self.hoist_vars_in_stmt(*fb, arena, is_script)?;
+                    self.hoist_vars_in_stmt(*fb, arena)?;
                 }
             }
             StmtKind::Labeled { body, .. } => {
-                self.hoist_vars_in_stmt(*body, arena, is_script)?;
+                self.hoist_vars_in_stmt(*body, arena)?;
             }
             StmtKind::ExportNamed {
                 decl: Some(inner), ..
             } => {
-                self.hoist_vars_in_stmt(*inner, arena, is_script)?;
+                self.hoist_vars_in_stmt(*inner, arena)?;
             }
             _ => {}
         }
@@ -744,9 +944,19 @@ impl FnCompiler {
     ) -> Result<(), CompileError> {
         match pattern {
             BindingPattern::Ident(name) => {
-                if is_script_top && self.scope_depth == 0 {
+                if (is_script_top && self.scope_depth == 0)
+                    || (var_kind == Some(VarKind::Var) && self.is_script)
+                {
                     let atom_idx = self.add_const(Constant::Atom(*name), span)?;
-                    self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
+                    if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
+                        self.emit(Instruction::abx(
+                            OpCode::InitGlobalLexical,
+                            src_reg,
+                            atom_idx,
+                        ));
+                    } else {
+                        self.emit(Instruction::abx(OpCode::SetGlobal, src_reg, atom_idx));
+                    }
                 } else if let Some(vk) = var_kind {
                     let reg = if vk == VarKind::Var {
                         if let Some((_, r, _)) = self.lookup_local_in_self(*name) {
@@ -1547,7 +1757,7 @@ impl FnCompiler {
                     let tmp = self.alloc_temp(data.span)?;
                     self.compile_class(data, tmp, arena, builder)?;
                     let c = self.add_const(Constant::Atom(name), data.span)?;
-                    self.emit(Instruction::abx(OpCode::SetGlobal, tmp, c));
+                    self.emit(Instruction::abx(OpCode::InitGlobalLexical, tmp, c));
                     self.next_reg = tmp;
                 } else {
                     let reg = self
@@ -2448,11 +2658,34 @@ impl FnCompiler {
                         self.emit(Instruction::abc(OpCode::DeleteElem, dst, obj_reg, key_reg));
                         self.next_reg = saved;
                     }
+                    ExprKind::Ident(atom) => match self.resolve_var(atom, span)? {
+                        ResolvedVar::Local { .. } | ResolvedVar::Upvalue { .. } => {
+                            self.emit(Instruction::abx(OpCode::LoadBool, dst, 0));
+                        }
+                        ResolvedVar::Global => {
+                            let c = self.add_const(Constant::Atom(atom), span)?;
+                            self.emit(Instruction::abx(OpCode::DeleteGlobal, dst, c));
+                        }
+                    },
                     _ => {
                         self.compile_expr(*inner, dst, arena, builder)?;
                         self.emit(Instruction::abx(OpCode::LoadBool, dst, 1));
                     }
                 },
+                UnaryOp::TypeOf => {
+                    if let ExprKind::Ident(atom) = arena.expr(*inner).kind {
+                        if matches!(self.resolve_var(atom, span)?, ResolvedVar::Global)
+                            && !(atom == AtomId::ARGUMENTS && self.enclosing.is_some())
+                        {
+                            let c = self.add_const(Constant::Atom(atom), span)?;
+                            self.emit(Instruction::abx(OpCode::GetGlobalOrUndef, dst, c));
+                            self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
+                            return Ok(());
+                        }
+                    }
+                    self.compile_expr(*inner, dst, arena, builder)?;
+                    self.emit(Instruction::abc(OpCode::TypeOf, dst, dst, 0));
+                }
                 _ => {
                     self.compile_expr(*inner, dst, arena, builder)?;
                     let op_code = match op {
@@ -2460,8 +2693,7 @@ impl FnCompiler {
                         UnaryOp::Pos => OpCode::ToNumber,
                         UnaryOp::Not => OpCode::Not,
                         UnaryOp::BitNot => OpCode::BitNot,
-                        UnaryOp::TypeOf => OpCode::TypeOf,
-                        UnaryOp::Void | UnaryOp::Delete => unreachable!(),
+                        UnaryOp::TypeOf | UnaryOp::Void | UnaryOp::Delete => unreachable!(),
                     };
                     self.emit(Instruction::abc(op_code, dst, dst, 0));
                 }
@@ -3726,26 +3958,57 @@ mod tests {
             opcodes(proto),
             vec![
                 OpCode::LoadUndefined,
+                OpCode::DeclareGlobalLexical,
                 OpCode::LoadSmi,
-                OpCode::SetGlobal,
+                OpCode::InitGlobalLexical,
                 OpCode::GetGlobal,
                 OpCode::Return,
             ]
         );
         assert_eq!(proto.code[0].a(), 0);
-        assert_eq!(proto.code[1].a(), 1);
-        assert_eq!(proto.code[1].sbx(), 1);
+        assert_eq!(proto.code[1].a(), 0);
+        assert_eq!(proto.code[1].bx(), 0);
         assert_eq!(proto.code[2].a(), 1);
-        assert_eq!(proto.code[3].a(), 0);
-        assert_eq!(proto.code[4].a(), 0);
-        assert_eq!(proto.code[2].bx(), 0);
+        assert_eq!(proto.code[2].sbx(), 1);
+        assert_eq!(proto.code[3].a(), 1);
         assert_eq!(proto.code[3].bx(), 0);
+        assert_eq!(proto.code[4].a(), 0);
+        assert_eq!(proto.code[4].bx(), 0);
+        assert_eq!(proto.code[5].a(), 0);
         assert_eq!(proto.constants.len(), 1);
         assert_eq!(const_atom(proto, &atoms, 0), "x");
         assert_eq!(proto.param_count, 0);
         assert_eq!(proto.max_regs, 2);
         assert_eq!(proto.ic_count, 0);
         assert!(proto.nested_protos.is_empty());
+    }
+
+    #[test]
+    fn rejects_script_lexical_redeclarations() {
+        for src in [
+            "let x; let x;",
+            "let x; var x;",
+            "var x; let x;",
+            "const x = 1; function x() {}",
+            "function x() {} const x = 1;",
+            "let x; class x {}",
+            "let { a, a } = {};",
+        ] {
+            let (program, arena, _) = parse(src);
+            let err = compile_program(&program, &arena)
+                .expect_err(&format!("expected conflict error for {src:?}"));
+            assert!(!err.message.is_empty());
+        }
+        let (program, arena, _) = parse("var x; var x; let y; function f() {}");
+        assert!(compile_program(&program, &arena).is_ok());
+    }
+
+    #[test]
+    fn module_top_level_var_is_local() {
+        let (chunk, _) = compile_module_chunk("var local = 1; export const out = local;");
+        let ops = opcodes(entry_proto(&chunk));
+        assert!(!ops.contains(&OpCode::SetGlobal));
+        assert!(!ops.contains(&OpCode::DeclareGlobalVar));
     }
 
     #[test]

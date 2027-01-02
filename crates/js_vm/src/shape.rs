@@ -33,6 +33,9 @@ impl PropertyFlags {
 
     pub const DEFAULT_DATA: Self = Self(Self::WRITABLE | Self::ENUMERABLE | Self::CONFIGURABLE);
     pub const BUILTIN_METHOD: Self = Self(Self::WRITABLE | Self::CONFIGURABLE);
+    /// Top-level `var`/function declaration on the global object: writable and
+    /// enumerable, but not configurable.
+    pub const GLOBAL_VAR: Self = Self(Self::WRITABLE | Self::ENUMERABLE);
     pub const NON_ENUM_CONST: Self = Self(0);
     pub const DEFAULT_ACCESSOR: Self = Self(Self::ENUMERABLE | Self::CONFIGURABLE | Self::ACCESSOR);
 

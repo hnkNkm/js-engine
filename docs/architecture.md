@@ -52,7 +52,7 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (57ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (61ケース)
 ```
 
 ---
@@ -185,4 +185,4 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 6. **ECMAScript 規格準拠拡張 Waves 5–7（完了）**:
    - **Wave 5**: ラベル付き文 (`label:`・`break`/`continue` 時の `finally` 実行), 分割代入式 (配列/オブジェクト/ホール/デフォルト/Rest/メンバーターゲット), タグ付きテンプレートリテラル (`InitTemplateObject`・frozen `cooked`/`raw`・`String.raw`・`\x`/`\u` エスケープ), クラス `static { ... }` 初期化ブロック + `#private` getter/setter, `Array` 名前付きプロパティ/`length`切詰め/`freeze`, `RegExp.exec`/非global `match` の `.index`/`.input`。
    - **Wave 6**: 汎用 `collect_iterable` 対応, `AggregateError`, `Promise.{allSettled, any, withResolvers, try}`, ES2023 `Array.prototype.{flatMap, findLast, findLastIndex, toReversed, toSorted, toSpliced, with}`, `Object.groupBy`, `Map.groupBy`, ES2025 `Set.prototype.{union, intersection, difference, symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom}`, `String.{fromCodePoint, matchAll}` & 関数 replacer, `Number.{isSafeInteger, toExponential, toPrecision}` & 定数群。
-   - **Wave 7**: `WeakRef` (`deref` & GC自動クリア), `queueMicrotask`, 循環参照/バッファ共有対応 `structuredClone`, 同梱 Test262 準拠スイート拡充（57ケース）。
+   - **Wave 7**: `WeakRef` (`deref` & GC自動クリア), `queueMicrotask`, 循環参照/バッファ共有対応 `structuredClone`, 同梱 Test262 準拠スイート拡充（61ケース）。
