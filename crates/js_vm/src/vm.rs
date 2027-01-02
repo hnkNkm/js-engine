@@ -4065,14 +4065,28 @@ impl Runtime {
         value: JsValue,
         strict: bool,
     ) -> Result<(), VmError> {
+        self.set_object_prop_with_receiver_checked(
+            realm,
+            obj_id,
+            JsValue::from_object(obj_id),
+            key,
+            value,
+            strict,
+        )
+    }
+
+    fn set_object_prop_with_receiver_checked(
+        &mut self,
+        realm: RealmId,
+        obj_id: ObjectId,
+        receiver: JsValue,
+        key: PropKey,
+        value: JsValue,
+        strict: bool,
+    ) -> Result<(), VmError> {
         if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
             let ok = crate::builtins::proxy_reflect::proxy_set(
-                self,
-                realm,
-                obj_id,
-                key,
-                value,
-                JsValue::from_object(obj_id),
+                self, realm, obj_id, key, value, receiver,
             )?;
             if ok || !strict {
                 return Ok(());
@@ -4081,7 +4095,7 @@ impl Runtime {
                 "Proxy set trap returned a falsy value".into(),
             ));
         }
-        let _ = self.ordinary_set_property(realm, obj_id, key, value, strict)?;
+        let _ = self.ordinary_set_property(realm, obj_id, receiver, key, value, strict)?;
         Ok(())
     }
 
@@ -4089,6 +4103,7 @@ impl Runtime {
         &mut self,
         realm: RealmId,
         obj_id: ObjectId,
+        receiver: JsValue,
         key: PropKey,
         value: JsValue,
         strict: bool,
@@ -4100,8 +4115,7 @@ impl Runtime {
                     .map(|id| self.heap.accessors.get(id.0).setter)
                     .unwrap_or(JsValue::UNDEFINED);
                 if setter.is_function() {
-                    let _ =
-                        self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                    let _ = self.call_value(realm, setter, receiver, &[value])?;
                     return Ok(false);
                 }
                 if strict {
@@ -4134,8 +4148,7 @@ impl Runtime {
                         .map(|id| self.heap.accessors.get(id.0).setter)
                         .unwrap_or(JsValue::UNDEFINED);
                     if setter.is_function() {
-                        let _ =
-                            self.call_value(realm, setter, JsValue::from_object(obj_id), &[value])?;
+                        let _ = self.call_value(realm, setter, receiver, &[value])?;
                         return Ok(false);
                     }
                     if strict {
@@ -5433,45 +5446,7 @@ impl Runtime {
                     let key_val = self.regs[reg_base + inst.b() as usize];
                     let obj_val = self.regs[reg_base + inst.c() as usize];
                     let key = self.value_to_prop_key(key_val);
-                    let found = if let Some(obj_id) = obj_val.as_object() {
-                        if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
-                            try_vm!(
-                                realm,
-                                crate::builtins::proxy_reflect::proxy_has(self, realm, obj_id, key)
-                            )
-                        } else {
-                            self.heap.has_property(obj_id, key)
-                        }
-                    } else if let Some(host_id) = obj_val.as_host_object() {
-                        try_vm!(realm, self.host_has_property(realm, host_id, key))
-                    } else if let Some(arr_id) = obj_val.as_array() {
-                        let own_prop_hit = if let Some(p) = self.heap.arrays.get(arr_id.0).props {
-                            self.heap.has_property(p, key)
-                        } else {
-                            false
-                        };
-                        if own_prop_hit {
-                            true
-                        } else if let PropKey::Atom(atom) = key {
-                            if atom == AtomId::LENGTH {
-                                true
-                            } else if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
-                                idx < self.heap.arrays.get(arr_id.0).elements.len()
-                            } else {
-                                self.heap
-                                    .has_property(self.realms[realm.0 as usize].array_proto, key)
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        try_vm!(
-                            realm,
-                            Err(VmError::TypeError(
-                                "cannot use 'in' operator on primitive".into()
-                            ))
-                        )
-                    };
+                    let found = try_vm!(realm, self.has_property_value(realm, obj_val, key));
                     self.regs[reg_base + a] = JsValue::from_bool(found);
                 }
                 OpCode::InstanceOf => {
@@ -6753,7 +6728,7 @@ impl Runtime {
         val: JsValue,
         strict: bool,
     ) -> Result<(), VmError> {
-        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && self.function_has_own_prototype(fn_id) {
             if let Some(p_obj) = val.as_object() {
                 self.heap.write_barrier(JsValue::from_object(p_obj));
                 self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
@@ -6780,12 +6755,19 @@ impl Runtime {
                 return Ok(());
             }
         }
-        let _ = self.ordinary_set_property(realm, backing, key, val, strict)?;
+        let _ = self.ordinary_set_property(
+            realm,
+            backing,
+            JsValue::from_function(fn_id),
+            key,
+            val,
+            strict,
+        )?;
         Ok(())
     }
 
     pub(crate) fn delete_function_property(&mut self, fn_id: FunctionId, key: PropKey) -> bool {
-        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && self.function_has_own_prototype(fn_id) {
             return false;
         }
         if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
@@ -6989,6 +6971,90 @@ impl Runtime {
         Ok(out)
     }
 
+    pub(crate) fn function_has_own_prototype(&self, fn_id: FunctionId) -> bool {
+        let proto_id = self.heap.functions.get(fn_id.0).proto_id;
+        !self.heap.protos[proto_id as usize].is_arrow
+    }
+
+    fn function_has_special_own_property(&self, fn_id: FunctionId, key: PropKey) -> bool {
+        let func = self.heap.functions.get(fn_id.0);
+        match key {
+            PropKey::Atom(AtomId::PROTOTYPE) => self.function_has_own_prototype(fn_id),
+            PropKey::Atom(AtomId::NAME) => !func.name_deleted,
+            PropKey::Atom(AtomId::LENGTH) => !func.length_deleted,
+            _ => false,
+        }
+    }
+
+    /// Implements `key in val` (and shared property-existence lookups) across
+    /// objects, arrays, functions, native functions, host objects, and proxies.
+    pub(crate) fn has_property_value(
+        &mut self,
+        realm: RealmId,
+        val: JsValue,
+        key: PropKey,
+    ) -> Result<bool, VmError> {
+        if let Some(obj_id) = val.as_object() {
+            if crate::builtins::proxy_reflect::get_proxy(self, obj_id).is_some() {
+                return crate::builtins::proxy_reflect::proxy_has(self, realm, obj_id, key);
+            }
+            return Ok(self.heap.has_property(obj_id, key));
+        }
+        if let Some(host_id) = val.as_host_object() {
+            return self.host_has_property(realm, host_id, key);
+        }
+        if let Some(arr_id) = val.as_array() {
+            if let Some(p) = self.heap.arrays.get(arr_id.0).props {
+                if self.heap.has_property(p, key) {
+                    return Ok(true);
+                }
+            }
+            if let PropKey::Atom(atom) = key {
+                if atom == AtomId::LENGTH {
+                    return Ok(true);
+                }
+                if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
+                    if idx < self.heap.arrays.get(arr_id.0).elements.len() {
+                        return Ok(true);
+                    }
+                }
+            }
+            let arr_proto = self.realms[realm.0 as usize].array_proto;
+            return Ok(self.heap.has_property(arr_proto, key));
+        }
+        if let Some(fn_id) = val.as_function() {
+            if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
+                if self.heap.has_property(backing, key) {
+                    return Ok(true);
+                }
+            }
+            if self.function_has_special_own_property(fn_id, key) {
+                return Ok(true);
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            return Ok(self.heap.has_property(fn_proto, key));
+        }
+        if let Some(nf_id) = val.as_native_fn() {
+            let backing = self.heap.native_fn(nf_id).map(|entry| entry.backing_object);
+            let Some(backing) = backing else {
+                return Ok(false);
+            };
+            if let Some(backing) = backing {
+                if self.heap.has_property(backing, key) {
+                    return Ok(true);
+                }
+            }
+            if matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH)) {
+                return Ok(true);
+            }
+            let fn_proto = self.realms[realm.0 as usize].function_proto;
+            return Ok(self.heap.has_property(fn_proto, key));
+        }
+        Err(VmError::TypeError(
+            "cannot use 'in' operator on primitive".into(),
+        ))
+    }
+
     pub fn get_value_prop_with_getter(
         &mut self,
         realm: RealmId,
@@ -7052,7 +7118,7 @@ impl Runtime {
             return self.get_object_prop_with_receiver(realm, bi_proto, obj_val, pk);
         }
         if let Some(fn_id) = obj_val.as_function() {
-            if pk == PropKey::Atom(AtomId::PROTOTYPE) {
+            if pk == PropKey::Atom(AtomId::PROTOTYPE) && self.function_has_own_prototype(fn_id) {
                 let proto = self.ensure_function_prototype(realm, fn_id);
                 return Ok(JsValue::from_object(proto));
             }
@@ -7198,7 +7264,7 @@ impl Runtime {
                 return Ok(());
             }
             self.heap.ic_misses += 1;
-            let wrote = self.ordinary_set_property(realm, obj_id, pk, val, strict)?;
+            let wrote = self.ordinary_set_property(realm, obj_id, obj_val, pk, val, strict)?;
             if wrote {
                 let new_rec = *self.heap.objects.get(obj_id.0);
                 if let Some(entry) = self.heap.shapes.lookup_entry(new_rec.shape, pk) {
@@ -7231,14 +7297,14 @@ impl Runtime {
                 return Ok(());
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
-            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
+            let _ = self.ordinary_set_property(realm, backing, obj_val, pk, val, strict)?;
             Ok(())
         } else if let Some(fn_id) = obj_val.as_function() {
             self.set_function_property(realm, fn_id, pk, val, strict)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
-            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
+            let _ = self.ordinary_set_property(realm, backing, obj_val, pk, val, strict)?;
             Ok(())
         } else if let Some(host_id) = obj_val.as_host_object() {
             self.host_set_prop(realm, host_id, pk, val, strict)
@@ -7381,7 +7447,7 @@ impl Runtime {
                 return Ok(());
             }
             let backing = self.heap.ensure_array_backing_object(arr_id);
-            let _ = self.ordinary_set_property(realm, backing, key, val, strict)?;
+            let _ = self.ordinary_set_property(realm, backing, obj_val, key, val, strict)?;
             return Ok(());
         }
         if let Some(obj_id) = obj_val.as_object() {
@@ -7407,7 +7473,9 @@ impl Runtime {
         if obj_val.is_native_fn() {
             let key = self.value_to_prop_key(key_val);
             if let Some(backing) = self.ensure_define_target(realm, obj_val) {
-                return self.set_object_prop_with_setter_checked(realm, backing, key, val, strict);
+                return self.set_object_prop_with_receiver_checked(
+                    realm, backing, obj_val, key, val, strict,
+                );
             }
         }
         if obj_val.is_nullish() {

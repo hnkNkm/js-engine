@@ -123,7 +123,7 @@ fn proto_has_own_property(
         }
         let func = rt.heap.functions.get(fn_id.0);
         let present = match key {
-            PropKey::Atom(AtomId::PROTOTYPE) => true,
+            PropKey::Atom(AtomId::PROTOTYPE) => rt.function_has_own_prototype(fn_id),
             PropKey::Atom(AtomId::NAME) => !func.name_deleted,
             PropKey::Atom(AtomId::LENGTH) => !func.length_deleted,
             _ => false,
@@ -892,7 +892,7 @@ fn object_get_own_property_descriptor(
         return res;
     }
     if let Some(fn_id) = target_val.as_function() {
-        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && rt.function_has_own_prototype(fn_id) {
             let proto_obj = rt.ensure_function_prototype(realm, fn_id);
             return Ok(build_data_descriptor(
                 rt,

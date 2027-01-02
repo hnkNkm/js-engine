@@ -1237,54 +1237,7 @@ fn has_target_property(
     target: JsValue,
     key: PropKey,
 ) -> Result<bool, VmError> {
-    if let Some(obj_id) = target.as_object() {
-        if get_proxy(rt, obj_id).is_some() {
-            return proxy_has(rt, realm, obj_id, key);
-        }
-        return Ok(rt.heap.has_property(obj_id, key));
-    }
-    if let Some(arr_id) = target.as_array() {
-        let arr = rt.heap.arrays.get(arr_id.0);
-        if let Some(p) = arr.props {
-            if rt.heap.has_property(p, key) {
-                return Ok(true);
-            }
-        }
-        if let PropKey::Atom(atom) = key {
-            if atom == AtomId::LENGTH {
-                return Ok(true);
-            }
-            if let Ok(idx) = rt.atoms.get(atom).parse::<usize>() {
-                if idx < arr.elements.len() {
-                    return Ok(true);
-                }
-            }
-        }
-        let ap = rt.realms[realm.0 as usize].array_proto;
-        return Ok(rt.heap.has_property(ap, key));
-    }
-    if let Some(fid) = target.as_function() {
-        if let Some(backing) = rt.heap.functions.get(fid.0).backing_object {
-            if rt.heap.has_property(backing, key) {
-                return Ok(true);
-            }
-        }
-        let fp = rt.realms[realm.0 as usize].function_proto;
-        return Ok(rt.heap.has_property(fp, key));
-    }
-    if let Some(nid) = target.as_native_fn() {
-        if let Some(backing) = rt.heap.native_fn(nid).and_then(|e| e.backing_object) {
-            if rt.heap.has_property(backing, key) {
-                return Ok(true);
-            }
-        }
-        let fp = rt.realms[realm.0 as usize].function_proto;
-        return Ok(rt.heap.has_property(fp, key));
-    }
-    if let Some(host_id) = target.as_host_object() {
-        return rt.host_has_property(realm, host_id, key);
-    }
-    Ok(false)
+    rt.has_property_value(realm, target, key)
 }
 
 pub fn proxy_has(
