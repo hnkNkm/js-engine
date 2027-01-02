@@ -250,6 +250,11 @@ impl<'a> Parser<'a> {
         if self.is_module {
             self.validate_module_exports(&body)?;
         }
+        RedeclarationValidator::new(self.arena, self.atoms).validate_program(
+            &body,
+            self.is_module,
+            strict,
+        )?;
         Ok(Program {
             body,
             is_strict: strict,
@@ -356,6 +361,14 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
+        if self.strict && matches!(&self.arena.stmt(stmt).kind, StmtKind::FunctionDecl(_)) {
+            return Err(ParseError {
+                message:
+                    "In strict mode, function declarations can only appear at top level or inside a block"
+                        .into(),
+                span,
+            });
+        }
         Ok(stmt)
     }
 
@@ -368,6 +381,16 @@ impl<'a> Parser<'a> {
         {
             let start = self.advance().span;
             return self.parse_function_decl(true, start);
+        }
+
+        if self.is_ident_text(self.cur(), "with")
+            && self.peek_at(1).kind == TokenKind::LParen
+            && self.strict
+        {
+            return Err(ParseError {
+                message: "'with' statements are not allowed in strict mode".into(),
+                span: self.cur().span,
+            });
         }
 
         if let TokenKind::Ident(label) = self.cur().kind {
@@ -2860,6 +2883,631 @@ fn collect_binding_names(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
             if let Some(r) = rest {
                 out.push(*r);
             }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeMode {
+    Script,
+    Module,
+    FunctionBody,
+    Block,
+}
+
+struct RedeclarationValidator<'a> {
+    arena: &'a AstArena,
+    atoms: &'a AtomTable,
+}
+
+impl<'a> RedeclarationValidator<'a> {
+    fn new(arena: &'a AstArena, atoms: &'a AtomTable) -> Self {
+        Self { arena, atoms }
+    }
+
+    fn duplicate_error(&self, atom: AtomId, span: Span) -> ParseError {
+        ParseError {
+            message: format!(
+                "Identifier '{}' has already been declared",
+                self.atoms.get(atom)
+            ),
+            span,
+        }
+    }
+
+    fn later_span(a: Span, b: Span) -> Span {
+        if a.start >= b.start {
+            a
+        } else {
+            b
+        }
+    }
+
+    fn validate_program(
+        &self,
+        body: &[StmtId],
+        is_module: bool,
+        strict: bool,
+    ) -> Result<(), ParseError> {
+        let mode = if is_module {
+            ScopeMode::Module
+        } else {
+            ScopeMode::Script
+        };
+        self.validate_scope(body, mode, strict, &[], None)?;
+        Ok(())
+    }
+
+    fn insert_lexical(
+        &self,
+        lexicals: &mut Vec<(AtomId, Span, bool)>,
+        atom: AtomId,
+        span: Span,
+        is_function: bool,
+        strict: bool,
+    ) -> Result<(), ParseError> {
+        if let Some(&(_, existing_span, existing_is_function)) =
+            lexicals.iter().find(|&&(existing, _, _)| existing == atom)
+        {
+            if existing_is_function && is_function && !strict {
+                return Ok(());
+            }
+            return Err(self.duplicate_error(atom, Self::later_span(existing_span, span)));
+        }
+        lexicals.push((atom, span, is_function));
+        Ok(())
+    }
+
+    fn check_lexical_var_conflicts(
+        &self,
+        lexicals: &[(AtomId, Span, bool)],
+        vars: &[(AtomId, Span)],
+    ) -> Result<(), ParseError> {
+        for &(lex_atom, lex_span, _) in lexicals {
+            for &(var_atom, var_span) in vars {
+                if lex_atom == var_atom {
+                    return Err(
+                        self.duplicate_error(lex_atom, Self::later_span(lex_span, var_span))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_scope(
+        &self,
+        stmts: &[StmtId],
+        mode: ScopeMode,
+        strict: bool,
+        params: &[AtomId],
+        catch_param: Option<(AtomId, Span)>,
+    ) -> Result<Vec<(AtomId, Span)>, ParseError> {
+        let mut lexicals: Vec<(AtomId, Span, bool)> = Vec::new();
+        let mut vars: Vec<(AtomId, Span)> = Vec::new();
+        for &stmt_id in stmts {
+            self.process_direct_stmt(stmt_id, mode, strict, &mut lexicals, &mut vars)?;
+        }
+        for &(atom, lex_span, _) in &lexicals {
+            if params.contains(&atom) {
+                return Err(self.duplicate_error(atom, lex_span));
+            }
+            if let Some((catch_atom, catch_span)) = catch_param {
+                if catch_atom == atom {
+                    return Err(self.duplicate_error(atom, Self::later_span(catch_span, lex_span)));
+                }
+            }
+            for &(var_atom, var_span) in &vars {
+                if var_atom == atom {
+                    return Err(self.duplicate_error(atom, Self::later_span(lex_span, var_span)));
+                }
+            }
+        }
+        Ok(vars)
+    }
+
+    fn process_direct_stmt(
+        &self,
+        stmt_id: StmtId,
+        mode: ScopeMode,
+        strict: bool,
+        lexicals: &mut Vec<(AtomId, Span, bool)>,
+        vars: &mut Vec<(AtomId, Span)>,
+    ) -> Result<(), ParseError> {
+        let stmt = self.arena.stmt(stmt_id);
+        match &stmt.kind {
+            StmtKind::VarDecl { kind, decls } => {
+                let is_lexical = matches!(kind, VarKind::Let | VarKind::Const);
+                for decl in decls {
+                    self.visit_binding_pattern(&decl.pattern, strict)?;
+                    if let Some(init) = decl.init {
+                        self.visit_expr(init, strict)?;
+                    }
+                    let mut names = Vec::new();
+                    collect_binding_names(&decl.pattern, &mut names);
+                    for atom in names {
+                        if is_lexical {
+                            self.insert_lexical(lexicals, atom, decl.span, false, strict)?;
+                        } else {
+                            vars.push((atom, decl.span));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::FunctionDecl(data) => {
+                let lexical = matches!(mode, ScopeMode::Block | ScopeMode::Module);
+                if let Some(name) = data.name {
+                    if lexical {
+                        self.insert_lexical(lexicals, name, data.span, true, strict)?;
+                    } else {
+                        vars.push((name, data.span));
+                    }
+                }
+                self.validate_function(data, strict)
+            }
+            StmtKind::ClassDecl(data) => {
+                if let Some(name) = data.name {
+                    self.insert_lexical(lexicals, name, data.span, false, strict)?;
+                }
+                self.validate_class(data)
+            }
+            StmtKind::Import { specifiers, .. } => {
+                for spec in specifiers {
+                    let local = match spec {
+                        ImportSpecifier::Namespace(l)
+                        | ImportSpecifier::Default(l)
+                        | ImportSpecifier::Named { local: l, .. } => *l,
+                    };
+                    self.insert_lexical(lexicals, local, stmt.span, false, strict)?;
+                }
+                Ok(())
+            }
+            StmtKind::ExportNamed { decl, .. } => {
+                if let Some(decl) = decl {
+                    self.process_direct_stmt(*decl, mode, strict, lexicals, vars)?;
+                }
+                Ok(())
+            }
+            StmtKind::ExportDefaultDecl(inner) => {
+                self.process_direct_stmt(*inner, mode, strict, lexicals, vars)
+            }
+            StmtKind::ExportDefault(expr) => self.visit_expr(*expr, strict),
+            StmtKind::ExportAll { .. } => Ok(()),
+            _ => {
+                let nested = self.validate_nested_stmt(stmt_id, strict)?;
+                vars.extend(nested);
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_nested_stmt(
+        &self,
+        stmt_id: StmtId,
+        strict: bool,
+    ) -> Result<Vec<(AtomId, Span)>, ParseError> {
+        let stmt = self.arena.stmt(stmt_id);
+        let span = stmt.span;
+        match &stmt.kind {
+            StmtKind::Empty => Ok(Vec::new()),
+            StmtKind::Block(stmts) => {
+                self.validate_scope(stmts, ScopeMode::Block, strict, &[], None)
+            }
+            StmtKind::VarDecl { kind, decls } => {
+                let is_lexical = matches!(kind, VarKind::Let | VarKind::Const);
+                let mut vars = Vec::new();
+                for decl in decls {
+                    self.visit_binding_pattern(&decl.pattern, strict)?;
+                    if let Some(init) = decl.init {
+                        self.visit_expr(init, strict)?;
+                    }
+                    if !is_lexical {
+                        let mut names = Vec::new();
+                        collect_binding_names(&decl.pattern, &mut names);
+                        for atom in names {
+                            vars.push((atom, decl.span));
+                        }
+                    }
+                }
+                Ok(vars)
+            }
+            StmtKind::ExprStmt(expr) | StmtKind::Throw(expr) => {
+                self.visit_expr(*expr, strict)?;
+                Ok(Vec::new())
+            }
+            StmtKind::If {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(*test, strict)?;
+                let mut vars = self.validate_nested_stmt(*consequent, strict)?;
+                if let Some(alt) = alternate {
+                    vars.extend(self.validate_nested_stmt(*alt, strict)?);
+                }
+                Ok(vars)
+            }
+            StmtKind::While { test, body } | StmtKind::DoWhile { body, test } => {
+                self.visit_expr(*test, strict)?;
+                self.validate_nested_stmt(*body, strict)
+            }
+            StmtKind::For {
+                init,
+                test,
+                update,
+                body,
+            } => {
+                let mut vars = Vec::new();
+                let mut loop_lexicals: Vec<(AtomId, Span, bool)> = Vec::new();
+                if let Some(init) = init {
+                    let init_stmt = self.arena.stmt(*init);
+                    match &init_stmt.kind {
+                        StmtKind::VarDecl {
+                            kind: VarKind::Let | VarKind::Const,
+                            decls,
+                        } => {
+                            for decl in decls {
+                                self.visit_binding_pattern(&decl.pattern, strict)?;
+                                if let Some(init_expr) = decl.init {
+                                    self.visit_expr(init_expr, strict)?;
+                                }
+                                let mut names = Vec::new();
+                                collect_binding_names(&decl.pattern, &mut names);
+                                for atom in names {
+                                    self.insert_lexical(
+                                        &mut loop_lexicals,
+                                        atom,
+                                        decl.span,
+                                        false,
+                                        strict,
+                                    )?;
+                                }
+                            }
+                        }
+                        _ => vars.extend(self.validate_nested_stmt(*init, strict)?),
+                    }
+                }
+                if let Some(test) = test {
+                    self.visit_expr(*test, strict)?;
+                }
+                if let Some(update) = update {
+                    self.visit_expr(*update, strict)?;
+                }
+                let body_vars = self.validate_nested_stmt(*body, strict)?;
+                self.check_lexical_var_conflicts(&loop_lexicals, &body_vars)?;
+                vars.extend(body_vars);
+                Ok(vars)
+            }
+            StmtKind::ForIn {
+                var_kind,
+                target,
+                object,
+                body,
+            } => {
+                self.visit_expr(*object, strict)?;
+                self.validate_for_in_of_target(*var_kind, target, span, strict, body)
+            }
+            StmtKind::ForOf {
+                var_kind,
+                target,
+                iterable,
+                body,
+                ..
+            } => {
+                self.visit_expr(*iterable, strict)?;
+                self.validate_for_in_of_target(*var_kind, target, span, strict, body)
+            }
+            StmtKind::Switch {
+                discriminant,
+                cases,
+            } => {
+                self.visit_expr(*discriminant, strict)?;
+                let mut flat = Vec::new();
+                for case in cases {
+                    if let Some(test) = case.test {
+                        self.visit_expr(test, strict)?;
+                    }
+                    flat.extend(case.body.iter().copied());
+                }
+                self.validate_scope(&flat, ScopeMode::Block, strict, &[], None)
+            }
+            StmtKind::Try {
+                block,
+                catch_param,
+                catch_body,
+                finally_body,
+            } => {
+                let mut vars = self.validate_nested_stmt(*block, strict)?;
+                if let Some(body) = catch_body {
+                    let body_stmt = self.arena.stmt(*body);
+                    if let StmtKind::Block(stmts) = &body_stmt.kind {
+                        vars.extend(self.validate_scope(
+                            stmts,
+                            ScopeMode::Block,
+                            strict,
+                            &[],
+                            catch_param.map(|atom| (atom, span)),
+                        )?);
+                    } else {
+                        vars.extend(self.validate_nested_stmt(*body, strict)?);
+                    }
+                }
+                if let Some(body) = finally_body {
+                    vars.extend(self.validate_nested_stmt(*body, strict)?);
+                }
+                Ok(vars)
+            }
+            StmtKind::Return(expr) => {
+                if let Some(expr) = expr {
+                    self.visit_expr(*expr, strict)?;
+                }
+                Ok(Vec::new())
+            }
+            StmtKind::Break(_) | StmtKind::Continue(_) => Ok(Vec::new()),
+            StmtKind::Labeled { body, .. } => self.validate_nested_stmt(*body, strict),
+            StmtKind::FunctionDecl(data) => {
+                self.validate_function(data, strict)?;
+                Ok(data
+                    .name
+                    .map(|name| vec![(name, data.span)])
+                    .unwrap_or_default())
+            }
+            StmtKind::ClassDecl(data) => {
+                self.validate_class(data)?;
+                Ok(Vec::new())
+            }
+            StmtKind::Import { .. }
+            | StmtKind::ExportNamed { .. }
+            | StmtKind::ExportAll { .. }
+            | StmtKind::ExportDefault(_)
+            | StmtKind::ExportDefaultDecl(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn validate_for_in_of_target(
+        &self,
+        var_kind: Option<VarKind>,
+        target: &BindingPattern,
+        span: Span,
+        strict: bool,
+        body: &StmtId,
+    ) -> Result<Vec<(AtomId, Span)>, ParseError> {
+        let mut vars = Vec::new();
+        let mut loop_lexicals: Vec<(AtomId, Span, bool)> = Vec::new();
+        match var_kind {
+            Some(VarKind::Let | VarKind::Const) => {
+                self.visit_binding_pattern(target, strict)?;
+                let mut names = Vec::new();
+                collect_binding_names(target, &mut names);
+                for atom in names {
+                    self.insert_lexical(&mut loop_lexicals, atom, span, false, strict)?;
+                }
+            }
+            Some(VarKind::Var) => {
+                self.visit_binding_pattern(target, strict)?;
+                let mut names = Vec::new();
+                collect_binding_names(target, &mut names);
+                for atom in names {
+                    vars.push((atom, span));
+                }
+            }
+            None => self.visit_binding_pattern(target, strict)?,
+        }
+        let body_vars = self.validate_nested_stmt(*body, strict)?;
+        self.check_lexical_var_conflicts(&loop_lexicals, &body_vars)?;
+        vars.extend(body_vars);
+        Ok(vars)
+    }
+
+    fn visit_binding_pattern(
+        &self,
+        pattern: &BindingPattern,
+        strict: bool,
+    ) -> Result<(), ParseError> {
+        match pattern {
+            BindingPattern::Ident(_) => Ok(()),
+            BindingPattern::Expr(expr) => self.visit_expr(*expr, strict),
+            BindingPattern::Array { elems, rest } => {
+                for elem in elems.iter().flatten() {
+                    self.visit_binding_pattern(&elem.target, strict)?;
+                    if let Some(default) = elem.default {
+                        self.visit_expr(default, strict)?;
+                    }
+                }
+                if let Some(rest) = rest {
+                    self.visit_binding_pattern(rest, strict)?;
+                }
+                Ok(())
+            }
+            BindingPattern::Object { props, .. } => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.visit_expr(*expr, strict)?;
+                    }
+                    self.visit_binding_pattern(&prop.target, strict)?;
+                    if let Some(default) = prop.default {
+                        self.visit_expr(default, strict)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_function(
+        &self,
+        data: &FunctionData,
+        inherited_strict: bool,
+    ) -> Result<(), ParseError> {
+        let strict = inherited_strict || data.is_strict;
+        let mut param_names = Vec::new();
+        for param in &data.params {
+            self.visit_binding_pattern(&param.pattern, strict)?;
+            if let Some(default) = param.default {
+                self.visit_expr(default, strict)?;
+            }
+            collect_binding_names(&param.pattern, &mut param_names);
+        }
+        if data.is_arrow_expr {
+            if let Some(expr) = data.expr_body {
+                self.visit_expr(expr, strict)?;
+            }
+            return Ok(());
+        }
+        let body = self.arena.stmt(data.body);
+        if let StmtKind::Block(stmts) = &body.kind {
+            self.validate_scope(stmts, ScopeMode::FunctionBody, strict, &param_names, None)?;
+        } else {
+            self.validate_nested_stmt(data.body, strict)?;
+        }
+        Ok(())
+    }
+
+    fn validate_class(&self, data: &ClassData) -> Result<(), ParseError> {
+        if let Some(expr) = data.super_class {
+            self.visit_expr(expr, true)?;
+        }
+        for field in &data.fields {
+            if let PropKeyKind::Computed(expr) = &field.key {
+                self.visit_expr(*expr, true)?;
+            }
+            if let Some(init) = field.init {
+                self.visit_expr(init, true)?;
+            }
+        }
+        for item in &data.static_items {
+            match item {
+                ClassStaticItem::Field(field) => {
+                    if let PropKeyKind::Computed(expr) = &field.key {
+                        self.visit_expr(*expr, true)?;
+                    }
+                    if let Some(init) = field.init {
+                        self.visit_expr(init, true)?;
+                    }
+                }
+                ClassStaticItem::Block(block) => {
+                    let stmt = self.arena.stmt(*block);
+                    if let StmtKind::Block(stmts) = &stmt.kind {
+                        self.validate_scope(stmts, ScopeMode::FunctionBody, true, &[], None)?;
+                    } else {
+                        self.validate_nested_stmt(*block, true)?;
+                    }
+                }
+            }
+        }
+        for member in &data.members {
+            if let PropKeyKind::Computed(expr) = &member.key {
+                self.visit_expr(*expr, true)?;
+            }
+            self.validate_function(&member.func, true)?;
+        }
+        if let Some(ctor) = &data.constructor {
+            self.validate_function(ctor, true)?;
+        }
+        Ok(())
+    }
+
+    fn visit_expr(&self, expr_id: ExprId, strict: bool) -> Result<(), ParseError> {
+        let expr = self.arena.expr(expr_id);
+        match &expr.kind {
+            ExprKind::Undefined
+            | ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Number(_)
+            | ExprKind::BigInt(_)
+            | ExprKind::String(_)
+            | ExprKind::RegExp { .. }
+            | ExprKind::This
+            | ExprKind::Super
+            | ExprKind::NewTarget
+            | ExprKind::ImportMeta
+            | ExprKind::Ident(_) => Ok(()),
+            ExprKind::Await(inner) => self.visit_expr(*inner, strict),
+            ExprKind::Yield { arg, .. } => {
+                if let Some(arg) = arg {
+                    self.visit_expr(*arg, strict)?;
+                }
+                Ok(())
+            }
+            ExprKind::ImportCall(spec) => self.visit_expr(*spec, strict),
+            ExprKind::TemplateLiteral { exprs, .. } => {
+                for expr in exprs {
+                    self.visit_expr(*expr, strict)?;
+                }
+                Ok(())
+            }
+            ExprKind::TaggedTemplate { tag, exprs, .. } => {
+                self.visit_expr(*tag, strict)?;
+                for expr in exprs {
+                    self.visit_expr(*expr, strict)?;
+                }
+                Ok(())
+            }
+            ExprKind::Binary { left, right, .. } | ExprKind::Logical { left, right, .. } => {
+                self.visit_expr(*left, strict)?;
+                self.visit_expr(*right, strict)
+            }
+            ExprKind::Unary { expr, .. } => self.visit_expr(*expr, strict),
+            ExprKind::Assign { target, value, .. } => {
+                self.visit_expr(*target, strict)?;
+                self.visit_expr(*value, strict)
+            }
+            ExprKind::Update { target, .. } => self.visit_expr(*target, strict),
+            ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.visit_expr(*test, strict)?;
+                self.visit_expr(*consequent, strict)?;
+                self.visit_expr(*alternate, strict)
+            }
+            ExprKind::Sequence(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(*expr, strict)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { callee, args, .. } | ExprKind::New { callee, args } => {
+                self.visit_expr(*callee, strict)?;
+                for arg in args {
+                    match arg {
+                        CallArg::Expr(expr) | CallArg::Spread(expr) => {
+                            self.visit_expr(*expr, strict)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::MemberProp { object, .. } => self.visit_expr(*object, strict),
+            ExprKind::MemberElem { object, index, .. } => {
+                self.visit_expr(*object, strict)?;
+                self.visit_expr(*index, strict)
+            }
+            ExprKind::ObjectLiteral(props) => {
+                for prop in props {
+                    if let PropKeyKind::Computed(expr) = &prop.key {
+                        self.visit_expr(*expr, strict)?;
+                    }
+                    self.visit_expr(prop.value, strict)?;
+                }
+                Ok(())
+            }
+            ExprKind::ArrayLiteral(elems) => {
+                for elem in elems {
+                    match elem {
+                        ArrayElem::Hole => {}
+                        ArrayElem::Expr(expr) | ArrayElem::Spread(expr) => {
+                            self.visit_expr(*expr, strict)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Function(data) => self.validate_function(data, strict),
+            ExprKind::Class(data) => self.validate_class(data),
         }
     }
 }
