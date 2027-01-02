@@ -1,11 +1,11 @@
 use js_common::AtomId;
 
-use crate::arena::{BufferId, ObjectId, RealmId};
+use crate::arena::{BufferId, ObjectId, RealmId, SymbolId};
 use crate::bigint::JsBigInt;
 use crate::builtins::define_method;
 use crate::embedder::VmError;
-use crate::heap::{ExoticData, ObjectRecord};
-use crate::shape::PropertyFlags;
+use crate::heap::{ExoticData, NativeFn, ObjectRecord};
+use crate::shape::{PropKey, PropertyFlags};
 use crate::value::JsValue;
 use crate::vm::Runtime;
 
@@ -34,6 +34,40 @@ impl TypedArrayKind {
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
     }
+
+    #[inline]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+            Self::BigInt64 => "BigInt64Array",
+            Self::BigUint64 => "BigUint64Array",
+        }
+    }
+
+    #[inline]
+    pub fn index(self) -> usize {
+        match self {
+            Self::Int8 => 0,
+            Self::Uint8 => 1,
+            Self::Uint8Clamped => 2,
+            Self::Int16 => 3,
+            Self::Uint16 => 4,
+            Self::Int32 => 5,
+            Self::Uint32 => 6,
+            Self::Float32 => 7,
+            Self::Float64 => 8,
+            Self::BigInt64 => 9,
+            Self::BigUint64 => 10,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,18 +80,26 @@ pub struct TypedArrayRecord {
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let (obj_proto, buf_proto, ta_proto, dv_proto) = {
+    let (obj_proto, buf_proto, ta_proto, ta_protos, dv_proto) = {
         let r = &rt.realms[realm.0 as usize];
         (
             r.object_proto,
             r.array_buffer_proto,
             r.typed_array_proto,
+            r.typed_array_protos,
             r.data_view_proto,
         )
     };
 
     // ArrayBuffer
     define_method(rt, buf_proto, "slice", buf_slice);
+    define_accessor_getter(
+        rt,
+        buf_proto,
+        AtomId::BYTE_LENGTH.into(),
+        "get byteLength",
+        buf_byte_length_getter,
+    );
     let buf_ctor = rt
         .heap
         .register_native_ctor(AtomId::ARRAY_BUFFER, ctor_array_buffer);
@@ -102,78 +144,91 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     let ta_iter_fn = rt.heap.register_native_fn(AtomId::ITERATOR, ta_iterator);
     rt.heap.set_own_property_with_flags(
         ta_proto,
-        crate::arena::SymbolId::ITERATOR.into(),
+        SymbolId::ITERATOR.into(),
         JsValue::from_native_fn(ta_iter_fn),
         PropertyFlags::BUILTIN_METHOD,
     );
 
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int8Array", 1, ctor_int8);
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Uint8Array", 1, ctor_uint8);
-    install_ta_ctor(
+    define_accessor_getter(
         rt,
-        realm,
-        obj_proto,
         ta_proto,
-        "Uint8ClampedArray",
-        1,
-        ctor_uint8_clamped,
+        AtomId::LENGTH.into(),
+        "get length",
+        ta_length_getter,
     );
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int16Array", 2, ctor_int16);
-    install_ta_ctor(
+    define_accessor_getter(
         rt,
-        realm,
-        obj_proto,
         ta_proto,
-        "Uint16Array",
-        2,
-        ctor_uint16,
+        AtomId::BYTE_LENGTH.into(),
+        "get byteLength",
+        ta_byte_length_getter,
     );
-    install_ta_ctor(rt, realm, obj_proto, ta_proto, "Int32Array", 4, ctor_int32);
-    install_ta_ctor(
+    define_accessor_getter(
         rt,
-        realm,
-        obj_proto,
         ta_proto,
-        "Uint32Array",
-        4,
-        ctor_uint32,
+        AtomId::BYTE_OFFSET.into(),
+        "get byteOffset",
+        ta_byte_offset_getter,
     );
-    install_ta_ctor(
+    define_accessor_getter(
         rt,
-        realm,
-        obj_proto,
         ta_proto,
-        "Float32Array",
-        4,
-        ctor_float32,
+        AtomId::BUFFER.into(),
+        "get buffer",
+        ta_buffer_getter,
     );
-    install_ta_ctor(
+    define_accessor_getter(
         rt,
-        realm,
-        obj_proto,
         ta_proto,
-        "Float64Array",
-        8,
-        ctor_float64,
+        SymbolId::TO_STRING_TAG.into(),
+        "get [Symbol.toStringTag]",
+        ta_to_string_tag_getter,
     );
-    install_ta_ctor(
-        rt,
-        realm,
-        obj_proto,
+
+    // %TypedArray% intrinsic constructor (not exposed as a global).
+    let ta_ctor_atom = rt.intern("TypedArray");
+    let ta_ctor = rt.heap.register_native_ctor(ta_ctor_atom, ctor_typed_array);
+    let ta_ctor_val = JsValue::from_native_fn(ta_ctor);
+    let ta_ctor_backing = rt.heap.ensure_native_backing_object(ta_ctor, obj_proto);
+    rt.heap.set_own_property_with_flags(
+        ta_ctor_backing,
+        AtomId::PROTOTYPE.into(),
+        JsValue::from_object(ta_proto),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.heap.set_own_property_with_flags(
         ta_proto,
-        "BigInt64Array",
-        8,
-        ctor_bigint64,
+        AtomId::CONSTRUCTOR.into(),
+        ta_ctor_val,
+        PropertyFlags::BUILTIN_METHOD,
     );
-    install_ta_ctor(
-        rt,
-        realm,
-        obj_proto,
-        ta_proto,
-        "BigUint64Array",
-        8,
-        ctor_biguint64,
-    );
+
+    let specs: [(&str, i32, NativeFn, usize); 11] = [
+        ("Int8Array", 1, ctor_int8, 0),
+        ("Uint8Array", 1, ctor_uint8, 1),
+        ("Uint8ClampedArray", 1, ctor_uint8_clamped, 2),
+        ("Int16Array", 2, ctor_int16, 3),
+        ("Uint16Array", 2, ctor_uint16, 4),
+        ("Int32Array", 4, ctor_int32, 5),
+        ("Uint32Array", 4, ctor_uint32, 6),
+        ("Float32Array", 4, ctor_float32, 7),
+        ("Float64Array", 8, ctor_float64, 8),
+        ("BigInt64Array", 8, ctor_bigint64, 9),
+        ("BigUint64Array", 8, ctor_biguint64, 10),
+    ];
+    for (name, bpe, ctor, proto_index) in specs {
+        install_ta_ctor(
+            rt,
+            realm,
+            obj_proto,
+            ta_ctor_backing,
+            ta_protos[proto_index],
+            proto_index,
+            name,
+            bpe,
+            ctor,
+        );
+    }
 
     // DataView
     define_method(rt, dv_proto, "getInt8", dv_get_i8);
@@ -209,19 +264,23 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     rt.set_global(realm, dv_atom, JsValue::from_native_fn(dv_ctor));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn install_ta_ctor(
     rt: &mut Runtime,
     realm: RealmId,
     obj_proto: ObjectId,
+    ta_ctor_backing: ObjectId,
     ta_proto: ObjectId,
+    proto_index: usize,
     name: &str,
     bpe: i32,
-    ctor: crate::heap::NativeFn,
+    ctor: NativeFn,
 ) {
     let atom = rt.intern(name);
     let ctor_id = rt.heap.register_native_ctor(atom, ctor);
     let ctor_val = JsValue::from_native_fn(ctor_id);
     let backing = rt.heap.ensure_native_backing_object(ctor_id, obj_proto);
+    rt.heap.set_object_prototype(backing, Some(ta_ctor_backing));
     rt.heap.set_own_property_with_flags(
         backing,
         AtomId::PROTOTYPE.into(),
@@ -235,7 +294,144 @@ fn install_ta_ctor(
         JsValue::from_int32(bpe),
         PropertyFlags::NON_ENUM_CONST,
     );
+    rt.heap.set_own_property_with_flags(
+        ta_proto,
+        AtomId::CONSTRUCTOR.into(),
+        ctor_val,
+        PropertyFlags::BUILTIN_METHOD,
+    );
+    rt.heap.set_own_property_with_flags(
+        ta_proto,
+        bpe_atom.into(),
+        JsValue::from_int32(bpe),
+        PropertyFlags::NON_ENUM_CONST,
+    );
+    rt.realms[realm.0 as usize].typed_array_protos[proto_index] = ta_proto;
     rt.set_global(realm, atom, ctor_val);
+}
+
+fn define_accessor_getter(
+    rt: &mut Runtime,
+    obj: ObjectId,
+    key: PropKey,
+    name: &str,
+    func: NativeFn,
+) {
+    let atom = rt.atoms.intern(name);
+    let getter = rt.heap.register_native_fn(atom, func);
+    rt.heap.define_accessor_with_flags(
+        obj,
+        key,
+        Some(JsValue::from_native_fn(getter)),
+        None,
+        PropertyFlags(PropertyFlags::CONFIGURABLE),
+    );
+}
+
+fn ctor_typed_array(
+    _rt: &mut Runtime,
+    _realm: RealmId,
+    _this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    Err(VmError::TypeError(
+        "Abstract class TypedArray not directly constructable".into(),
+    ))
+}
+
+fn require_ta_record(rt: &Runtime, this: JsValue, name: &str) -> Result<TypedArrayRecord, VmError> {
+    let obj_id = this
+        .as_object()
+        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} called on non-TypedArray")))?;
+    get_typed_array(rt, obj_id)
+        .ok_or_else(|| VmError::TypeError(format!("TypedArray.{name} called on non-TypedArray")))
+}
+
+fn ta_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta_record(rt, this, "length")?;
+    Ok(JsValue::from_number(rec.length as f64))
+}
+
+fn ta_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta_record(rt, this, "byteLength")?;
+    Ok(JsValue::from_number(
+        (rec.length * rec.kind.elem_size()) as f64,
+    ))
+}
+
+fn ta_byte_offset_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta_record(rt, this, "byteOffset")?;
+    Ok(JsValue::from_number(rec.byte_offset as f64))
+}
+
+fn ta_buffer_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta_record(rt, this, "buffer")?;
+    Ok(JsValue::from_object(rec.buffer_obj))
+}
+
+fn ta_to_string_tag_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let Some(rec) = get_typed_array(rt, obj_id) else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    Ok(rt.alloc_string_value(rec.kind.name()))
+}
+
+fn buf_byte_length_getter(
+    rt: &mut Runtime,
+    _realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let Some(obj_id) = this.as_object() else {
+        return Err(VmError::TypeError(
+            "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
+        ));
+    };
+    let ex = rt.heap.objects.get(obj_id.0).exotic;
+    let buf_id = if ex != ObjectRecord::NO_EXOTIC {
+        match rt.heap.exotics.get(ex) {
+            ExoticData::ArrayBuffer(b) => *b,
+            _ => {
+                return Err(VmError::TypeError(
+                    "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
+                ))
+            }
+        }
+    } else {
+        return Err(VmError::TypeError(
+            "ArrayBuffer.prototype.byteLength called on non-ArrayBuffer".into(),
+        ));
+    };
+    let len = rt.heap.buffers.get(buf_id.0).len();
+    Ok(JsValue::from_number(len as f64))
 }
 
 pub fn get_typed_array(rt: &Runtime, obj_id: ObjectId) -> Option<TypedArrayRecord> {
@@ -466,52 +662,13 @@ pub(crate) fn alloc_buffer_obj(
     let obj = rt
         .heap
         .alloc_object_with_exotic(Some(proto), ExoticData::ArrayBuffer(buf_id));
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_LENGTH.into(),
-        JsValue::from_int32(byte_len as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
     Ok((obj, buf_id))
 }
 
 pub(crate) fn wrap_ta(rt: &mut Runtime, realm: RealmId, rec: TypedArrayRecord) -> ObjectId {
-    let proto = rt.realms[realm.0 as usize].typed_array_proto;
-    let obj = rt
-        .heap
-        .alloc_object_with_exotic(Some(proto), ExoticData::TypedArray(rec));
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::LENGTH.into(),
-        JsValue::from_int32(rec.length as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_LENGTH.into(),
-        JsValue::from_int32((rec.length * rec.kind.elem_size()) as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BYTE_OFFSET.into(),
-        JsValue::from_int32(rec.byte_offset as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    rt.heap.set_own_property_with_flags(
-        obj,
-        AtomId::BUFFER.into(),
-        JsValue::from_object(rec.buffer_obj),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    let bpe_atom = rt.intern("BYTES_PER_ELEMENT");
-    rt.heap.set_own_property_with_flags(
-        obj,
-        bpe_atom.into(),
-        JsValue::from_int32(rec.kind.elem_size() as i32),
-        PropertyFlags::NON_ENUM_CONST,
-    );
-    obj
+    let proto = rt.realms[realm.0 as usize].typed_array_protos[rec.kind.index()];
+    rt.heap
+        .alloc_object_with_exotic(Some(proto), ExoticData::TypedArray(rec))
 }
 
 fn buf_is_view(

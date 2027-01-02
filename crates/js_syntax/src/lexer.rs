@@ -62,14 +62,19 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
 
     fn skip_whitespace_and_comments(&mut self) -> Result<bool, LexError> {
         let mut saw_newline = false;
-        while let Some(b) = self.peek() {
+        while self.pos < self.src.len() {
+            let b = self.bytes[self.pos];
             match b {
                 b' ' | b'\t' | 0x0B | 0x0C => {
                     self.pos += 1;
                 }
-                b'\n' | b'\r' => {
+                b'\n' => {
                     saw_newline = true;
-                    if b == b'\r' && self.peek_at(1) == Some(b'\n') {
+                    self.pos += 1;
+                }
+                b'\r' => {
+                    saw_newline = true;
+                    if self.peek_at(1) == Some(b'\n') {
                         self.pos += 2;
                     } else {
                         self.pos += 1;
@@ -77,27 +82,29 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                 }
                 b'/' if self.peek_at(1) == Some(b'/') => {
                     self.pos += 2;
-                    while let Some(c) = self.peek() {
-                        if c == b'\n' || c == b'\r' {
+                    while self.pos < self.src.len() {
+                        let ch = self.src[self.pos..].chars().next().unwrap();
+                        if is_line_terminator(ch) {
                             break;
                         }
-                        self.pos += 1;
+                        self.pos += ch.len_utf8();
                     }
                 }
                 b'/' if self.peek_at(1) == Some(b'*') => {
                     let start = self.pos as u32;
                     self.pos += 2;
                     let mut closed = false;
-                    while let Some(c) = self.peek() {
-                        if c == b'\n' || c == b'\r' {
+                    while self.pos < self.src.len() {
+                        let ch = self.src[self.pos..].chars().next().unwrap();
+                        if is_line_terminator(ch) {
                             saw_newline = true;
                         }
-                        if c == b'*' && self.peek_at(1) == Some(b'/') {
+                        if ch == '*' && self.peek_at(1) == Some(b'/') {
                             self.pos += 2;
                             closed = true;
                             break;
                         }
-                        self.pos += 1;
+                        self.pos += ch.len_utf8();
                     }
                     if !closed {
                         return Err(LexError {
@@ -106,7 +113,17 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
                         });
                     }
                 }
-                _ => break,
+                _ => {
+                    let ch = self.src[self.pos..].chars().next().unwrap();
+                    if is_line_terminator(ch) {
+                        saw_newline = true;
+                        self.pos += ch.len_utf8();
+                    } else if is_ecmascript_whitespace(ch) {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
             }
         }
         Ok(saw_newline)
@@ -525,6 +542,14 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
         let mut in_class = false;
         let mut closed = false;
         while let Some(b) = self.peek() {
+            if b >= 0x80 {
+                let ch = self.src[self.pos..].chars().next().unwrap();
+                if is_line_terminator(ch) {
+                    break;
+                }
+                self.pos += ch.len_utf8();
+                continue;
+            }
             if b == b'\n' || b == b'\r' {
                 break;
             }
@@ -971,6 +996,20 @@ impl<'src, 'atom> Lexer<'src, 'atom> {
             span: Span::new(start, self.pos as u32),
         })
     }
+}
+
+#[inline]
+fn is_ecmascript_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0009}' | '\u{000B}' | '\u{000C}' | '\u{0020}' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' | '\u{FEFF}'
+    )
+}
+
+#[inline]
+fn is_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
 #[inline]

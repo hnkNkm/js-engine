@@ -166,9 +166,18 @@ enum ResolvedVar {
     Global,
 }
 
+fn is_anonymous_function_definition(arena: &AstArena, expr_id: ExprId) -> bool {
+    match &arena.expr(expr_id).kind {
+        ExprKind::Function(data) => data.name.is_none(),
+        ExprKind::Class(data) => data.name.is_none(),
+        _ => false,
+    }
+}
+
 fn collect_pattern_idents(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
     match pattern {
         BindingPattern::Ident(a) => out.push(*a),
+        BindingPattern::Expr(_) => {}
         BindingPattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
                 collect_pattern_idents(&e.target, out);
@@ -393,6 +402,17 @@ impl FnCompiler {
 
     fn emit_jump(&mut self, op: OpCode, cond_reg: u8) -> usize {
         self.emit(Instruction::asbx(op, cond_reg, 0))
+    }
+
+    fn emit_set_function_name(
+        &mut self,
+        value_reg: u8,
+        name: AtomId,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        let c = self.add_const(Constant::Atom(name), span)?;
+        self.emit(Instruction::abx(OpCode::SetFunctionName, value_reg, c));
+        Ok(())
     }
 
     fn patch_jump(
@@ -1661,7 +1681,12 @@ impl FnCompiler {
             match &stmt.kind {
                 StmtKind::FunctionDecl(data) => {
                     let name = data.name.expect("function decl must have name");
-                    let (_, slot, _, _) = self.lookup_local_in_self(name).unwrap();
+                    let (_, slot, _, _) =
+                        self.lookup_local_in_self(name)
+                            .ok_or_else(|| CompileError {
+                                message: "function binding is not hoisted in this scope".into(),
+                                span: data.span,
+                            })?;
                     let proto_id = self.compile_function_proto(data, arena, builder)?;
                     let nested_idx = self.add_nested_proto(proto_id, data.span)?;
                     if let Ok(reg) = u8::try_from(slot) {
@@ -1877,6 +1902,15 @@ impl FnCompiler {
         builder: &mut ChunkBuilder,
     ) -> Result<(), CompileError> {
         match pattern {
+            BindingPattern::Expr(expr) => {
+                if var_kind.is_some() {
+                    return Err(CompileError {
+                        message: "invalid binding pattern".into(),
+                        span,
+                    });
+                }
+                self.compile_destructure_assign_target(*expr, src_reg, arena, builder)?;
+            }
             BindingPattern::Ident(name) => {
                 if (is_script_top && self.scope_depth == 0)
                     || (var_kind == Some(VarKind::Var) && self.is_script)
@@ -1899,9 +1933,16 @@ impl FnCompiler {
                             self.declare_local(*name, false, span)?
                         }
                     } else {
-                        self.lookup_local_in_self(*name)
-                            .expect("lexical binding must be hoisted")
-                            .1
+                        match self.lookup_local_in_self(*name) {
+                            Some((_, slot, _, _)) => slot,
+                            None => {
+                                return Err(CompileError {
+                                    message: "lexical binding is not initialized in this scope"
+                                        .into(),
+                                    span,
+                                });
+                            }
+                        }
                     };
                     if self.local_slot_is_cell(slot) {
                         self.emit_set_cell_slot(slot, src_reg, false, span)?;
@@ -1924,16 +1965,47 @@ impl FnCompiler {
                 }
             }
             BindingPattern::Array { elems, rest } => {
+                let scope_close_reg = if self.next_spill_slot > 256 {
+                    self.next_spill_slot
+                } else {
+                    u16::from(self.next_reg)
+                };
                 let saved = self.next_reg;
-                let idx_reg = self.alloc_temp(span)?;
+                let iter_reg = self.alloc_temp(span)?;
                 let val_reg = self.alloc_temp(span)?;
-                for (i, elem_opt) in elems.iter().enumerate() {
+                let done_reg = self.alloc_temp(span)?;
+                let exc_reg = self.alloc_temp(span)?;
+                self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, src_reg, 0));
+                self.emit(Instruction::abx(OpCode::LoadBool, done_reg, 0));
+                let try_start = self.code.len() as u32;
+                let handler_index = self.exception_handlers.len();
+                self.exception_handlers.push(ExceptionHandler {
+                    try_start,
+                    try_end: try_start,
+                    handler_pc: 0,
+                    exception_reg: exc_reg,
+                    scope_close_reg,
+                });
+                for elem_opt in elems {
                     if let Some(elem) = elem_opt {
-                        self.emit(Instruction::asbx(OpCode::LoadSmi, idx_reg, i as i16));
-                        self.emit(Instruction::abc(OpCode::GetElem, val_reg, src_reg, idx_reg));
+                        self.emit(Instruction::abx(OpCode::LoadUndefined, val_reg, 0));
+                        let skip_next = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                        self.emit(Instruction::abc(
+                            OpCode::IteratorNext,
+                            val_reg,
+                            done_reg,
+                            iter_reg,
+                        ));
+                        let after_next = self.code.len();
+                        self.patch_jump(skip_next, after_next, span)?;
                         if let Some(def_expr) = elem.default {
                             let skip = self.emit_jump(OpCode::JumpIfNotUndef, val_reg);
                             self.compile_expr(def_expr, val_reg, arena, builder)?;
+                            if let BindingPattern::Ident(name) = &elem.target {
+                                if is_anonymous_function_definition(arena, def_expr) {
+                                    self.emit_set_function_name(val_reg, *name, span)?;
+                                }
+                            }
                             let end = self.code.len();
                             self.patch_jump(skip, end, span)?;
                         }
@@ -1946,40 +2018,36 @@ impl FnCompiler {
                             arena,
                             builder,
                         )?;
+                    } else {
+                        let skip_next = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                        self.emit(Instruction::abc(
+                            OpCode::IteratorNext,
+                            val_reg,
+                            done_reg,
+                            iter_reg,
+                        ));
+                        let after_next = self.code.len();
+                        self.patch_jump(skip_next, after_next, span)?;
                     }
                 }
                 if let Some(rest_pat) = rest {
                     let rest_arr = self.alloc_temp(span)?;
-                    let len_reg = self.alloc_temp(span)?;
-                    let cond_reg = self.alloc_temp(span)?;
-                    let one_reg = self.alloc_temp(span)?;
-                    let item_reg = self.alloc_temp(span)?;
                     self.emit(Instruction::abc(OpCode::NewArray, rest_arr, 0, 0));
-                    self.emit(Instruction::asbx(
-                        OpCode::LoadSmi,
-                        idx_reg,
-                        elems.len() as i16,
-                    ));
-                    let len_atom = self.add_const(Constant::Atom(AtomId::LENGTH), span)?;
-                    let ic = self.alloc_ic_slot(span)?;
-                    self.emit(Instruction::abc(OpCode::GetProp, len_reg, src_reg, 0));
-                    self.emit(Instruction::prop_extra(len_atom, ic));
-                    self.emit(Instruction::asbx(OpCode::LoadSmi, one_reg, 1));
                     let loop_start = self.code.len();
-                    self.emit(Instruction::abc(OpCode::Lt, cond_reg, idx_reg, len_reg));
-                    let exit = self.emit_jump(OpCode::JumpIfFalse, cond_reg);
+                    let exit = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                     self.emit(Instruction::abc(
-                        OpCode::GetElem,
-                        item_reg,
-                        src_reg,
-                        idx_reg,
+                        OpCode::IteratorNext,
+                        val_reg,
+                        done_reg,
+                        iter_reg,
                     ));
-                    self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, item_reg, 1));
-                    self.emit(Instruction::abc(OpCode::Add, idx_reg, idx_reg, one_reg));
+                    let exit_done = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                    self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, val_reg, 1));
                     let back = self.emit_jump(OpCode::Jump, 0);
                     self.patch_jump(back, loop_start, span)?;
-                    let end = self.code.len();
-                    self.patch_jump(exit, end, span)?;
+                    let loop_end = self.code.len();
+                    self.patch_jump(exit, loop_end, span)?;
+                    self.patch_jump(exit_done, loop_end, span)?;
                     self.bind_pattern(
                         rest_pat,
                         rest_arr,
@@ -1990,10 +2058,32 @@ impl FnCompiler {
                         builder,
                     )?;
                 }
+                let try_end = self.code.len() as u32;
+                let skip_close = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                self.emit(Instruction::abc(OpCode::IteratorClose, 0, iter_reg, 0));
+                let after_close = self.code.len();
+                self.patch_jump(skip_close, after_close, span)?;
+                let jmp_over_handler = self.emit_jump(OpCode::Jump, 0);
+                let handler_pc = self.code.len() as u32;
+                let skip_handler_close = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                self.emit(Instruction::abc(OpCode::IteratorClose, 0, iter_reg, 1));
+                let after_handler_close = self.code.len();
+                self.patch_jump(skip_handler_close, after_handler_close, span)?;
+                self.emit(Instruction::abx(OpCode::Throw, exc_reg, 0));
+                let after_handler = self.code.len();
+                self.patch_jump(jmp_over_handler, after_handler, span)?;
+                self.exception_handlers[handler_index].try_end = try_end;
+                self.exception_handlers[handler_index].handler_pc = handler_pc;
                 self.next_reg = saved;
             }
             BindingPattern::Object { props, rest } => {
                 let saved = self.next_reg;
+                self.emit(Instruction::abc(
+                    OpCode::RequireObjectCoercible,
+                    src_reg,
+                    0,
+                    0,
+                ));
                 let val_reg = self.alloc_temp(span)?;
                 let key_reg = self.alloc_temp(span)?;
                 for prop in props {
@@ -2012,6 +2102,11 @@ impl FnCompiler {
                     if let Some(def_expr) = prop.default {
                         let skip = self.emit_jump(OpCode::JumpIfNotUndef, val_reg);
                         self.compile_expr(def_expr, val_reg, arena, builder)?;
+                        if let BindingPattern::Ident(name) = &prop.target {
+                            if is_anonymous_function_definition(arena, def_expr) {
+                                self.emit_set_function_name(val_reg, *name, span)?;
+                            }
+                        }
                         let end = self.code.len();
                         self.patch_jump(skip, end, span)?;
                     }
@@ -2079,6 +2174,11 @@ impl FnCompiler {
         for field in fields {
             if let Some(init) = field.init {
                 self.compile_expr(init, val_reg, arena, builder)?;
+                if let PropKeyKind::Atom(atom) = &field.key {
+                    if is_anonymous_function_definition(arena, init) {
+                        self.emit_set_function_name(val_reg, *atom, field.span)?;
+                    }
+                }
             } else {
                 self.emit(Instruction::abx(OpCode::LoadUndefined, val_reg, 0));
             }
@@ -2148,6 +2248,11 @@ impl FnCompiler {
                 if let Some(def_expr) = p.default {
                     let skip = child.emit_jump(OpCode::JumpIfNotUndef, reg);
                     child.compile_expr(def_expr, reg, arena, builder)?;
+                    if let BindingPattern::Ident(name) = &p.pattern {
+                        if is_anonymous_function_definition(arena, def_expr) {
+                            child.emit_set_function_name(reg, *name, data.span)?;
+                        }
+                    }
                     let end = child.code.len();
                     child.patch_jump(skip, end, data.span)?;
                 }
@@ -2626,6 +2731,11 @@ impl FnCompiler {
                 for d in decls {
                     if let Some(init) = d.init {
                         self.compile_expr(init, tmp, arena, builder)?;
+                        if let BindingPattern::Ident(name) = &d.pattern {
+                            if is_anonymous_function_definition(arena, init) {
+                                self.emit_set_function_name(tmp, *name, d.span)?;
+                            }
+                        }
                     } else {
                         self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
                     }
@@ -3095,9 +3205,17 @@ impl FnCompiler {
                 discriminant,
                 cases,
             } => {
-                self.begin_scope();
                 let disc_reg = self.alloc_temp(stmt.span)?;
                 self.compile_expr(*discriminant, disc_reg, arena, builder)?;
+                self.begin_scope();
+                // The case block is a single lexical scope: instantiate all
+                // `let`/`const`/`class`/function declarations in every case
+                // body before compiling any case test or statement.
+                let mut case_stmts = Vec::new();
+                for case in cases {
+                    case_stmts.extend(case.body.iter().copied());
+                }
+                self.hoist_lexical_only(&case_stmts, arena, builder)?;
                 let cmp_reg = self.alloc_temp(stmt.span)?;
                 let test_reg = self.alloc_temp(stmt.span)?;
 
@@ -4125,6 +4243,13 @@ impl FnCompiler {
                 let key_reg = self.alloc_temp(span)?;
                 for prop in props {
                     self.compile_expr(prop.value, val_reg, arena, builder)?;
+                    if matches!(prop.kind, PropKind::Init | PropKind::Method) {
+                        if let PropKeyKind::Atom(atom) = &prop.key {
+                            if is_anonymous_function_definition(arena, prop.value) {
+                                self.emit_set_function_name(val_reg, *atom, prop.span)?;
+                            }
+                        }
+                    }
                     match prop.kind {
                         PropKind::Spread => {
                             self.emit(Instruction::abc(OpCode::CopyProps, obj_reg, val_reg, 0));
@@ -4299,6 +4424,9 @@ impl FnCompiler {
                         self.emit(Instruction::abx(OpCode::GetGlobal, dst, atom_idx));
                         let skip_jmp = self.emit_jump(skip_op, dst);
                         self.compile_expr(value, dst, arena, builder)?;
+                        if is_anonymous_function_definition(arena, value) {
+                            self.emit_set_function_name(dst, atom, span)?;
+                        }
                         self.emit(Instruction::abx(OpCode::SetGlobal, dst, atom_idx));
                         let end_pc = self.code.len();
                         self.patch_jump(skip_jmp, end_pc, span)?;
@@ -4308,6 +4436,9 @@ impl FnCompiler {
                         self.emit_load_resolved(cur, atom, &var, span)?;
                         let skip_jmp = self.emit_jump(skip_op, cur);
                         self.compile_expr(value, cur, arena, builder)?;
+                        if is_anonymous_function_definition(arena, value) {
+                            self.emit_set_function_name(cur, atom, span)?;
+                        }
                         self.emit_store_resolved(cur, atom, &var, true, span)?;
                         let end_pc = self.code.len();
                         self.patch_jump(skip_jmp, end_pc, span)?;
@@ -4427,6 +4558,9 @@ impl FnCompiler {
                         self.next_reg = saved;
                     } else {
                         self.compile_expr(value, dst, arena, builder)?;
+                        if is_anonymous_function_definition(arena, value) {
+                            self.emit_set_function_name(dst, atom, span)?;
+                        }
                     }
                     self.emit(Instruction::abx(OpCode::SetGlobal, dst, atom_idx));
                 } else if let Some(bin_op) = compound_op {
@@ -4440,6 +4574,9 @@ impl FnCompiler {
                     self.next_reg = saved;
                 } else {
                     self.compile_expr(value, dst, arena, builder)?;
+                    if is_anonymous_function_definition(arena, value) {
+                        self.emit_set_function_name(dst, atom, span)?;
+                    }
                     self.emit_store_resolved(dst, atom, &var, true, span)?;
                 }
             }
@@ -4682,34 +4819,62 @@ impl FnCompiler {
                 self.emit(Instruction::abc(OpCode::Move, tmp, src_reg, 0));
                 let skip = self.emit_jump(OpCode::JumpIfNotUndef, tmp);
                 self.compile_expr(default_expr, tmp, arena, builder)?;
+                if let ExprKind::Ident(atom) = arena.expr(inner_target).kind {
+                    if is_anonymous_function_definition(arena, default_expr) {
+                        self.emit_set_function_name(tmp, atom, span)?;
+                    }
+                }
                 let end = self.code.len();
                 self.patch_jump(skip, end, span)?;
                 self.compile_destructure_assign_target(inner_target, tmp, arena, builder)?;
                 self.next_reg = saved;
             }
             ExprKind::ArrayLiteral(elems) => {
+                let scope_close_reg = if self.next_spill_slot > 256 {
+                    self.next_spill_slot
+                } else {
+                    u16::from(self.next_reg)
+                };
                 let saved = self.next_reg;
                 let iter_reg = self.alloc_temp(span)?;
                 let val_reg = self.alloc_temp(span)?;
                 let done_reg = self.alloc_temp(span)?;
+                let exc_reg = self.alloc_temp(span)?;
                 self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, src_reg, 0));
+                self.emit(Instruction::abx(OpCode::LoadBool, done_reg, 0));
+                let try_start = self.code.len() as u32;
+                let handler_index = self.exception_handlers.len();
+                self.exception_handlers.push(ExceptionHandler {
+                    try_start,
+                    try_end: try_start,
+                    handler_pc: 0,
+                    exception_reg: exc_reg,
+                    scope_close_reg,
+                });
                 for el in &elems {
                     match el {
                         ArrayElem::Hole => {
+                            let skip_next = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                             self.emit(Instruction::abc(
                                 OpCode::IteratorNext,
                                 val_reg,
                                 done_reg,
                                 iter_reg,
                             ));
+                            let after_next = self.code.len();
+                            self.patch_jump(skip_next, after_next, span)?;
                         }
                         ArrayElem::Expr(elem_expr) => {
+                            self.emit(Instruction::abx(OpCode::LoadUndefined, val_reg, 0));
+                            let skip_next = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                             self.emit(Instruction::abc(
                                 OpCode::IteratorNext,
                                 val_reg,
                                 done_reg,
                                 iter_reg,
                             ));
+                            let after_next = self.code.len();
+                            self.patch_jump(skip_next, after_next, span)?;
                             self.compile_destructure_assign_target(
                                 *elem_expr, val_reg, arena, builder,
                             )?;
@@ -4718,28 +4883,52 @@ impl FnCompiler {
                             let rest_arr = self.alloc_temp(span)?;
                             self.emit(Instruction::abc(OpCode::NewArray, rest_arr, 0, 0));
                             let loop_start = self.code.len();
+                            let exit = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                             self.emit(Instruction::abc(
                                 OpCode::IteratorNext,
                                 val_reg,
                                 done_reg,
                                 iter_reg,
                             ));
-                            let exit = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                            let exit_done = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                             self.emit(Instruction::abc(OpCode::SpreadPush, rest_arr, val_reg, 1));
                             let back = self.emit_jump(OpCode::Jump, 0);
                             self.patch_jump(back, loop_start, span)?;
-                            let end = self.code.len();
-                            self.patch_jump(exit, end, span)?;
+                            let loop_end = self.code.len();
+                            self.patch_jump(exit, loop_end, span)?;
+                            self.patch_jump(exit_done, loop_end, span)?;
                             self.compile_destructure_assign_target(
                                 *rest_expr, rest_arr, arena, builder,
                             )?;
                         }
                     }
                 }
+                let try_end = self.code.len() as u32;
+                let skip_close = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                self.emit(Instruction::abc(OpCode::IteratorClose, 0, iter_reg, 0));
+                let after_close = self.code.len();
+                self.patch_jump(skip_close, after_close, span)?;
+                let jmp_over_handler = self.emit_jump(OpCode::Jump, 0);
+                let handler_pc = self.code.len() as u32;
+                let skip_handler_close = self.emit_jump(OpCode::JumpIfTrue, done_reg);
+                self.emit(Instruction::abc(OpCode::IteratorClose, 0, iter_reg, 1));
+                let after_handler_close = self.code.len();
+                self.patch_jump(skip_handler_close, after_handler_close, span)?;
+                self.emit(Instruction::abx(OpCode::Throw, exc_reg, 0));
+                let after_handler = self.code.len();
+                self.patch_jump(jmp_over_handler, after_handler, span)?;
+                self.exception_handlers[handler_index].try_end = try_end;
+                self.exception_handlers[handler_index].handler_pc = handler_pc;
                 self.next_reg = saved;
             }
             ExprKind::ObjectLiteral(props) => {
                 let saved = self.next_reg;
+                self.emit(Instruction::abc(
+                    OpCode::RequireObjectCoercible,
+                    src_reg,
+                    0,
+                    0,
+                ));
                 let val_reg = self.alloc_temp(span)?;
                 let key_reg = self.alloc_temp(span)?;
                 let mut excluded_atoms = Vec::new();

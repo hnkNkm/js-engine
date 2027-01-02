@@ -627,6 +627,7 @@ pub struct RealmData {
     pub weak_ref_proto: ObjectId,
     pub array_buffer_proto: ObjectId,
     pub typed_array_proto: ObjectId,
+    pub typed_array_protos: [ObjectId; 11],
     pub data_view_proto: ObjectId,
     pub error_proto: ObjectId,
     pub type_error_proto: ObjectId,

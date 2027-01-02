@@ -183,6 +183,8 @@ impl Runtime {
         let weak_ref_proto = self.heap.alloc_object(Some(object_proto));
         let array_buffer_proto = self.heap.alloc_object(Some(object_proto));
         let typed_array_proto = self.heap.alloc_object(Some(object_proto));
+        let typed_array_protos =
+            std::array::from_fn(|_| self.heap.alloc_object(Some(typed_array_proto)));
         let data_view_proto = self.heap.alloc_object(Some(object_proto));
         let error_proto = self.heap.alloc_object(Some(object_proto));
         let type_error_proto = self.heap.alloc_object(Some(error_proto));
@@ -216,6 +218,7 @@ impl Runtime {
             weak_ref_proto,
             array_buffer_proto,
             typed_array_proto,
+            typed_array_protos,
             data_view_proto,
             error_proto,
             type_error_proto,
@@ -522,7 +525,6 @@ impl Runtime {
 
     pub fn alloc_array_buffer(&mut self, realm: RealmId, bytes: Vec<u8>) -> JsValue {
         let _ = self.gc_safepoint();
-        let buf_len = bytes.len();
         let buf_id = self.heap.alloc_buffer(bytes);
         let proto = self
             .realms
@@ -532,12 +534,6 @@ impl Runtime {
         let obj = self
             .heap
             .alloc_object_with_exotic(proto, ExoticData::ArrayBuffer(buf_id));
-        self.heap.set_own_property_with_flags(
-            obj,
-            AtomId::BYTE_LENGTH.into(),
-            JsValue::from_int32(buf_len as i32),
-            PropertyFlags::NON_ENUM_CONST,
-        );
         JsValue::from_object(obj)
     }
 
@@ -3044,7 +3040,11 @@ impl Runtime {
             } => {
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 self.heap.write_barrier(val);
-                self.heap.arrays.get_mut(results.0).elements[index] = val;
+                let elements = &mut self.heap.arrays.get_mut(results.0).elements;
+                if elements.len() <= index {
+                    elements.resize(index + 1, JsValue::UNDEFINED);
+                }
+                elements[index] = val;
                 let left = self
                     .heap
                     .get_property(remaining, AtomId::VALUE)
@@ -3083,7 +3083,11 @@ impl Runtime {
                     self.heap.set_own_property(entry, AtomId::VALUE, val);
                 }
                 self.heap.write_barrier(entry_val);
-                self.heap.arrays.get_mut(results.0).elements[index] = entry_val;
+                let elements = &mut self.heap.arrays.get_mut(results.0).elements;
+                if elements.len() <= index {
+                    elements.resize(index + 1, JsValue::UNDEFINED);
+                }
+                elements[index] = entry_val;
                 let left = self
                     .heap
                     .get_property(remaining, AtomId::VALUE)
@@ -3109,7 +3113,11 @@ impl Runtime {
             } => {
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 self.heap.write_barrier(val);
-                self.heap.arrays.get_mut(errors.0).elements[index] = val;
+                let elements = &mut self.heap.arrays.get_mut(errors.0).elements;
+                if elements.len() <= index {
+                    elements.resize(index + 1, JsValue::UNDEFINED);
+                }
+                elements[index] = val;
                 let left = self
                     .heap
                     .get_property(remaining, AtomId::VALUE)
@@ -3380,6 +3388,9 @@ impl Runtime {
             tracer.mark_object(realm.weak_ref_proto);
             tracer.mark_object(realm.array_buffer_proto);
             tracer.mark_object(realm.typed_array_proto);
+            for proto in realm.typed_array_protos {
+                tracer.mark_object(proto);
+            }
             tracer.mark_object(realm.data_view_proto);
             tracer.mark_object(realm.error_proto);
             tracer.mark_object(realm.type_error_proto);
@@ -4420,8 +4431,7 @@ impl Runtime {
             )
         };
         let actual_this = if is_construct {
-            let obj_proto = self.realms[realm.0 as usize].object_proto;
-            let proto_obj = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+            let proto_obj = self.ensure_function_prototype(realm, fn_id);
             JsValue::from_object(self.heap.alloc_object(Some(proto_obj)))
         } else {
             self.coerce_call_this(new_realm, this_val, is_arrow, is_strict)
@@ -4580,6 +4590,16 @@ impl Runtime {
                 OpCode::LoadTdz => self.regs[reg_base + a] = JsValue::TDZ,
                 OpCode::LoadSmi => {
                     self.regs[reg_base + a] = JsValue::from_int32(inst.sbx() as i32);
+                }
+                OpCode::SetFunctionName => {
+                    let fn_val = self.regs[reg_base + a];
+                    if let Constant::Atom(name) =
+                        self.heap.protos[proto_id as usize].constants[inst.bx() as usize]
+                    {
+                        if let Some(fn_id) = fn_val.as_function() {
+                            self.heap.functions.get_mut(fn_id.0).name_override = Some(name);
+                        }
+                    }
                 }
                 OpCode::LoadConst => {
                     let c = self.heap.protos[proto_id as usize].constants[inst.bx() as usize];
@@ -5609,6 +5629,8 @@ impl Runtime {
                         } else {
                             true
                         }
+                    } else if let Some(fn_id) = obj_val.as_function() {
+                        self.delete_function_property(fn_id, key.into())
                     } else if let Some(host_id) = obj_val.as_host_object() {
                         try_vm!(realm, self.host_delete_property(realm, host_id, key.into()))
                     } else {
@@ -5653,6 +5675,9 @@ impl Runtime {
                                 true
                             }
                         }
+                    } else if let Some(fn_id) = obj_val.as_function() {
+                        let key = self.value_to_prop_key(key_val);
+                        self.delete_function_property(fn_id, key)
                     } else if let Some(host_id) = obj_val.as_host_object() {
                         let key = self.value_to_prop_key(key_val);
                         try_vm!(realm, self.host_delete_property(realm, host_id, key))
@@ -5746,6 +5771,24 @@ impl Runtime {
                                 self.get_object_prop_with_getter(realm, src_id, atom.into())
                             );
                             self.heap.set_own_property(dst_id, atom, v);
+                        }
+                    } else if let (Some(dst_id), Some(arr_id)) =
+                        (dst_val.as_object(), src_val.as_array())
+                    {
+                        let elements = self.heap.arrays.get(arr_id.0).elements.clone();
+                        for (i, v) in elements.into_iter().enumerate() {
+                            let key = self.atoms.intern(&i.to_string());
+                            self.heap.set_own_property(dst_id, key, v);
+                        }
+                    } else if let (Some(dst_id), true) = (dst_val.as_object(), src_val.is_string())
+                    {
+                        let s = self.format_value(src_val);
+                        let units: Vec<u16> = s.encode_utf16().collect();
+                        for (i, unit) in units.into_iter().enumerate() {
+                            let ch = String::from_utf16_lossy(&[unit]);
+                            let v = self.alloc_string_value(&ch);
+                            let key = self.atoms.intern(&i.to_string());
+                            self.heap.set_own_property(dst_id, key, v);
                         }
                     }
                 }
@@ -5868,9 +5911,25 @@ impl Runtime {
                 OpCode::IteratorNext => {
                     let done_reg = inst.b() as usize;
                     let iter = self.regs[reg_base + inst.c() as usize];
-                    let (v, done) = try_vm!(realm, self.iterator_next(realm, iter));
-                    self.regs[reg_base + a] = v;
-                    self.regs[reg_base + done_reg] = JsValue::from_bool(done);
+                    match self.iterator_next(realm, iter) {
+                        Ok((v, done)) => {
+                            self.regs[reg_base + inst.a() as usize] = v;
+                            self.regs[reg_base + done_reg] = JsValue::from_bool(done);
+                        }
+                        Err(err) => {
+                            self.regs[reg_base + done_reg] = JsValue::TRUE;
+                            try_vm!(realm, Err(err));
+                        }
+                    }
+                }
+                OpCode::IteratorClose => {
+                    let iter = self.regs[reg_base + inst.b() as usize];
+                    let abrupt = inst.c() != 0;
+                    match self.close_iterator(realm, iter) {
+                        Ok(()) => {}
+                        Err(err) if abrupt && !matches!(err, VmError::Interrupted) => {}
+                        Err(err) => try_vm!(realm, Err(err)),
+                    }
                 }
                 OpCode::GetAsyncIterator => {
                     let iterable = self.regs[reg_base + inst.b() as usize];
@@ -5888,6 +5947,16 @@ impl Runtime {
                             realm,
                             Err(VmError::TypeError(
                                 "iterator result is not an object".into()
+                            ))
+                        );
+                    }
+                }
+                OpCode::RequireObjectCoercible => {
+                    if self.regs[reg_base + a].is_nullish() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot destructure null or undefined".into()
                             ))
                         );
                     }
@@ -6676,6 +6745,110 @@ impl Runtime {
         value.is_object() || value.is_array() || value.is_function() || value.is_host_object()
     }
 
+    pub(crate) fn set_function_property(
+        &mut self,
+        realm: RealmId,
+        fn_id: FunctionId,
+        key: PropKey,
+        val: JsValue,
+        strict: bool,
+    ) -> Result<(), VmError> {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+            if let Some(p_obj) = val.as_object() {
+                self.heap.write_barrier(JsValue::from_object(p_obj));
+                self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
+            }
+            return Ok(());
+        }
+        let obj_proto = self.realms[realm.0 as usize].object_proto;
+        let backing = self.heap.ensure_fn_backing_object(fn_id, obj_proto);
+        if matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH))
+            && self.heap.lookup_own_property_entry(backing, key).is_none()
+        {
+            let func = self.heap.functions.get(fn_id.0);
+            let deleted = if key == PropKey::Atom(AtomId::NAME) {
+                func.name_deleted
+            } else {
+                func.length_deleted
+            };
+            if !deleted {
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        let _ = self.ordinary_set_property(realm, backing, key, val, strict)?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_function_property(&mut self, fn_id: FunctionId, key: PropKey) -> bool {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+            return false;
+        }
+        if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
+            if self.heap.lookup_own_property_entry(backing, key).is_some()
+                && !self.heap.delete_own_property(backing, key)
+            {
+                return false;
+            }
+        }
+        match key {
+            PropKey::Atom(AtomId::NAME) => {
+                self.heap.functions.get_mut(fn_id.0).name_deleted = true;
+            }
+            PropKey::Atom(AtomId::LENGTH) => {
+                self.heap.functions.get_mut(fn_id.0).length_deleted = true;
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn is_constructor_value(&self, val: JsValue) -> bool {
+        if let Some(fid) = val.as_function() {
+            return self.heap.functions.get(fid.0).is_constructor;
+        }
+        if let Some(nid) = val.as_native_fn() {
+            return self.heap.native_fn(nid).is_some_and(|e| e.is_constructor);
+        }
+        if let Some(host_id) = val.as_host_object() {
+            return self.host_is_constructor(host_id);
+        }
+        if let Some(obj_id) = val.as_object() {
+            if let Some((target, _, _)) = crate::builtins::proxy_reflect::get_proxy(self, obj_id) {
+                return self.is_constructor_value(target);
+            }
+        }
+        false
+    }
+
+    pub(crate) fn close_iterator(&mut self, realm: RealmId, iter: JsValue) -> Result<(), VmError> {
+        let return_atom = self.atoms.intern("return");
+        let return_fn = self.get_value_prop_with_getter_key(realm, iter, return_atom.into())?;
+        if return_fn.is_nullish() {
+            return Ok(());
+        }
+        if !self.is_callable_value(return_fn) {
+            return Err(VmError::TypeError(
+                "iterator.return is not a function".into(),
+            ));
+        }
+        let root = self.push_root(iter);
+        self.push_root(return_fn);
+        let result = self.call_value(realm, return_fn, iter, &[]);
+        self.pop_roots(root);
+        let result = result?;
+        if !Self::is_object_like(result) {
+            return Err(VmError::TypeError(
+                "iterator return result is not an object".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn create_iterator(
         &mut self,
         realm: RealmId,
@@ -6840,6 +7013,13 @@ impl Runtime {
                     self.heap.arrays.get(arr_id.0).elements.len() as i32,
                 ));
             }
+            if let PropKey::Atom(atom) = pk {
+                if let Ok(idx) = self.atoms.get(atom).parse::<usize>() {
+                    if let Some(&v) = self.heap.arrays.get(arr_id.0).elements.get(idx) {
+                        return Ok(v);
+                    }
+                }
+            }
             if let Some(p) = self.heap.arrays.get(arr_id.0).props {
                 if self.heap.has_property(p, pk) {
                     return self.get_object_prop_with_receiver(realm, p, obj_val, pk);
@@ -6873,8 +7053,7 @@ impl Runtime {
         }
         if let Some(fn_id) = obj_val.as_function() {
             if pk == PropKey::Atom(AtomId::PROTOTYPE) {
-                let obj_proto = self.realms[realm.0 as usize].object_proto;
-                let proto = self.heap.ensure_fn_prototype(fn_id, obj_proto);
+                let proto = self.ensure_function_prototype(realm, fn_id);
                 return Ok(JsValue::from_object(proto));
             }
             if let Some(backing) = self.heap.functions.get(fn_id.0).backing_object {
@@ -6883,16 +7062,24 @@ impl Runtime {
                 }
             }
             if pk == PropKey::Atom(AtomId::NAME) {
-                let pid = self.heap.functions.get(fn_id.0).proto_id;
-                let name = self.heap.protos[pid as usize]
-                    .name
+                let func = self.heap.functions.get(fn_id.0);
+                if func.name_deleted {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                let name_atom = func
+                    .name_override
+                    .or(self.heap.protos[func.proto_id as usize].name);
+                let name = name_atom
                     .map(|a| self.atoms.get(a).to_string())
                     .unwrap_or_default();
                 return Ok(self.alloc_string_value(&name));
             }
             if pk == PropKey::Atom(AtomId::LENGTH) {
-                let pid = self.heap.functions.get(fn_id.0).proto_id;
-                let count = self.heap.protos[pid as usize].param_count as i32;
+                let func = self.heap.functions.get(fn_id.0);
+                if func.length_deleted {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                let count = self.heap.protos[func.proto_id as usize].param_count as i32;
                 return Ok(JsValue::from_int32(count));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;
@@ -7047,17 +7234,7 @@ impl Runtime {
             let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
             Ok(())
         } else if let Some(fn_id) = obj_val.as_function() {
-            let obj_proto = self.realms[realm.0 as usize].object_proto;
-            if key == AtomId::PROTOTYPE {
-                if let Some(p_obj) = val.as_object() {
-                    self.heap.write_barrier(JsValue::from_object(p_obj));
-                    self.heap.functions.get_mut(fn_id.0).prototype_prop = Some(p_obj);
-                }
-                return Ok(());
-            }
-            let backing = self.heap.ensure_fn_backing_object(fn_id, obj_proto);
-            let _ = self.ordinary_set_property(realm, backing, pk, val, strict)?;
-            Ok(())
+            self.set_function_property(realm, fn_id, pk, val, strict)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
             let obj_proto = self.realms[realm.0 as usize].object_proto;
             let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
@@ -7151,22 +7328,7 @@ impl Runtime {
         }
         if obj_val.is_function() || obj_val.is_native_fn() {
             let key = self.value_to_prop_key(key_val);
-            let backing = if let Some(fid) = obj_val.as_function() {
-                self.heap.functions.get(fid.0).backing_object
-            } else if let Some(nf_id) = obj_val.as_native_fn() {
-                self.heap
-                    .native_fn(nf_id)
-                    .and_then(|entry| entry.backing_object)
-            } else {
-                None
-            };
-            if let Some(b) = backing {
-                if self.heap.has_property(b, key) {
-                    return self.get_object_prop_with_receiver(realm, b, obj_val, key);
-                }
-            }
-            let fn_proto = self.realms[realm.0 as usize].function_proto;
-            return self.get_object_prop_with_receiver(realm, fn_proto, obj_val, key);
+            return self.get_value_prop_with_getter_key(realm, obj_val, key);
         }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
@@ -7238,7 +7400,11 @@ impl Runtime {
             let key = self.value_to_prop_key(key_val);
             return self.host_set_prop(realm, host_id, key, val, strict);
         }
-        if obj_val.is_function() || obj_val.is_native_fn() {
+        if let Some(fn_id) = obj_val.as_function() {
+            let key = self.value_to_prop_key(key_val);
+            return self.set_function_property(realm, fn_id, key, val, strict);
+        }
+        if obj_val.is_native_fn() {
             let key = self.value_to_prop_key(key_val);
             if let Some(backing) = self.ensure_define_target(realm, obj_val) {
                 return self.set_object_prop_with_setter_checked(realm, backing, key, val, strict);
@@ -7806,6 +7972,35 @@ impl Runtime {
                 "Cannot set property on host object".into(),
             ))
         }
+    }
+
+    pub(crate) fn ensure_function_prototype(
+        &mut self,
+        realm: RealmId,
+        fn_id: FunctionId,
+    ) -> ObjectId {
+        let fn_realm = self.heap.functions.get(fn_id.0).realm;
+        let realm = if self.is_realm_alive(fn_realm) {
+            fn_realm
+        } else {
+            realm
+        };
+        let proto_id = self.heap.functions.get(fn_id.0).proto_id;
+        let (is_generator, is_async) = {
+            let p = &self.heap.protos[proto_id as usize];
+            (p.is_generator, p.is_async)
+        };
+        let r = &self.realms[realm.0 as usize];
+        let base_proto = if is_generator {
+            if is_async {
+                r.async_generator_proto
+            } else {
+                r.generator_proto
+            }
+        } else {
+            r.object_proto
+        };
+        self.heap.ensure_fn_prototype(fn_id, base_proto)
     }
 
     fn get_ctor_prototype(

@@ -153,9 +153,11 @@ fn proto_bind(
         Vec::new()
     };
     let (target_name, is_ctor) = if let Some(fid) = this.as_function() {
-        let pid = rt.heap.functions.get(fid.0).proto_id;
-        let base = rt.heap.protos[pid as usize]
-            .name
+        let func = rt.heap.functions.get(fid.0);
+        let name_atom = func
+            .name_override
+            .or(rt.heap.protos[func.proto_id as usize].name);
+        let base = name_atom
             .map(|a| rt.atoms.get(a).to_string())
             .unwrap_or_default();
         (

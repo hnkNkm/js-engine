@@ -309,6 +309,40 @@ impl<'a> Parser<'a> {
         result
     }
 
+    fn parse_sub_statement(&mut self) -> Result<StmtId, ParseError> {
+        if self.check(TokenKind::Let) {
+            if self.peek_at(1).kind == TokenKind::LBracket {
+                return Err(ParseError {
+                    message: "Lexical declaration cannot appear in a single-statement context"
+                        .into(),
+                    span: self.cur().span,
+                });
+            }
+            let start = self.cur().span;
+            let expr = self.parse_expression()?;
+            let end = self.arena.expr(expr).span;
+            self.expect_semicolon_asi()?;
+            return Ok(self
+                .arena
+                .alloc_stmt(StmtKind::ExprStmt(expr), start.merge(end)));
+        }
+        let stmt = self.parse_statement()?;
+        let span = self.arena.stmt(stmt).span;
+        if matches!(
+            &self.arena.stmt(stmt).kind,
+            StmtKind::VarDecl {
+                kind: VarKind::Let | VarKind::Const,
+                ..
+            } | StmtKind::ClassDecl(_)
+        ) {
+            return Err(ParseError {
+                message: "Lexical declaration cannot appear in a single-statement context".into(),
+                span,
+            });
+        }
+        Ok(stmt)
+    }
+
     fn parse_statement_inner(&mut self) -> Result<StmtId, ParseError> {
         let at_top_level = self.top_level;
         self.top_level = false;
@@ -324,7 +358,7 @@ impl<'a> Parser<'a> {
             if self.peek_at(1).kind == TokenKind::Colon {
                 let start = self.advance().span;
                 self.advance(); // ':'
-                let body = self.parse_statement()?;
+                let body = self.parse_sub_statement()?;
                 let end = self.arena.stmt(body).span;
                 return Ok(self
                     .arena
@@ -444,6 +478,16 @@ impl<'a> Parser<'a> {
         match self.cur().kind {
             TokenKind::Ident(atom) => {
                 self.advance();
+                Ok(BindingPattern::Ident(atom))
+            }
+            TokenKind::Yield if !self.in_generator => {
+                self.advance();
+                let atom = self.atoms.intern("yield");
+                Ok(BindingPattern::Ident(atom))
+            }
+            TokenKind::Await if !self.in_async && !self.is_module => {
+                self.advance();
+                let atom = self.atoms.intern("await");
                 Ok(BindingPattern::Ident(atom))
             }
             TokenKind::LBracket => {
@@ -1167,9 +1211,9 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "expected '(' after 'if'")?;
         let test = self.parse_expression()?;
         self.expect(TokenKind::RParen, "expected ')' after if condition")?;
-        let consequent = self.parse_statement()?;
+        let consequent = self.parse_sub_statement()?;
         let alternate = if self.eat(TokenKind::Else) {
-            Some(self.parse_statement()?)
+            Some(self.parse_sub_statement()?)
         } else {
             None
         };
@@ -1191,7 +1235,7 @@ impl<'a> Parser<'a> {
         self.expect(TokenKind::LParen, "expected '(' after 'while'")?;
         let test = self.parse_expression()?;
         self.expect(TokenKind::RParen, "expected ')' after while condition")?;
-        let body = self.parse_statement()?;
+        let body = self.parse_sub_statement()?;
         let end = self.arena.stmt(body).span;
         Ok(self
             .arena
@@ -1200,7 +1244,7 @@ impl<'a> Parser<'a> {
 
     fn parse_do_while(&mut self) -> Result<StmtId, ParseError> {
         let start = self.advance().span;
-        let body = self.parse_statement()?;
+        let body = self.parse_sub_statement()?;
         self.expect(TokenKind::While, "expected 'while' after do body")?;
         self.expect(TokenKind::LParen, "expected '(' after 'while'")?;
         let test = self.parse_expression()?;
@@ -1256,7 +1300,7 @@ impl<'a> Parser<'a> {
                         if let BindingPattern::Ident(name) = pattern {
                             let object = self.parse_expression()?;
                             self.expect(TokenKind::RParen, "expected ')' after for-in")?;
-                            let body = self.parse_statement()?;
+                            let body = self.parse_sub_statement()?;
                             let end = self.arena.stmt(body).span;
                             return Ok(self.arena.alloc_stmt(
                                 StmtKind::ForIn {
@@ -1272,7 +1316,7 @@ impl<'a> Parser<'a> {
                         self.advance();
                         let iterable = self.parse_expression()?;
                         self.expect(TokenKind::RParen, "expected ')' after for-of")?;
-                        let body = self.parse_statement()?;
+                        let body = self.parse_sub_statement()?;
                         let end = self.arena.stmt(body).span;
                         return Ok(self.arena.alloc_stmt(
                             StmtKind::ForOf {
@@ -1288,8 +1332,10 @@ impl<'a> Parser<'a> {
                 }
             }
             self.pos = saved_pos;
-        } else if matches!(self.cur().kind, TokenKind::Ident(_)) {
-            if self.peek_at(1).kind == TokenKind::In {
+        } else {
+            if matches!(self.cur().kind, TokenKind::Ident(_))
+                && self.peek_at(1).kind == TokenKind::In
+            {
                 if is_await {
                     return Err(ParseError {
                         message: "for await loop cannot use 'in'".into(),
@@ -1300,7 +1346,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let object = self.parse_expression()?;
                 self.expect(TokenKind::RParen, "expected ')' after for-in")?;
-                let body = self.parse_statement()?;
+                let body = self.parse_sub_statement()?;
                 let end = self.arena.stmt(body).span;
                 return Ok(self.arena.alloc_stmt(
                     StmtKind::ForIn {
@@ -1312,24 +1358,45 @@ impl<'a> Parser<'a> {
                     start.merge(end),
                 ));
             }
-            if self.is_ident_text(self.peek_at(1), "of") {
-                let (name, _) = self.expect_ident("expected loop variable")?;
-                self.advance();
-                let iterable = self.parse_expression()?;
-                self.expect(TokenKind::RParen, "expected ')' after for-of")?;
-                let body = self.parse_statement()?;
-                let end = self.arena.stmt(body).span;
-                return Ok(self.arena.alloc_stmt(
-                    StmtKind::ForOf {
-                        var_kind: None,
-                        target: BindingPattern::Ident(name),
-                        iterable,
-                        body,
-                        is_await,
-                    },
-                    start.merge(end),
-                ));
+            // Non-declaration for-of head: identifier, member expression, or
+            // array/object assignment pattern. Parsing as an assignment
+            // expression lets the existing destructuring-assignment lowering
+            // handle defaults, nested patterns, rest, and member targets.
+            let saved_expr_pos = self.pos;
+            if let Ok(expr) = self.parse_assignment() {
+                if self.is_ident_text(self.cur(), "of") {
+                    let valid_target = matches!(
+                        self.arena.expr(expr).kind,
+                        ExprKind::Ident(_)
+                            | ExprKind::MemberProp { .. }
+                            | ExprKind::MemberElem { .. }
+                            | ExprKind::ArrayLiteral(_)
+                            | ExprKind::ObjectLiteral(_)
+                    );
+                    if !valid_target {
+                        return Err(ParseError {
+                            message: "invalid left-hand side in for-of loop".into(),
+                            span: self.arena.expr(expr).span,
+                        });
+                    }
+                    self.advance();
+                    let iterable = self.parse_expression()?;
+                    self.expect(TokenKind::RParen, "expected ')' after for-of")?;
+                    let body = self.parse_sub_statement()?;
+                    let end = self.arena.stmt(body).span;
+                    return Ok(self.arena.alloc_stmt(
+                        StmtKind::ForOf {
+                            var_kind: None,
+                            target: BindingPattern::Expr(expr),
+                            iterable,
+                            body,
+                            is_await,
+                        },
+                        start.merge(end),
+                    ));
+                }
             }
+            self.pos = saved_expr_pos;
         }
 
         if is_await {
@@ -1378,7 +1445,7 @@ impl<'a> Parser<'a> {
             Some(self.parse_expression()?)
         };
         self.expect(TokenKind::RParen, "expected ')' after for clauses")?;
-        let body = self.parse_statement()?;
+        let body = self.parse_sub_statement()?;
         let end = self.arena.stmt(body).span;
         Ok(self.arena.alloc_stmt(
             StmtKind::For {
@@ -1651,13 +1718,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_assignment_inner(&mut self) -> Result<ExprId, ParseError> {
-        if self.check(TokenKind::Yield) {
-            if !self.in_generator {
-                return Err(ParseError {
-                    message: "yield is only valid in generator functions".into(),
-                    span: self.cur().span,
-                });
-            }
+        if self.check(TokenKind::Yield) && self.in_generator {
             let start = self.advance().span;
             let delegate = self.eat(TokenKind::Star);
             let arg = if !delegate
@@ -1808,7 +1869,13 @@ impl<'a> Parser<'a> {
         let start = self.cur().span;
         if self.check(TokenKind::Await) {
             let top_level_await = self.is_module && !self.in_function && !self.in_class_initializer;
-            if !self.in_async && !top_level_await {
+            if self.in_async || top_level_await {
+                self.advance();
+                let expr = self.parse_unary_nested()?;
+                let span = start.merge(self.arena.expr(expr).span);
+                return Ok(self.arena.alloc_expr(ExprKind::Await(expr), span));
+            }
+            if self.is_module {
                 return Err(ParseError {
                     message:
                         "await is only valid in async functions and at the top level of modules"
@@ -1816,10 +1883,6 @@ impl<'a> Parser<'a> {
                     span: start,
                 });
             }
-            self.advance();
-            let expr = self.parse_unary_nested()?;
-            let span = start.merge(self.arena.expr(expr).span);
-            return Ok(self.arena.alloc_expr(ExprKind::Await(expr), span));
         }
         let unary_op = match self.cur().kind {
             TokenKind::Minus => Some(UnaryOp::Neg),
@@ -2199,6 +2262,27 @@ impl<'a> Parser<'a> {
             TokenKind::String(s) => {
                 self.advance();
                 Ok(self.arena.alloc_expr(ExprKind::String(s), tok.span))
+            }
+            TokenKind::Yield => {
+                // Outside generators `yield` is a contextual identifier in
+                // sloppy mode; the validator rejects it in strict mode.
+                self.advance();
+                let atom = self.atoms.intern("yield");
+                Ok(self.arena.alloc_expr(ExprKind::Ident(atom), tok.span))
+            }
+            TokenKind::Await => {
+                // Outside async functions and modules `await` is a
+                // contextual identifier in scripts.
+                self.advance();
+                let atom = self.atoms.intern("await");
+                Ok(self.arena.alloc_expr(ExprKind::Ident(atom), tok.span))
+            }
+            TokenKind::Let => {
+                // In sloppy single-statement contexts `let` is an identifier
+                // reference unless followed by a binding pattern.
+                self.advance();
+                let atom = self.atoms.intern("let");
+                Ok(self.arena.alloc_expr(ExprKind::Ident(atom), tok.span))
             }
             TokenKind::RegExp { pattern, flags } => {
                 self.advance();
@@ -2580,6 +2664,7 @@ fn params_are_simple(params: &[ParamSpec]) -> bool {
 fn collect_binding_names(pattern: &BindingPattern, out: &mut Vec<AtomId>) {
     match pattern {
         BindingPattern::Ident(a) => out.push(*a),
+        BindingPattern::Expr(_) => {}
         BindingPattern::Array { elems, rest } => {
             for e in elems.iter().flatten() {
                 collect_binding_names(&e.target, out);
@@ -2757,6 +2842,10 @@ impl<'a> Validator<'a> {
     fn validate_binding(&self, pattern: &BindingPattern, span: Span) -> Result<(), ParseError> {
         match pattern {
             BindingPattern::Ident(atom) => self.check_binding_name(*atom, span),
+            BindingPattern::Expr(_) => Err(ParseError {
+                message: "invalid binding pattern".into(),
+                span,
+            }),
             BindingPattern::Array { elems, rest } => {
                 for elem in elems.iter().flatten() {
                     self.validate_binding(&elem.target, span)?;
@@ -2999,6 +3088,7 @@ impl<'a> Validator<'a> {
     ) -> Result<(), ParseError> {
         match pattern {
             BindingPattern::Ident(atom) => self.check_assigned_ident(*atom, span),
+            BindingPattern::Expr(expr) => self.validate_assign_target(*expr),
             BindingPattern::Array { elems, rest } => {
                 for elem in elems.iter().flatten() {
                     self.validate_assignment_pattern(&elem.target, span)?;

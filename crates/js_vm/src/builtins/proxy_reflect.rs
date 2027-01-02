@@ -1123,8 +1123,7 @@ fn forward_get(
     }
     if let Some(fid) = target.as_function() {
         if key == PropKey::Atom(AtomId::PROTOTYPE) {
-            let obj_proto = rt.realms[realm.0 as usize].object_proto;
-            let proto = rt.heap.ensure_fn_prototype(fid, obj_proto);
+            let proto = rt.ensure_function_prototype(realm, fid);
             return Ok(JsValue::from_object(proto));
         }
         if let Some(backing) = rt.heap.functions.get(fid.0).backing_object {
@@ -1133,16 +1132,24 @@ fn forward_get(
             }
         }
         if key == PropKey::Atom(AtomId::NAME) {
-            let pid = rt.heap.functions.get(fid.0).proto_id;
-            let name = rt.heap.protos[pid as usize]
-                .name
+            let func = rt.heap.functions.get(fid.0);
+            if func.name_deleted {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let name_atom = func
+                .name_override
+                .or(rt.heap.protos[func.proto_id as usize].name);
+            let name = name_atom
                 .map(|a| rt.atoms.get(a).to_string())
                 .unwrap_or_default();
             return Ok(rt.alloc_string_value(&name));
         }
         if key == PropKey::Atom(AtomId::LENGTH) {
-            let pid = rt.heap.functions.get(fid.0).proto_id;
-            let count = rt.heap.protos[pid as usize].param_count as i32;
+            let func = rt.heap.functions.get(fid.0);
+            if func.length_deleted {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let count = rt.heap.protos[func.proto_id as usize].param_count as i32;
             return Ok(JsValue::from_int32(count));
         }
         let fn_proto = rt.realms[realm.0 as usize].function_proto;

@@ -115,6 +115,36 @@ fn proto_has_own_property(
             rt.heap.shapes.lookup_entry(shape, key).is_some(),
         ));
     }
+    if let Some(fn_id) = this.as_function() {
+        if let Some(backing) = rt.heap.functions.get(fn_id.0).backing_object {
+            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
+                return Ok(JsValue::TRUE);
+            }
+        }
+        let func = rt.heap.functions.get(fn_id.0);
+        let present = match key {
+            PropKey::Atom(AtomId::PROTOTYPE) => true,
+            PropKey::Atom(AtomId::NAME) => !func.name_deleted,
+            PropKey::Atom(AtomId::LENGTH) => !func.length_deleted,
+            _ => false,
+        };
+        return Ok(JsValue::from_bool(present));
+    }
+    if let Some(nf_id) = this.as_native_fn() {
+        if matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH)) {
+            return Ok(JsValue::TRUE);
+        }
+        if let Some(backing) = rt
+            .heap
+            .native_fn(nf_id)
+            .and_then(|entry| entry.backing_object)
+        {
+            return Ok(JsValue::from_bool(
+                rt.heap.lookup_own_property_entry(backing, key).is_some(),
+            ));
+        }
+        return Ok(JsValue::FALSE);
+    }
     if let Some(host_id) = this.as_host_object() {
         return Ok(JsValue::from_bool(
             rt.host_has_own_property(realm, host_id, key)?,
@@ -861,10 +891,107 @@ fn object_get_own_property_descriptor(
         rt.pop_roots(root_mark);
         return res;
     }
+    if let Some(fn_id) = target_val.as_function() {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) {
+            let proto_obj = rt.ensure_function_prototype(realm, fn_id);
+            return Ok(build_data_descriptor(
+                rt,
+                realm,
+                JsValue::from_object(proto_obj),
+                true,
+                false,
+                false,
+            ));
+        }
+        if let Some(backing) = rt.heap.functions.get(fn_id.0).backing_object {
+            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
+                return Ok(build_property_descriptor(rt, realm, backing, key));
+            }
+        }
+        if key == PropKey::Atom(AtomId::NAME) {
+            let func = rt.heap.functions.get(fn_id.0);
+            if func.name_deleted {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let name_atom = func
+                .name_override
+                .or(rt.heap.protos[func.proto_id as usize].name);
+            let name = name_atom
+                .map(|a| rt.atoms.get(a).to_string())
+                .unwrap_or_default();
+            let value = rt.alloc_string_value(&name);
+            return Ok(build_data_descriptor(rt, realm, value, false, false, true));
+        }
+        if key == PropKey::Atom(AtomId::LENGTH) {
+            let func = rt.heap.functions.get(fn_id.0);
+            if func.length_deleted {
+                return Ok(JsValue::UNDEFINED);
+            }
+            let count = rt.heap.protos[func.proto_id as usize].param_count as i32;
+            return Ok(build_data_descriptor(
+                rt,
+                realm,
+                JsValue::from_int32(count),
+                false,
+                false,
+                true,
+            ));
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    if let Some(nf_id) = target_val.as_native_fn() {
+        let Some(entry) = rt.heap.native_fn(nf_id) else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        if let Some(backing) = entry.backing_object {
+            if rt.heap.lookup_own_property_entry(backing, key).is_some() {
+                return Ok(build_property_descriptor(rt, realm, backing, key));
+            }
+        }
+        if key == PropKey::Atom(AtomId::NAME) {
+            let name = rt.atoms.get(entry.name).to_string();
+            let value = rt.alloc_string_value(&name);
+            return Ok(build_data_descriptor(rt, realm, value, false, false, true));
+        }
+        if key == PropKey::Atom(AtomId::LENGTH) {
+            return Ok(build_data_descriptor(
+                rt,
+                realm,
+                JsValue::from_int32(0),
+                false,
+                false,
+                true,
+            ));
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
     let Some(target) = resolve_backing_object(rt, target_val) else {
         return Ok(JsValue::UNDEFINED);
     };
     Ok(build_property_descriptor(rt, realm, target, key))
+}
+
+fn build_data_descriptor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    value: JsValue,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> JsValue {
+    let proto = rt.realms[realm.0 as usize].object_proto;
+    let desc = rt.heap.alloc_object(Some(proto));
+    let root = rt.push_root(JsValue::from_object(desc));
+    rt.push_root(value);
+    rt.heap.set_own_property(desc, AtomId::VALUE, value);
+    rt.heap
+        .set_own_property(desc, AtomId::WRITABLE, JsValue::from_bool(writable));
+    rt.heap
+        .set_own_property(desc, AtomId::ENUMERABLE, JsValue::from_bool(enumerable));
+    rt.heap
+        .set_own_property(desc, AtomId::CONFIGURABLE, JsValue::from_bool(configurable));
+    rt.pop_roots(root);
+    JsValue::from_object(desc)
 }
 
 fn build_property_descriptor(

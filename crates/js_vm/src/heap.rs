@@ -204,6 +204,9 @@ pub struct JsFunction {
     pub prototype_prop: Option<ObjectId>,
     pub home_object: Option<ObjectId>,
     pub is_constructor: bool,
+    pub name_override: Option<AtomId>,
+    pub name_deleted: bool,
+    pub length_deleted: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -543,6 +546,9 @@ impl Heap {
             prototype_prop: None,
             home_object: None,
             is_constructor: true,
+            name_override: None,
+            name_deleted: false,
+            length_deleted: false,
         }))
     }
 

@@ -143,6 +143,9 @@ pub enum BindingPattern {
         props: Vec<BindingProp>,
         rest: Option<AtomId>,
     },
+    /// Assignment-pattern expression used as a `for (lhs of rhs)` target
+    /// (for example `for ([a, b] of iterable)` or `for (obj.x of iterable)`).
+    Expr(ExprId),
 }
 
 #[derive(Clone, Debug)]

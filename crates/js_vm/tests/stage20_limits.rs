@@ -135,7 +135,7 @@ fn fuel_interrupts_long_builtins() {
     assert_fuel_interrupt(
         "Promise.all",
         "Promise.all",
-        None,
+        Some("Promise"),
         "[Array.from({ length: 5000 }, (_, i) => i)]",
     );
 

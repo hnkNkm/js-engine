@@ -115,6 +115,9 @@ pub enum OpCode {
     GetAsyncIterator = 103,
     CallIteratorNext = 104,
     RequireObject = 105,
+    IteratorClose = 106,
+    RequireObjectCoercible = 107,
+    SetFunctionName = 108,
 }
 
 impl OpCode {
@@ -227,6 +230,9 @@ impl OpCode {
             103 => Self::GetAsyncIterator,
             104 => Self::CallIteratorNext,
             105 => Self::RequireObject,
+            106 => Self::IteratorClose,
+            107 => Self::RequireObjectCoercible,
+            108 => Self::SetFunctionName,
             _ => return None,
         })
     }
@@ -340,6 +346,9 @@ impl OpCode {
             Self::GetAsyncIterator => "GET_ASYNC_ITERATOR",
             Self::CallIteratorNext => "CALL_ITER_NEXT",
             Self::RequireObject => "REQUIRE_OBJECT",
+            Self::IteratorClose => "ITER_CLOSE",
+            Self::RequireObjectCoercible => "REQUIRE_OBJECT_COERCIBLE",
+            Self::SetFunctionName => "SET_FUNCTION_NAME",
         }
     }
 }
@@ -491,10 +500,13 @@ mod tests {
         assert_eq!(OpCode::from_u8(103), Some(OpCode::GetAsyncIterator));
         assert_eq!(OpCode::from_u8(104), Some(OpCode::CallIteratorNext));
         assert_eq!(OpCode::from_u8(105), Some(OpCode::RequireObject));
-        assert_eq!(OpCode::from_u8(106), None);
+        assert_eq!(OpCode::from_u8(106), Some(OpCode::IteratorClose));
+        assert_eq!(OpCode::from_u8(107), Some(OpCode::RequireObjectCoercible));
+        assert_eq!(OpCode::from_u8(108), Some(OpCode::SetFunctionName));
+        assert_eq!(OpCode::from_u8(109), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=105u8 {
+        for v in 0..=108u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());
@@ -518,5 +530,11 @@ mod tests {
         assert_eq!(OpCode::GetAsyncIterator.name(), "GET_ASYNC_ITERATOR");
         assert_eq!(OpCode::CallIteratorNext.name(), "CALL_ITER_NEXT");
         assert_eq!(OpCode::RequireObject.name(), "REQUIRE_OBJECT");
+        assert_eq!(OpCode::IteratorClose.name(), "ITER_CLOSE");
+        assert_eq!(
+            OpCode::RequireObjectCoercible.name(),
+            "REQUIRE_OBJECT_COERCIBLE"
+        );
+        assert_eq!(OpCode::SetFunctionName.name(), "SET_FUNCTION_NAME");
     }
 }
