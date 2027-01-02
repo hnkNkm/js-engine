@@ -151,16 +151,17 @@ fn symbol_wrapper_methods_and_constructor() {
             out.push(Object.getOwnPropertyNames(w).length, Object.keys(w).length);
             out.push(Object.prototype.hasOwnProperty.call(w, "\0primitive"), w["\0primitive"] === undefined);
             out.push(JSON.stringify(w));
-            out.push(String(w), w == sym, w === sym);
+            out.push(err(() => String(w)), w == sym, w === sym);
             out.push(err(() => w + ""));
             out.push(err(() => structuredClone(w)));
-            out.push(Object(Symbol()).description === undefined, String(Object(Symbol())));
+            out.push(Object(Symbol()).description === undefined, String(Symbol()));
+            out.push(err(() => String(Object(Symbol()))));
             out.join("|");
             "#,
         );
         assert_eq!(
             out,
-            "symbol|object|true|[object Symbol]|[object Symbol]|true|Symbol(wrapped)|wrapped|true|Symbol(wrapped)|get description|0||false|true|Symbol|false|false|true|function|[Symbol.toPrimitive]|1|true|true|false|false|true|0|Symbol|true|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|0|0|false|true|{}|Symbol(wrapped)|true|false|TypeError|TypeError|true|Symbol()",
+            "symbol|object|true|[object Symbol]|[object Symbol]|true|Symbol(wrapped)|wrapped|true|Symbol(wrapped)|get description|0||false|true|Symbol|false|false|true|function|[Symbol.toPrimitive]|1|true|true|false|false|true|0|Symbol|true|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|0|0|false|true|{}|TypeError|true|false|TypeError|TypeError|true|Symbol()|TypeError",
             "stress_gc={stress_gc}"
         );
     }
@@ -343,6 +344,59 @@ fn wrapper_gc_retention_format_and_host_interaction() {
             &mut rt,
             realm,
             "console.log(new Number(2), new Boolean(false), Object(Symbol('x')));",
+        );
+    }
+}
+
+#[test]
+fn symbol_wrapper_implicit_string_coercion_matches_node() {
+    for stress_gc in [false, true] {
+        let mut rt = make_rt(stress_gc);
+        let realm = rt.default_realm();
+        let out = eval_string(
+            &mut rt,
+            realm,
+            r#"
+            var out = [];
+            const w = Object(Symbol("x"));
+            const err = (fn) => {
+                try {
+                    fn();
+                    return "no";
+                } catch (e) {
+                    return e.name;
+                }
+            };
+            out.push(err(() => String(w)));
+            out.push(err(() => `${w}`));
+            out.push(err(() => w + ""));
+            out.push(err(() => Number(w)));
+            out.push(Boolean(w));
+            out.push(w.toString());
+            out.push(String(Symbol("x")));
+            out.push(Symbol.prototype.toString.call(w));
+            out.push(Object(Symbol("x")).toString());
+            out.push(err(() => new String(w)));
+            out.push(err(() => new String(Symbol("x"))));
+            out.push(err(() => String({ [Symbol.toPrimitive]() { return Symbol("y"); } })));
+            out.push(err(() => new String({ [Symbol.toPrimitive]() { return Symbol("y"); } })));
+            out.push(err(() => [w].join()));
+            out.push(err(() => [Symbol("x")].join()));
+            out.push(err(() => `${Symbol("x")}`));
+            out.push(err(() => String.raw`${Symbol("x")}`));
+            out.push(err(() => String.raw`${w}`));
+            const savedDesc = Object.getOwnPropertyDescriptor(Symbol.prototype, Symbol.toPrimitive);
+            delete Symbol.prototype[Symbol.toPrimitive];
+            out.push(String(w));
+            Object.defineProperty(Symbol.prototype, Symbol.toPrimitive, savedDesc);
+            out.push(err(() => String(w)));
+            out.join("|");
+            "#,
+        );
+        assert_eq!(
+            out,
+            "TypeError|TypeError|TypeError|TypeError|true|Symbol(x)|Symbol(x)|Symbol(x)|Symbol(x)|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|Symbol(x)|TypeError",
+            "stress_gc={stress_gc}"
         );
     }
 }

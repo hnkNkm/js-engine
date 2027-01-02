@@ -702,7 +702,12 @@ impl Runtime {
         if val.is_string() {
             return Ok(val);
         }
-        if val.is_object() {
+        if val.is_symbol() {
+            return Err(VmError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        if Self::is_object_like(val) {
             let prim = self.to_primitive(realm, val, "string")?;
             return self.value_to_js_string(realm, prim);
         }
@@ -3495,7 +3500,7 @@ impl Runtime {
         args: &[JsValue],
     ) -> Result<JsValue, VmError> {
         let prim = if let Some(&first) = args.first() {
-            if first.is_object() {
+            if Self::is_object_like(first) {
                 self.to_primitive(realm, first, "string")?
             } else {
                 first
@@ -3503,6 +3508,11 @@ impl Runtime {
         } else {
             JsValue::EMPTY_STR
         };
+        if prim.is_symbol() {
+            return Err(VmError::TypeError(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
         let string_val = if prim.is_string() {
             prim
         } else {
@@ -6088,6 +6098,14 @@ impl Runtime {
                     } else {
                         v
                     };
+                    if prim.is_symbol() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot convert a Symbol value to a string".into(),
+                            ))
+                        );
+                    }
                     let out = if prim.is_string() {
                         prim
                     } else {

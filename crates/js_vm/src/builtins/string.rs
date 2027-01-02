@@ -412,11 +412,20 @@ fn ctor_string(
     let Some(&first) = args.first() else {
         return Ok(JsValue::EMPTY_STR);
     };
-    let prim = if first.is_object() {
+    if first.is_symbol() {
+        let s = rt.format_value(first);
+        return Ok(rt.alloc_string_value(&s));
+    }
+    let prim = if Runtime::is_object_like(first) {
         rt.to_primitive(realm, first, "string")?
     } else {
         first
     };
+    if prim.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
     if prim.is_string() {
         return Ok(prim);
     }
