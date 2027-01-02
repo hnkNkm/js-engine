@@ -178,6 +178,7 @@ fn proto_to_string(
                 crate::heap::ExoticData::Error { .. } => "[object Error]",
                 crate::heap::ExoticData::Date(_) => "[object Date]",
                 crate::heap::ExoticData::Promise(_) => "[object Promise]",
+                crate::heap::ExoticData::AsyncFromSyncIterator { .. } => "[object Object]",
                 crate::heap::ExoticData::Generator(gen) => {
                     if gen.is_async {
                         "[object AsyncGenerator]"
@@ -927,7 +928,7 @@ fn object_get_own_property_descriptor(
             if func.length_deleted {
                 return Ok(JsValue::UNDEFINED);
             }
-            let count = rt.heap.protos[func.proto_id as usize].param_count as i32;
+            let count = rt.heap.protos[func.proto_id as usize].function_length as i32;
             return Ok(build_data_descriptor(
                 rt,
                 realm,

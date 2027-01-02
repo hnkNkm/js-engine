@@ -2,8 +2,12 @@ use js_common::AtomId;
 
 use crate::arena::{ObjectId, RealmId, SymbolId};
 use crate::builtins::define_method;
+use crate::builtins::promise::{
+    alloc_promise, attach_reaction, promise_resolve_value, reject_promise, resolve_promise,
+    PromiseReaction,
+};
 use crate::embedder::VmError;
-use crate::heap::{ExoticData, GeneratorStatus, ObjectRecord};
+use crate::heap::{ExoticData, GeneratorStatus, NativeKind, ObjectRecord};
 use crate::shape::PropertyFlags;
 use crate::value::JsValue;
 use crate::vm::Runtime;
@@ -16,12 +20,13 @@ pub enum ResumeMode {
 }
 
 pub fn install(rt: &mut Runtime, realm: RealmId) {
-    let (gen_proto, async_iter_proto, async_gen_proto) = {
+    let (gen_proto, async_iter_proto, async_gen_proto, async_from_sync_proto) = {
         let r = &rt.realms[realm.0 as usize];
         (
             r.generator_proto,
             r.async_iterator_proto,
             r.async_generator_proto,
+            r.async_from_sync_iterator_proto,
         )
     };
     define_method(rt, gen_proto, "next", gen_next);
@@ -52,6 +57,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, async_gen_proto, "next", async_gen_next);
     define_method(rt, async_gen_proto, "return", async_gen_return);
     define_method(rt, async_gen_proto, "throw", async_gen_throw);
+
+    define_method(rt, async_from_sync_proto, "next", async_from_sync_next);
+    define_method(rt, async_from_sync_proto, "return", async_from_sync_return);
+    define_method(rt, async_from_sync_proto, "throw", async_from_sync_throw);
 }
 
 fn gen_self_iterator(

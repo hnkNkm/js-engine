@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use js_bytecode::{
@@ -117,6 +117,7 @@ pub struct Runtime {
     rng_state: u64,
     in_rejection_tracker: bool,
     native_call_is_construct: bool,
+    pending_generator_return: Option<JsValue>,
 }
 
 impl Default for Runtime {
@@ -149,6 +150,7 @@ impl Runtime {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             in_rejection_tracker: false,
             native_call_is_construct: false,
+            pending_generator_return: None,
         };
         let _default_realm = rt.create_realm();
         rt
@@ -208,6 +210,7 @@ impl Runtime {
             generator_proto,
             async_iterator_proto,
             async_generator_proto,
+            async_from_sync_iterator_proto,
             date_proto,
             promise_proto,
             regexp_proto,
@@ -1207,7 +1210,7 @@ impl Runtime {
                     return Err(VmError::TypeError("Generator is already executing".into()));
                 }
                 match mode {
-                    ResumeMode::Return(val) => {
+                    ResumeMode::Return(val) if st != GeneratorStatus::SuspendedYield => {
                         gen_state.status = GeneratorStatus::Completed;
                         gen_state.regs.clear();
                         gen_state.upvalues.clear();
@@ -1268,13 +1271,17 @@ impl Runtime {
         });
 
         let root_mark = self.push_root(JsValue::from_object(gen_id));
-        match mode {
-            ResumeMode::Next(val) => {
-                if status == GeneratorStatus::SuspendedYield {
+        if status == GeneratorStatus::SuspendedYield {
+            match mode {
+                ResumeMode::Next(val) => {
                     self.regs[reg_base + snap.resume_reg] = val;
+                    if let Some(mode_reg) = snap.resume_mode_reg {
+                        self.regs[reg_base + mode_reg] = JsValue::from_int32(0);
+                    }
                 }
             }
-            ResumeMode::Throw(err) => {
+        } else if matches!(mode, ResumeMode::Throw(_)) {
+            if let ResumeMode::Throw(err) = mode {
                 if let Err(unhandled) =
                     self.handle_exception(base_depth, snap.realm, VmError::Throw(err))
                 {
@@ -1288,13 +1295,15 @@ impl Runtime {
                     return Ok(make_iter_result(self, realm, JsValue::UNDEFINED, true));
                 }
             }
-            ResumeMode::Return(_) => unreachable!(),
         }
 
         let res = self.run_loop(base_depth);
         self.pop_roots(root_mark);
         match res {
-            Ok(val) => {
+            Ok(mut val) => {
+                if let Some(returned) = self.pending_generator_return.take() {
+                    val = returned;
+                }
                 let done = match self
                     .heap
                     .exotics
@@ -1491,7 +1500,18 @@ impl Runtime {
         status: GeneratorStatus,
         mode: ResumeMode,
     ) -> Result<(), VmError> {
-        let (proto_id, func_val, realm, pc, resume_reg, mut regs, this_val, upvalues, raw_args) = {
+        let (
+            proto_id,
+            func_val,
+            realm,
+            pc,
+            resume_reg,
+            resume_mode_reg,
+            mut regs,
+            this_val,
+            upvalues,
+            raw_args,
+        ) = {
             let ex = self.heap.objects.get(gen_id.0).exotic;
             let ExoticData::Generator(gen) = self.heap.exotics.get(ex) else {
                 return Ok(());
@@ -1502,23 +1522,43 @@ impl Runtime {
                 gen.realm,
                 gen.pc,
                 gen.resume_reg,
+                gen.resume_mode_reg,
                 gen.regs.clone(),
                 gen.this_val,
                 gen.upvalues.clone(),
                 gen.raw_args.clone(),
             )
         };
-        let frame_pc = if status == GeneratorStatus::SuspendedStart {
-            0
-        } else {
-            pc
-        };
+        let frame_pc = pc;
+        let mut throw_via_exception = false;
         if status == GeneratorStatus::SuspendedYield {
-            if let ResumeMode::Next(arg) = mode {
-                if resume_reg < regs.len() {
-                    regs[resume_reg] = arg;
-                    self.heap.write_barrier(arg);
+            match mode {
+                ResumeMode::Next(arg) => {
+                    if resume_reg < regs.len() {
+                        regs[resume_reg] = arg;
+                        self.heap.write_barrier(arg);
+                    }
+                    if let Some(mode_reg) = resume_mode_reg {
+                        if mode_reg < regs.len() {
+                            regs[mode_reg] = JsValue::from_int32(0);
+                        }
+                    }
                 }
+                ResumeMode::Throw(err) if resume_mode_reg.is_some() => {
+                    if resume_reg < regs.len() {
+                        regs[resume_reg] = err;
+                        self.heap.write_barrier(err);
+                    }
+                    if let Some(mode_reg) = resume_mode_reg {
+                        if mode_reg < regs.len() {
+                            regs[mode_reg] = JsValue::from_int32(1);
+                        }
+                    }
+                }
+                ResumeMode::Throw(_) => {
+                    throw_via_exception = true;
+                }
+                ResumeMode::Return(_) => {}
             }
         }
         let max_regs = regs.len();
@@ -1547,21 +1587,23 @@ impl Runtime {
         });
         let gen_root = self.push_root(JsValue::from_object(gen_id));
         let outcome = (|| -> Result<(), VmError> {
-            if let ResumeMode::Throw(err) = mode {
-                if let Err(unhandled) =
-                    self.handle_exception(base_depth, realm, VmError::Throw(err))
-                {
-                    match unhandled {
-                        VmError::Interrupted | VmError::OutOfMemory => return Err(unhandled),
-                        other => {
-                            let reason = self.vm_error_to_thrown(realm, other)?;
-                            self.complete_async_generator_with_reject(gen_id, reason);
-                            return Ok(());
+            if throw_via_exception {
+                if let ResumeMode::Throw(err) = mode {
+                    if let Err(unhandled) =
+                        self.handle_exception(base_depth, realm, VmError::Throw(err))
+                    {
+                        match unhandled {
+                            VmError::Interrupted | VmError::OutOfMemory => return Err(unhandled),
+                            other => {
+                                let reason = self.vm_error_to_thrown(realm, other)?;
+                                self.complete_async_generator_with_reject(gen_id, reason);
+                                return Ok(());
+                            }
                         }
                     }
-                }
-                if self.frames.len() <= base_depth {
-                    return Ok(());
+                    if self.frames.len() <= base_depth {
+                        return Ok(());
+                    }
                 }
             }
             match self.run_loop(base_depth) {
@@ -1673,10 +1715,11 @@ impl Runtime {
                 self.heap.write_barrier(req.arg);
                 match req.mode {
                     ResumeMode::Return(value) => {
-                        // Limitation: mirrors sync generators; `return()` on a
-                        // suspended generator completes immediately and does not
-                        // execute pending `finally` blocks.
-                        self.complete_async_generator_with_value(gen_id, value)?;
+                        if status == GeneratorStatus::SuspendedYield {
+                            self.start_async_generator_return(gen_id, value)?;
+                        } else {
+                            self.complete_async_generator_with_value(gen_id, value)?;
+                        }
                     }
                     ResumeMode::Throw(err) if status == GeneratorStatus::SuspendedStart => {
                         self.complete_async_generator_with_reject(gen_id, err);
@@ -1711,6 +1754,7 @@ impl Runtime {
             realm,
             pc,
             resume_reg,
+            resume_mode_reg,
             regs,
             this_val,
             upvalues,
@@ -1754,6 +1798,7 @@ impl Runtime {
                     gen.func_val = func_val;
                     gen.pc = pc;
                     gen.resume_reg = resume_reg;
+                    gen.resume_mode_reg = resume_mode_reg;
                     if let Some(regs) = regs.take() {
                         gen.regs = regs;
                     }
@@ -1814,7 +1859,14 @@ impl Runtime {
                 module_entry_initial: false,
             });
             if is_reject {
-                if let Err(err) =
+                if let Some(mode_reg) = resume_mode_reg {
+                    if resume_reg < max_regs {
+                        self.regs[reg_base + resume_reg] = settled_val;
+                    }
+                    if mode_reg < max_regs {
+                        self.regs[reg_base + mode_reg] = JsValue::from_int32(1);
+                    }
+                } else if let Err(err) =
                     self.handle_exception(base_depth, realm, VmError::Throw(settled_val))
                 {
                     match err {
@@ -2808,6 +2860,60 @@ impl Runtime {
         }
     }
 
+    fn start_generator_call(
+        &mut self,
+        proto_id: u32,
+        func_val: JsValue,
+        fn_realm: RealmId,
+        actual_this: JsValue,
+        upvalues: Vec<UpvalueId>,
+        args: &[JsValue],
+    ) -> Result<JsValue, VmError> {
+        let (max_regs, param_count) = {
+            let proto = &self.heap.protos[proto_id as usize];
+            (proto.max_regs as usize, proto.param_count as usize)
+        };
+        if self.frames.len() >= self.max_call_stack_depth {
+            return Err(VmError::RangeError(
+                "Maximum call stack size exceeded".into(),
+            ));
+        }
+        let reg_base = self.regs.len();
+        self.regs.resize(reg_base + max_regs, JsValue::UNDEFINED);
+        let copy_count = param_count.min(args.len()).min(max_regs);
+        self.regs[reg_base..reg_base + copy_count].copy_from_slice(&args[..copy_count]);
+        let target_depth = self.frames.len();
+        self.frames.push(CallFrame {
+            proto_id,
+            func_val,
+            realm: fn_realm,
+            pc: 0,
+            reg_base,
+            max_regs,
+            ret_reg: 0,
+            this_val: actual_this,
+            new_target: JsValue::UNDEFINED,
+            upvalues,
+            raw_args: args.to_vec(),
+            async_promise: None,
+            active_generator: None,
+            is_top: true,
+            is_construct: false,
+            is_super_construct: false,
+            module_ns: None,
+            module_entry_initial: false,
+        });
+        let res = self.run_loop(target_depth);
+        if res.is_err() {
+            self.close_upvalues_from(reg_base);
+            self.regs.truncate(reg_base);
+            while self.frames.len() > target_depth {
+                self.frames.pop();
+            }
+        }
+        res
+    }
+
     pub fn call_value(
         &mut self,
         realm: RealmId,
@@ -2855,36 +2961,15 @@ impl Runtime {
         let actual_this = self.coerce_call_this(fn_realm, this_val, is_arrow, is_strict);
 
         if is_generator {
-            let mut regs = vec![JsValue::UNDEFINED; max_regs];
-            let copy_count = param_count.min(args.len()).min(max_regs);
-            regs[..copy_count].copy_from_slice(&args[..copy_count]);
-            let (gen_proto, gen_is_async) = {
-                let r = &self.realms[fn_realm.0 as usize];
-                if is_async {
-                    (r.async_generator_proto, true)
-                } else {
-                    (r.generator_proto, false)
-                }
-            };
-            let gen_obj = self.heap.alloc_object_with_exotic(
-                Some(gen_proto),
-                ExoticData::Generator(Box::new(GeneratorState {
-                    status: GeneratorStatus::SuspendedStart,
-                    proto_id,
-                    func_val: callee,
-                    realm: fn_realm,
-                    is_async: gen_is_async,
-                    pc: 0,
-                    resume_reg: 0,
-                    regs,
-                    this_val: actual_this,
-                    upvalues,
-                    raw_args: args.to_vec(),
-                    requests: VecDeque::new(),
-                    current_request: None,
-                })),
+            let _ = (max_regs, param_count, is_async);
+            return self.start_generator_call(
+                proto_id,
+                callee,
+                fn_realm,
+                actual_this,
+                upvalues,
+                args,
             );
-            return Ok(JsValue::from_object(gen_obj));
         }
 
         let async_promise = if is_async {
@@ -3179,6 +3264,22 @@ impl Runtime {
                 fulfill_promise(self, promise, val);
                 Ok(JsValue::UNDEFINED)
             }
+            NativeKind::ReturnCompletion { .. } => Err(VmError::TypeError(
+                "internal return completion is not callable".into(),
+            )),
+            NativeKind::AsyncFromSyncOnFulfill { done } => {
+                let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                Ok(crate::builtins::generator::make_iter_result(
+                    self, realm, val, done,
+                ))
+            }
+            NativeKind::AsyncFromSyncOnReject { iterator, close } => {
+                if close {
+                    let _ = self.close_iterator(realm, iterator);
+                }
+                let error = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+                Err(VmError::Throw(error))
+            }
         }
     }
 
@@ -3381,6 +3482,7 @@ impl Runtime {
             tracer.mark_object(realm.generator_proto);
             tracer.mark_object(realm.async_iterator_proto);
             tracer.mark_object(realm.async_generator_proto);
+            tracer.mark_object(realm.async_from_sync_iterator_proto);
             tracer.mark_object(realm.date_proto);
             tracer.mark_object(realm.promise_proto);
             tracer.mark_object(realm.regexp_proto);
@@ -3638,6 +3740,13 @@ impl Runtime {
                             }
                         }
                     }
+                    ExoticData::AsyncFromSyncIterator {
+                        iterator,
+                        next_method,
+                    } => {
+                        tracer.mark_value(*iterator);
+                        tracer.mark_value(*next_method);
+                    }
                     ExoticData::Generator(gen) => {
                         tracer.mark_value(gen.func_val);
                         tracer.mark_value(gen.this_val);
@@ -3796,6 +3905,13 @@ impl Runtime {
                     }
                     NativeKind::ModuleImportFulfill { promise } => {
                         tracer.mark_object(*promise);
+                    }
+                    NativeKind::ReturnCompletion { value } => {
+                        tracer.mark_value(*value);
+                    }
+                    NativeKind::AsyncFromSyncOnFulfill { .. } => {}
+                    NativeKind::AsyncFromSyncOnReject { iterator, .. } => {
+                        tracer.mark_value(*iterator);
                     }
                 }
             }
@@ -4309,6 +4425,11 @@ impl Runtime {
         realm: RealmId,
         err: VmError,
     ) -> Result<(), VmError> {
+        let return_completion = if let VmError::Throw(v) = err {
+            self.return_completion_value(v)
+        } else {
+            None
+        };
         let thrown = self.vm_error_to_thrown(realm, err)?;
         while self.frames.len() > base_depth {
             let frame_idx = self.frames.len() - 1;
@@ -4317,8 +4438,17 @@ impl Runtime {
             let matched = self.heap.protos[proto_id as usize]
                 .exception_handlers
                 .iter()
-                .filter(|eh| cur_pc >= eh.try_start && cur_pc < eh.try_end)
-                .min_by_key(|eh| eh.try_end.saturating_sub(eh.try_start))
+                .filter(|eh| {
+                    cur_pc >= eh.try_start
+                        && cur_pc < eh.try_end
+                        && (return_completion.is_none() || eh.is_finally)
+                })
+                .min_by_key(|eh| {
+                    (
+                        eh.try_end.saturating_sub(eh.try_start),
+                        u8::from(eh.is_finally),
+                    )
+                })
                 .copied();
             if let Some(eh) = matched {
                 let reg_base = self.frames[frame_idx].reg_base;
@@ -4332,7 +4462,19 @@ impl Runtime {
             self.regs.truncate(popped.reg_base);
             if let Some(gen_id) = popped.active_generator {
                 if self.generator_is_async(gen_id) {
-                    self.complete_async_generator_with_reject(gen_id, thrown);
+                    if let Some(value) = return_completion {
+                        self.complete_async_generator_with_value(gen_id, value)?;
+                    } else {
+                        self.complete_async_generator_with_reject(gen_id, thrown);
+                    }
+                    if popped.is_top || self.frames.len() <= base_depth {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                if let Some(value) = return_completion {
+                    set_generator_completed(self, gen_id);
+                    self.pending_generator_return = Some(value);
                     if popped.is_top || self.frames.len() <= base_depth {
                         return Ok(());
                     }
@@ -4463,36 +4605,16 @@ impl Runtime {
             JsValue::UNDEFINED
         };
         if is_generator {
-            let mut regs = vec![JsValue::UNDEFINED; new_max_regs];
-            let copy_count = param_count.min(args.len()).min(new_max_regs);
-            regs[..copy_count].copy_from_slice(&args[..copy_count]);
-            let (gen_proto, gen_is_async) = {
-                let r = &self.realms[new_realm.0 as usize];
-                if is_async {
-                    (r.async_generator_proto, true)
-                } else {
-                    (r.generator_proto, false)
-                }
-            };
-            let gen_obj = self.heap.alloc_object_with_exotic(
-                Some(gen_proto),
-                ExoticData::Generator(Box::new(GeneratorState {
-                    status: GeneratorStatus::SuspendedStart,
-                    proto_id: new_proto_id,
-                    func_val: callee,
-                    realm: new_realm,
-                    is_async: gen_is_async,
-                    pc: 0,
-                    resume_reg: 0,
-                    regs,
-                    this_val: actual_this,
-                    upvalues: new_upvalues,
-                    raw_args: args,
-                    requests: VecDeque::new(),
-                    current_request: None,
-                })),
-            );
-            return Ok(Some(JsValue::from_object(gen_obj)));
+            let _ = (new_max_regs, param_count, is_async);
+            let gen_obj = self.start_generator_call(
+                new_proto_id,
+                callee,
+                new_realm,
+                actual_this,
+                new_upvalues,
+                &args,
+            )?;
+            return Ok(Some(gen_obj));
         }
         let async_promise = if is_async {
             Some(alloc_promise(self, new_realm))
@@ -4556,6 +4678,7 @@ impl Runtime {
             realm: popped.realm,
             pc: popped.pc,
             resume_reg: resume_reg as usize,
+            resume_mode_reg: None,
             regs: saved_regs,
             this_val: popped.this_val,
             upvalues: popped.upvalues,
@@ -6269,8 +6392,13 @@ impl Runtime {
                     let arr = self.heap.alloc_array(raw);
                     self.regs[reg_base + a] = JsValue::from_array(arr);
                 }
-                OpCode::Yield => {
+                OpCode::Yield | OpCode::YieldStar => {
                     let yielded = self.regs[reg_base + inst.b() as usize];
+                    let mode_reg = if op == OpCode::YieldStar {
+                        Some(inst.c() as usize)
+                    } else {
+                        None
+                    };
                     let gen_opt = self.frames[frame_idx].active_generator;
                     let gen_id = try_vm!(
                         realm,
@@ -6319,6 +6447,7 @@ impl Runtime {
                             gen.status = GeneratorStatus::SuspendedYield;
                             gen.pc = popped.pc;
                             gen.resume_reg = a;
+                            gen.resume_mode_reg = mode_reg;
                             gen.regs = saved_regs;
                             gen.this_val = popped.this_val;
                             gen.upvalues = popped.upvalues;
@@ -6734,7 +6863,7 @@ impl Runtime {
         None
     }
 
-    fn is_object_like(value: JsValue) -> bool {
+    pub(crate) fn is_object_like(value: JsValue) -> bool {
         value.is_object() || value.is_array() || value.is_function() || value.is_host_object()
     }
 
@@ -6884,7 +7013,8 @@ impl Runtime {
             PropKey::Symbol(SymbolId::ASYNC_ITERATOR),
         )?;
         if method.is_nullish() {
-            return self.create_iterator(realm, iterable);
+            let sync_iter = self.create_iterator(realm, iterable)?;
+            return self.create_async_from_sync_iterator(realm, sync_iter);
         }
         if !self.is_callable_value(method) {
             return Err(VmError::TypeError(
@@ -7163,7 +7293,7 @@ impl Runtime {
                 if func.length_deleted {
                     return Ok(JsValue::UNDEFINED);
                 }
-                let count = self.heap.protos[func.proto_id as usize].param_count as i32;
+                let count = self.heap.protos[func.proto_id as usize].function_length as i32;
                 return Ok(JsValue::from_int32(count));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;

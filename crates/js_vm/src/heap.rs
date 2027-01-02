@@ -72,6 +72,9 @@ pub struct GeneratorState {
     pub is_async: bool,
     pub pc: usize,
     pub resume_reg: usize,
+    /// For a suspended `yield*`, the register receiving the resumption kind
+    /// (0 = next, 1 = throw, 2 = return).
+    pub resume_mode_reg: Option<usize>,
     pub regs: Vec<JsValue>,
     pub this_val: JsValue,
     pub upvalues: Vec<UpvalueId>,
@@ -88,6 +91,10 @@ pub enum ExoticData {
     Date(f64),
     Promise(PromiseRecord),
     Generator(Box<GeneratorState>),
+    AsyncFromSyncIterator {
+        iterator: JsValue,
+        next_method: JsValue,
+    },
     RegExp(Box<CompiledRegExp>),
     Map(MapRecord),
     Set(SetRecord),
@@ -114,6 +121,7 @@ pub enum ExoticData {
 pub enum SuspendedAsyncKind {
     Await,
     Yield,
+    Return,
 }
 
 #[derive(Clone, Debug)]
@@ -123,6 +131,9 @@ pub struct SuspendedAsyncFrame {
     pub realm: RealmId,
     pub pc: usize,
     pub resume_reg: usize,
+    /// For a suspended `yield*`, the register receiving the resumption kind
+    /// (0 = next, 1 = throw, 2 = return).
+    pub resume_mode_reg: Option<usize>,
     pub regs: Vec<JsValue>,
     pub this_val: JsValue,
     pub upvalues: Vec<UpvalueId>,
@@ -179,6 +190,16 @@ pub enum NativeKind {
     },
     ModuleImportFulfill {
         promise: ObjectId,
+    },
+    ReturnCompletion {
+        value: JsValue,
+    },
+    AsyncFromSyncOnFulfill {
+        done: bool,
+    },
+    AsyncFromSyncOnReject {
+        iterator: JsValue,
+        close: bool,
     },
 }
 

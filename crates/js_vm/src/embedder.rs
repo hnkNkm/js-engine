@@ -617,6 +617,7 @@ pub struct RealmData {
     pub generator_proto: ObjectId,
     pub async_iterator_proto: ObjectId,
     pub async_generator_proto: ObjectId,
+    pub async_from_sync_iterator_proto: ObjectId,
     pub date_proto: ObjectId,
     pub promise_proto: ObjectId,
     pub regexp_proto: ObjectId,

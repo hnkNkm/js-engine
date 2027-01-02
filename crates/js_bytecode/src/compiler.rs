@@ -112,6 +112,13 @@ struct Local {
     is_cell: bool,
 }
 
+#[derive(Clone, Copy)]
+struct IterCloseInfo {
+    iter_reg: u8,
+    closed_reg: u8,
+    is_async: bool,
+}
+
 struct LoopCtx {
     labels: Vec<AtomId>,
     scope_depth: u32,
@@ -119,11 +126,13 @@ struct LoopCtx {
     allow_unlabeled_break: bool,
     break_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
+    iterator_close: Option<IterCloseInfo>,
 }
 
 struct FnCompiler {
     name: Option<AtomId>,
     param_count: u8,
+    function_length: u8,
     is_async: bool,
     is_generator: bool,
     is_arrow: bool,
@@ -324,6 +333,7 @@ impl FnCompiler {
         Self {
             name,
             param_count,
+            function_length: param_count,
             is_async,
             is_generator,
             is_arrow,
@@ -785,19 +795,39 @@ impl FnCompiler {
                 break;
             }
             if local.name == name {
-                return Ok(local.slot as u8);
+                return Ok(local.slot);
             }
         }
-        let reg = self.alloc_reg(span)?;
+        let slot = self.alloc_local_slot(span)?;
+        let is_cell = self.binding_is_cell();
         self.locals.push(Local {
             name,
-            slot: u16::from(reg),
+            slot,
             scope_depth: depth,
             is_const: false,
             is_captured: false,
-            is_cell: false,
+            is_cell,
         });
-        Ok(reg)
+        if is_cell {
+            self.emit_new_cell_slot(slot, true, span)?;
+        } else {
+            self.emit_load_tdz(slot);
+        }
+        Ok(slot)
+    }
+
+    fn emit_init_binding_slot(
+        &mut self,
+        slot: u16,
+        src: u8,
+        span: Span,
+    ) -> Result<(), CompileError> {
+        if self.local_slot_is_cell(slot) {
+            self.emit_set_cell_slot(slot, src, false, span)?;
+        } else {
+            self.emit_store_local(slot, src);
+        }
+        Ok(())
     }
 
     fn declare_lexical_in_current_scope(
@@ -1993,6 +2023,7 @@ impl FnCompiler {
                     handler_pc: 0,
                     exception_reg: exc_reg,
                     scope_close_reg,
+                    is_finally: false,
                 });
                 for elem_opt in elems {
                     if let Some(elem) = elem_opt {
@@ -2221,6 +2252,11 @@ impl FnCompiler {
         builder: &mut ChunkBuilder,
     ) -> Result<u32, CompileError> {
         let fixed_params = data.params.iter().filter(|p| !p.is_rest).count();
+        let function_length = data
+            .params
+            .iter()
+            .take_while(|p| !p.is_rest && p.default.is_none())
+            .count();
         if fixed_params > 250 {
             return Err(CompileError {
                 message: "function exceeded parameter limit".into(),
@@ -2237,16 +2273,23 @@ impl FnCompiler {
             Some(parent),
         );
         child.is_strict = data.is_strict;
+        child.function_length = function_length as u8;
         child.pending_super_fields = pending_super_fields.to_vec();
 
-        // Allocate incoming parameter registers first.
-        let mut param_regs = Vec::with_capacity(fixed_params);
-        for p in data.params.iter().filter(|p| !p.is_rest) {
-            let r = match &p.pattern {
-                BindingPattern::Ident(atom) => child.declare_param_local(*atom, data.span)?,
-                _ => child.alloc_reg(data.span)?,
-            };
-            param_regs.push((p, r));
+        // Incoming arguments are copied into the first `fixed_params`
+        // registers by the VM. Parameter bindings are then initialized in
+        // order in their own TDZ slots so default initializers observe TDZ for
+        // later (and self-referential) parameters.
+        let mut incoming_regs = Vec::with_capacity(fixed_params);
+        for _ in data.params.iter().filter(|p| !p.is_rest) {
+            incoming_regs.push(child.alloc_reg(data.span)?);
+        }
+        for p in &data.params {
+            let mut names = Vec::new();
+            collect_pattern_idents(&p.pattern, &mut names);
+            for name in names {
+                child.declare_param_tdz_local(name, data.span)?;
+            }
         }
         let rest_param = data.params.iter().find(|p| p.is_rest);
 
@@ -2264,59 +2307,57 @@ impl FnCompiler {
                     let end = child.code.len();
                     child.patch_jump(skip, end, data.span)?;
                 }
-                if !matches!(p.pattern, BindingPattern::Ident(_)) {
-                    let mut names = Vec::new();
-                    collect_pattern_idents(&p.pattern, &mut names);
-                    for name in names {
-                        child.declare_lexical_in_current_scope(name, false, data.span)?;
+                match &p.pattern {
+                    BindingPattern::Ident(name) => {
+                        let slot = child
+                            .lookup_local_in_self(*name)
+                            .expect("parameter binding must be declared")
+                            .1;
+                        child.emit_init_binding_slot(slot, reg, data.span)?;
                     }
-                    child.bind_pattern(
-                        &p.pattern,
-                        reg,
-                        Some(VarKind::Let),
-                        false,
-                        data.span,
-                        arena,
-                        builder,
-                    )?;
+                    _ => {
+                        child.bind_pattern(
+                            &p.pattern,
+                            reg,
+                            Some(VarKind::Let),
+                            false,
+                            data.span,
+                            arena,
+                            builder,
+                        )?;
+                    }
                 }
             }
             if let Some(rp) = rest_param {
-                let rest_reg = match &rp.pattern {
-                    BindingPattern::Ident(atom) => child.declare_local(*atom, false, data.span)?,
-                    _ => u16::from(child.alloc_temp(data.span)?),
-                };
-                if let Ok(r) = u8::try_from(rest_reg) {
-                    child.emit(Instruction::abc(OpCode::RestArgs, r, fixed_params as u8, 0));
-                } else {
-                    let saved = child.next_reg;
-                    let tmp = child.alloc_temp(data.span)?;
-                    child.emit(Instruction::abc(
-                        OpCode::RestArgs,
-                        tmp,
-                        fixed_params as u8,
-                        0,
-                    ));
-                    child.emit_store_local(rest_reg, tmp);
-                    child.next_reg = saved;
-                }
-                if !matches!(rp.pattern, BindingPattern::Ident(_)) {
-                    let mut names = Vec::new();
-                    collect_pattern_idents(&rp.pattern, &mut names);
-                    for name in names {
-                        child.declare_lexical_in_current_scope(name, false, data.span)?;
+                let saved = child.next_reg;
+                let rest_reg = child.alloc_temp(data.span)?;
+                child.emit(Instruction::abc(
+                    OpCode::RestArgs,
+                    rest_reg,
+                    fixed_params as u8,
+                    0,
+                ));
+                match &rp.pattern {
+                    BindingPattern::Ident(name) => {
+                        let slot = child
+                            .lookup_local_in_self(*name)
+                            .expect("rest binding must be declared")
+                            .1;
+                        child.emit_init_binding_slot(slot, rest_reg, data.span)?;
                     }
-                    let rest_src = rest_reg as u8;
-                    child.bind_pattern(
-                        &rp.pattern,
-                        rest_src,
-                        Some(VarKind::Let),
-                        false,
-                        data.span,
-                        arena,
-                        builder,
-                    )?;
+                    _ => {
+                        child.bind_pattern(
+                            &rp.pattern,
+                            rest_reg,
+                            Some(VarKind::Let),
+                            false,
+                            data.span,
+                            arena,
+                            builder,
+                        )?;
+                    }
                 }
+                child.next_reg = saved;
             }
 
             if !init_this_fields.is_empty() {
@@ -2325,6 +2366,10 @@ impl FnCompiler {
                 child.emit(Instruction::abx(OpCode::LoadThis, this_reg, 0));
                 child.emit_class_fields(init_this_fields, this_reg, arena, builder)?;
                 child.next_reg = saved;
+            }
+
+            if data.is_generator {
+                child.emit(Instruction::abx(OpCode::SuspendGeneratorStart, 0, 0));
             }
 
             if data.is_arrow_expr {
@@ -2580,6 +2625,7 @@ impl FnCompiler {
         FunctionProto {
             name: self.name,
             param_count: self.param_count,
+            function_length: self.function_length,
             max_regs: total_regs.max(u16::from(self.param_count)).max(1),
             ic_count: self.ic_count,
             is_async: self.is_async,
@@ -2594,41 +2640,67 @@ impl FnCompiler {
         }
     }
 
-    fn emit_active_finallies(
+    fn emit_iterator_close(
         &mut self,
-        arena: &AstArena,
-        builder: &mut ChunkBuilder,
-        is_script: bool,
+        info: IterCloseInfo,
+        suppress_errors: bool,
+        span: Span,
     ) -> Result<(), CompileError> {
-        let finallies: Vec<(StmtId, usize)> = self.finally_stack.iter().rev().copied().collect();
-        let saved_stack = std::mem::take(&mut self.finally_stack);
-        for (fb, _) in finallies {
-            self.compile_stmt(fb, arena, builder, is_script)?;
+        if !info.is_async {
+            self.emit(Instruction::abc(
+                OpCode::IteratorClose,
+                0,
+                info.iter_reg,
+                u8::from(suppress_errors),
+            ));
+            return Ok(());
         }
         self.finally_stack = saved_stack;
         Ok(())
     }
 
-    fn emit_finallies_above_loop(
+    fn emit_abrupt_exit(
         &mut self,
-        target_loop_idx: usize,
+        target_loop: Option<usize>,
+        close_target_loop: bool,
+        span: Span,
         arena: &AstArena,
         builder: &mut ChunkBuilder,
         is_script: bool,
     ) -> Result<(), CompileError> {
-        let to_run: Vec<StmtId> = self
-            .finally_stack
-            .iter()
-            .rev()
-            .take_while(|&&(_, loop_len)| loop_len > target_loop_idx)
-            .map(|&(fb, _)| fb)
-            .collect();
-        if to_run.is_empty() {
-            return Ok(());
+        enum Action {
+            Finally(usize),
+            CloseLoop(usize),
         }
-        let saved_stack = std::mem::take(&mut self.finally_stack);
-        for fb in to_run {
-            self.compile_stmt(fb, arena, builder, is_script)?;
+        let full = std::mem::take(&mut self.finally_stack);
+        let loop_count = self.loops.len();
+        let mut actions = Vec::new();
+        for level in (0..loop_count).rev() {
+            for i in (0..full.len()).rev() {
+                if full[i].1 == level + 1 {
+                    actions.push(Action::Finally(i));
+                }
+            }
+            let should_close = match target_loop {
+                None => true,
+                Some(idx) => {
+                    if level > idx {
+                        true
+                    } else if level == idx {
+                        close_target_loop
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_close {
+                actions.push(Action::CloseLoop(level));
+            }
+            if let Some(idx) = target_loop {
+                if level == idx {
+                    break;
+                }
+            }
         }
         self.finally_stack = saved_stack;
         Ok(())
@@ -2809,6 +2881,7 @@ impl FnCompiler {
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: None,
                 });
 
                 let saved = self.next_reg;
@@ -2842,6 +2915,7 @@ impl FnCompiler {
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: None,
                 });
 
                 self.compile_stmt(*body, arena, builder, is_script)?;
@@ -2878,59 +2952,84 @@ impl FnCompiler {
                         decls,
                     } = &init_stmt.kind
                     {
+                        let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
+                        let mut all_names = Vec::new();
                         for d in decls {
-                            if let BindingPattern::Ident(name) = d.pattern {
-                                let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
-                                let slot =
-                                    self.declare_lexical_in_current_scope(name, is_const, d.span)?;
-                                if let Ok(reg) = u8::try_from(slot) {
-                                    if let Some(init_expr) = d.init {
-                                        self.compile_expr(init_expr, reg, arena, builder)?;
-                                    } else {
-                                        self.emit(Instruction::abx(OpCode::LoadUndefined, reg, 0));
+                            collect_pattern_idents(&d.pattern, &mut all_names);
+                        }
+                        for name in all_names {
+                            let slot = self.declare_lexical_in_current_scope(
+                                name,
+                                is_const,
+                                init_stmt.span,
+                            )?;
+                            let_loop_vars.push((name, slot, is_const));
+                        }
+                        for d in decls {
+                            let saved = self.next_reg;
+                            let tmp = self.alloc_temp(d.span)?;
+                            if let Some(init_expr) = d.init {
+                                self.compile_expr(init_expr, tmp, arena, builder)?;
+                                if let BindingPattern::Ident(name) = &d.pattern {
+                                    if is_anonymous_function_definition(arena, init_expr) {
+                                        self.emit_set_function_name(tmp, *name, d.span)?;
                                     }
-                                } else {
-                                    let saved = self.next_reg;
-                                    let tmp = self.alloc_temp(d.span)?;
-                                    if let Some(init_expr) = d.init {
-                                        self.compile_expr(init_expr, tmp, arena, builder)?;
-                                    } else {
-                                        self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
-                                    }
-                                    self.emit_store_local(slot, tmp);
-                                    self.next_reg = saved;
                                 }
-                                let_loop_vars.push((name, slot, is_const));
                             } else {
-                                let mut names = Vec::new();
-                                collect_pattern_idents(&d.pattern, &mut names);
-                                let is_const = *kind_of_var(*init_stmt_id, arena) == VarKind::Const;
-                                for name in names {
-                                    self.declare_lexical_in_current_scope(name, is_const, d.span)?;
-                                }
-                                let tmp = self.alloc_temp(d.span)?;
-                                if let Some(init_expr) = d.init {
-                                    self.compile_expr(init_expr, tmp, arena, builder)?;
-                                } else {
-                                    self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
-                                }
-                                self.bind_pattern(
-                                    &d.pattern,
-                                    tmp,
-                                    Some(if is_const {
-                                        VarKind::Const
-                                    } else {
-                                        VarKind::Let
-                                    }),
-                                    false,
-                                    d.span,
-                                    arena,
-                                    builder,
-                                )?;
+                                self.emit(Instruction::abx(OpCode::LoadUndefined, tmp, 0));
                             }
+                            match &d.pattern {
+                                BindingPattern::Ident(name) => {
+                                    let slot = self
+                                        .lookup_local_in_self(*name)
+                                        .expect("loop binding must be declared")
+                                        .1;
+                                    self.emit_init_binding_slot(slot, tmp, d.span)?;
+                                }
+                                _ => {
+                                    self.bind_pattern(
+                                        &d.pattern,
+                                        tmp,
+                                        Some(if is_const {
+                                            VarKind::Const
+                                        } else {
+                                            VarKind::Let
+                                        }),
+                                        false,
+                                        d.span,
+                                        arena,
+                                        builder,
+                                    )?;
+                                }
+                            }
+                            self.next_reg = saved;
                         }
                     } else {
                         self.compile_stmt(*init_stmt_id, arena, builder, false)?;
+                    }
+                }
+
+                // Per-iteration lexical environment: copy the initial loop
+                // bindings into fresh slots used by test/body/update. Before
+                // each update, open upvalues are closed so closures created in
+                // the test/body freeze at the current iteration's values while
+                // the update mutates the next iteration's bindings.
+                let has_per_iter = !let_loop_vars.is_empty();
+                let loop_depth = self.scope_depth;
+                let mut first_inner_slot: Option<u16> = None;
+                if has_per_iter {
+                    self.begin_scope();
+                    for &(name, outer_slot, is_const) in &let_loop_vars {
+                        let inner_slot =
+                            self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
+                        if first_inner_slot.is_none() {
+                            first_inner_slot = Some(inner_slot);
+                        }
+                        let saved = self.next_reg;
+                        let tmp = self.alloc_temp(stmt.span)?;
+                        self.emit_load_local(tmp, outer_slot);
+                        self.emit_init_binding_slot(inner_slot, tmp, stmt.span)?;
+                        self.next_reg = saved;
                     }
                 }
 
@@ -2938,11 +3037,12 @@ impl FnCompiler {
                 let cond_pc = self.code.len();
                 self.loops.push(LoopCtx {
                     labels,
-                    scope_depth: self.scope_depth,
+                    scope_depth: loop_depth,
                     is_loop: true,
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: None,
                 });
 
                 let exit_jmp = if let Some(test_expr) = test {
@@ -2956,45 +3056,11 @@ impl FnCompiler {
                     None
                 };
 
-                let mut iter_regs = Vec::new();
-                if !let_loop_vars.is_empty() {
-                    self.begin_scope();
-                    for &(name, outer_slot, is_const) in &let_loop_vars {
-                        let inner_slot =
-                            self.declare_lexical_in_current_scope(name, is_const, stmt.span)?;
-                        if let (Ok(ir), Ok(or)) =
-                            (u8::try_from(inner_slot), u8::try_from(outer_slot))
-                        {
-                            self.emit(Instruction::abc(OpCode::Move, ir, or, 0));
-                        } else {
-                            let saved = self.next_reg;
-                            let tmp = self.alloc_temp(stmt.span)?;
-                            self.emit_load_local(tmp, outer_slot);
-                            self.emit_store_local(inner_slot, tmp);
-                            self.next_reg = saved;
-                        }
-                        iter_regs.push((outer_slot, inner_slot));
-                    }
-                }
-
                 self.compile_stmt(*body, arena, builder, false)?;
 
                 let continue_pc = self.code.len();
-                if !iter_regs.is_empty() {
-                    for &(outer_slot, inner_slot) in &iter_regs {
-                        if let (Ok(or), Ok(ir)) =
-                            (u8::try_from(outer_slot), u8::try_from(inner_slot))
-                        {
-                            self.emit(Instruction::abc(OpCode::Move, or, ir, 0));
-                        } else {
-                            let saved = self.next_reg;
-                            let tmp = self.alloc_temp(stmt.span)?;
-                            self.emit_load_local(tmp, inner_slot);
-                            self.emit_store_local(outer_slot, tmp);
-                            self.next_reg = saved;
-                        }
-                    }
-                    self.end_scope();
+                if let Some(slot) = first_inner_slot {
+                    self.emit(Instruction::abx(OpCode::CloseUpvalues, 0, slot));
                 }
 
                 if let Some(update_expr) = update {
@@ -3017,6 +3083,9 @@ impl FnCompiler {
                 }
                 for j in loop_ctx.continue_jumps {
                     self.patch_jump(j, continue_pc, stmt.span)?;
+                }
+                if has_per_iter {
+                    self.end_scope();
                 }
                 self.end_scope();
                 Ok(())
@@ -3051,6 +3120,7 @@ impl FnCompiler {
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: None,
                 });
 
                 self.emit(Instruction::abc(OpCode::Lt, cond_reg, idx_reg, len_reg));
@@ -3112,9 +3182,6 @@ impl FnCompiler {
                 body,
                 is_await,
             } => {
-                // Limitation: iterator close (`return()`) on abrupt exit
-                // (break/continue/throw/return) is not implemented for either
-                // sync or async for-of; the loop simply jumps out.
                 self.begin_scope();
                 let iter_reg = self.alloc_temp(stmt.span)?;
                 let val_reg = self.alloc_temp(stmt.span)?;
@@ -3130,6 +3197,8 @@ impl FnCompiler {
                     None
                 };
                 let obj_reg = self.alloc_temp(stmt.span)?;
+                let closed_reg = self.alloc_temp(stmt.span)?;
+                let exc_reg = self.alloc_temp(stmt.span)?;
                 self.compile_expr(*iterable, obj_reg, arena, builder)?;
                 let get_iter_op = if *is_await {
                     OpCode::GetAsyncIterator
@@ -3137,7 +3206,12 @@ impl FnCompiler {
                     OpCode::GetIterator
                 };
                 self.emit(Instruction::abc(get_iter_op, iter_reg, obj_reg, 0));
-                self.next_reg = obj_reg;
+                self.emit(Instruction::abx(OpCode::LoadBool, closed_reg, 0));
+                let close_info = IterCloseInfo {
+                    iter_reg,
+                    closed_reg,
+                    is_async: *is_await,
+                };
 
                 let labels = std::mem::take(&mut self.pending_labels);
                 let loop_start = self.code.len();
@@ -3148,6 +3222,7 @@ impl FnCompiler {
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: Some(close_info),
                 });
 
                 let exit_jmp;
@@ -3182,6 +3257,21 @@ impl FnCompiler {
                     exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
                 }
 
+                let scope_close_reg = if self.next_spill_slot > 256 {
+                    self.next_spill_slot
+                } else {
+                    u16::from(self.next_reg)
+                };
+                let try_start = self.code.len() as u32;
+                let handler_index = self.exception_handlers.len();
+                self.exception_handlers.push(ExceptionHandler {
+                    try_start,
+                    try_end: try_start,
+                    handler_pc: 0,
+                    exception_reg: exc_reg,
+                    scope_close_reg,
+                    is_finally: true,
+                });
                 self.begin_scope();
                 if matches!(var_kind, Some(VarKind::Let | VarKind::Const)) {
                     let mut names = Vec::new();
@@ -3194,6 +3284,7 @@ impl FnCompiler {
                 self.bind_pattern(target, val_reg, *var_kind, false, stmt.span, arena, builder)?;
                 self.compile_stmt(*body, arena, builder, false)?;
                 self.end_scope();
+                let try_end = self.code.len() as u32;
 
                 let back_jmp = self.emit_jump(OpCode::Jump, 0);
                 self.patch_jump(back_jmp, loop_start, stmt.span)?;
@@ -3207,6 +3298,18 @@ impl FnCompiler {
                 for j in loop_ctx.continue_jumps {
                     self.patch_jump(j, loop_start, stmt.span)?;
                 }
+                let jmp_after_handler = self.emit_jump(OpCode::Jump, 0);
+                let handler_pc = self.code.len() as u32;
+                let skip_close = self.emit_jump(OpCode::JumpIfTrue, closed_reg);
+                self.emit(Instruction::abx(OpCode::LoadBool, closed_reg, 1));
+                self.emit_iterator_close(close_info, true, stmt.span)?;
+                let rethrow_pc = self.code.len();
+                self.patch_jump(skip_close, rethrow_pc, stmt.span)?;
+                self.emit(Instruction::abx(OpCode::Throw, exc_reg, 0));
+                let after_handler = self.code.len();
+                self.patch_jump(jmp_after_handler, after_handler, stmt.span)?;
+                self.exception_handlers[handler_index].try_end = try_end;
+                self.exception_handlers[handler_index].handler_pc = handler_pc;
                 self.end_scope();
                 Ok(())
             }
@@ -3255,6 +3358,7 @@ impl FnCompiler {
                     allow_unlabeled_break: true,
                     break_jumps: Vec::new(),
                     continue_jumps: Vec::new(),
+                    iterator_close: None,
                 });
 
                 let mut case_pcs = Vec::with_capacity(cases.len());
@@ -3325,6 +3429,7 @@ impl FnCompiler {
                         handler_pc: catch_pc as u32,
                         exception_reg: exc_reg,
                         scope_close_reg,
+                        is_finally: false,
                     });
 
                     let catch_try_start = self.code.len() as u32;
@@ -3357,6 +3462,15 @@ impl FnCompiler {
                             handler_pc: rethrow_pc as u32,
                             exception_reg: rethrow_reg,
                             scope_close_reg,
+                            is_finally: true,
+                        });
+                        self.exception_handlers.push(ExceptionHandler {
+                            try_start,
+                            try_end,
+                            handler_pc: rethrow_pc as u32,
+                            exception_reg: rethrow_reg,
+                            scope_close_reg,
+                            is_finally: true,
                         });
                     } else {
                         self.exception_handlers.push(ExceptionHandler {
@@ -3365,6 +3479,7 @@ impl FnCompiler {
                             handler_pc: rethrow_pc as u32,
                             exception_reg: rethrow_reg,
                             scope_close_reg,
+                            is_finally: true,
                         });
                     }
                     self.compile_stmt(*fb, arena, builder, false)?;
@@ -3419,6 +3534,7 @@ impl FnCompiler {
                         allow_unlabeled_break: false,
                         break_jumps: Vec::new(),
                         continue_jumps: Vec::new(),
+                        iterator_close: None,
                     });
                     self.compile_stmt(*body, arena, builder, is_script)?;
                     let end_pc = self.code.len();
@@ -3624,82 +3740,7 @@ impl FnCompiler {
             ExprKind::Yield { arg, delegate } => {
                 let saved = self.next_reg;
                 if *delegate {
-                    if self.is_async && self.is_generator {
-                        // Limitation: like sync yield*, received next/throw/return
-                        // values are not forwarded to the delegated iterator; this
-                        // loop only iterates (async or sync) and awaits yielded values.
-                        let iter_reg = self.alloc_temp(span)?;
-                        let awaited_reg = self.alloc_temp(span)?;
-                        let val_reg = self.alloc_temp(span)?;
-                        let done_reg = self.alloc_temp(span)?;
-                        let recv_reg = self.alloc_temp(span)?;
-                        let obj_reg = self.alloc_temp(span)?;
-                        if let Some(expr_id) = arg {
-                            self.compile_expr(*expr_id, obj_reg, arena, builder)?;
-                        } else {
-                            self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
-                        }
-                        let done_const = self.add_const(Constant::Atom(AtomId::DONE), span)?;
-                        let done_ic = self.alloc_ic_slot(span)?;
-                        let value_const = self.add_const(Constant::Atom(AtomId::VALUE), span)?;
-                        let value_ic = self.alloc_ic_slot(span)?;
-                        self.emit(Instruction::abc(
-                            OpCode::GetAsyncIterator,
-                            iter_reg,
-                            obj_reg,
-                            0,
-                        ));
-                        let loop_start = self.code.len();
-                        self.emit(Instruction::abc(
-                            OpCode::CallIteratorNext,
-                            awaited_reg,
-                            iter_reg,
-                            0,
-                        ));
-                        self.emit(Instruction::abc(OpCode::Await, awaited_reg, awaited_reg, 0));
-                        self.emit(Instruction::abc(OpCode::RequireObject, awaited_reg, 0, 0));
-                        self.emit(Instruction::abc(OpCode::GetProp, done_reg, awaited_reg, 0));
-                        self.emit(Instruction::prop_extra(done_const, done_ic));
-                        self.emit(Instruction::abc(OpCode::GetProp, val_reg, awaited_reg, 0));
-                        self.emit(Instruction::prop_extra(value_const, value_ic));
-                        let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
-                        self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
-                        let back_jmp = self.emit_jump(OpCode::Jump, 0);
-                        self.patch_jump(back_jmp, loop_start, span)?;
-                        let end_pc = self.code.len();
-                        self.patch_jump(exit_jmp, end_pc, span)?;
-                        if dst != val_reg {
-                            self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
-                        }
-                    } else {
-                        let iter_reg = self.alloc_temp(span)?;
-                        let val_reg = self.alloc_temp(span)?;
-                        let done_reg = self.alloc_temp(span)?;
-                        let recv_reg = self.alloc_temp(span)?;
-                        let obj_reg = self.alloc_temp(span)?;
-                        if let Some(expr_id) = arg {
-                            self.compile_expr(*expr_id, obj_reg, arena, builder)?;
-                        } else {
-                            self.emit(Instruction::abx(OpCode::LoadUndefined, obj_reg, 0));
-                        }
-                        self.emit(Instruction::abc(OpCode::GetIterator, iter_reg, obj_reg, 0));
-                        let loop_start = self.code.len();
-                        self.emit(Instruction::abc(
-                            OpCode::IteratorNext,
-                            val_reg,
-                            done_reg,
-                            iter_reg,
-                        ));
-                        let exit_jmp = self.emit_jump(OpCode::JumpIfTrue, done_reg);
-                        self.emit(Instruction::abc(OpCode::Yield, recv_reg, val_reg, 0));
-                        let back_jmp = self.emit_jump(OpCode::Jump, 0);
-                        self.patch_jump(back_jmp, loop_start, span)?;
-                        let end_pc = self.code.len();
-                        self.patch_jump(exit_jmp, end_pc, span)?;
-                        if dst != val_reg {
-                            self.emit(Instruction::abc(OpCode::Move, dst, val_reg, 0));
-                        }
-                    }
+                    self.compile_yield_delegate(*arg, dst, arena, builder, span)?;
                 } else {
                     let val_reg = self.alloc_temp(span)?;
                     if let Some(expr_id) = arg {
@@ -4859,6 +4900,7 @@ impl FnCompiler {
                     handler_pc: 0,
                     exception_reg: exc_reg,
                     scope_close_reg,
+                    is_finally: false,
                 });
                 for el in &elems {
                     match el {
@@ -5101,10 +5143,16 @@ mod tests {
             "let x; class x {}",
             "let { a, a } = {};",
         ] {
-            let (program, arena, _) = parse(src);
-            let err = compile_program(&program, &arena)
-                .expect_err(&format!("expected conflict error for {src:?}"));
-            assert!(!err.message.is_empty());
+            let mut atoms = AtomTable::new();
+            let mut arena = AstArena::new();
+            match parse_program(src, &mut atoms, &mut arena) {
+                Err(err) => assert!(!err.message.is_empty()),
+                Ok(program) => {
+                    let err = compile_program(&program, &arena)
+                        .expect_err(&format!("expected conflict error for {src:?}"));
+                    assert!(!err.message.is_empty());
+                }
+            }
         }
         let (program, arena, _) = parse("var x; var x; let y; function f() {}");
         assert!(compile_program(&program, &arena).is_ok());
@@ -5142,7 +5190,7 @@ mod tests {
             arrow.upvalues,
             vec![UpvalueDesc {
                 is_local: true,
-                index: 0,
+                index: 1,
             }]
         );
         let arrow_ops = opcodes(arrow);

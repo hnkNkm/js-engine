@@ -1149,7 +1149,7 @@ fn forward_get(
             if func.length_deleted {
                 return Ok(JsValue::UNDEFINED);
             }
-            let count = rt.heap.protos[func.proto_id as usize].param_count as i32;
+            let count = rt.heap.protos[func.proto_id as usize].function_length as i32;
             return Ok(JsValue::from_int32(count));
         }
         let fn_proto = rt.realms[realm.0 as usize].function_proto;

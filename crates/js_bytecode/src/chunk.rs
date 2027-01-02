@@ -23,12 +23,17 @@ pub struct ExceptionHandler {
     pub handler_pc: u32,
     pub exception_reg: u8,
     pub scope_close_reg: u16,
+    /// True for handlers that run a `finally` block and propagate both
+    /// throws and internal return completions.
+    pub is_finally: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct FunctionProto {
     pub name: Option<AtomId>,
     pub param_count: u8,
+    /// Function `length` (formal parameters before the first default/rest).
+    pub function_length: u8,
     pub max_regs: u16,
     pub ic_count: u16,
     pub is_async: bool,

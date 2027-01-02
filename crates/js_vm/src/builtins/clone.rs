@@ -598,6 +598,7 @@ fn clone_value(
                 }
                 ExoticData::Promise(_)
                 | ExoticData::Generator(_)
+                | ExoticData::AsyncFromSyncIterator { .. }
                 | ExoticData::WeakMap(_)
                 | ExoticData::WeakSet(_)
                 | ExoticData::WeakRef(_)

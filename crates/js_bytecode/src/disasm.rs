@@ -59,7 +59,9 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::LoadNewTarget
             | OpCode::LoadImportMeta
             | OpCode::RequireObject
-            | OpCode::RequireObjectCoercible => {
+            | OpCode::RequireObjectCoercible
+            | OpCode::SuspendGeneratorStart
+            | OpCode::ThrowTypeError => {
                 let _ = writeln!(out, "  {pc:04}  {:<18} r{}", op.name(), inst.a());
             }
             OpCode::FinalizeModule => {
@@ -194,6 +196,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::SuperConstruct
             | OpCode::Await
             | OpCode::Yield
+            | OpCode::YieldStar
             | OpCode::ImportAsync
             | OpCode::InitTemplateObject
             | OpCode::GetCell
