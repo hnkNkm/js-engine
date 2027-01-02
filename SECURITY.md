@@ -110,6 +110,20 @@ custom browser. Its security posture is deliberately conservative:
   `AsyncFromSyncIterator` object/prototype with `throw`/`return` forwarding; async
   generator start may run synchronously inside `next()` up to the first await/yield
   (microtask timing approximation).
+- **Strings and identifiers**: lone UTF-16 surrogate escapes are preserved in string and
+  template literals and the core string APIs (`length`/`charCodeAt`/`codePointAt`/`charAt`/
+  `slice`/`substring`/`substr`/`at`/`concat`, `String` constructor/`fromCharCode`/
+  `fromCodePoint`, `+`, ToString, templates/tagged templates, `JSON.parse`/`stringify`,
+  computed property keys), but `Runtime::format_value`/`read_string_value` and some String
+  methods (`split`/`replace`/`indexOf`/`includes`/`startsWith`/`endsWith`, trim/case/pad/
+  repeat, string iterator, `String.raw`) may replace lone surrogates with U+FFFD, and
+  module specifiers with lone surrogates use a lossy atom view. Unicode identifier escape
+  validation is approximate (`char::is_alphabetic`/`is_alphanumeric` plus combining ranges
+  and ZWNJ/ZWJ; no full Unicode tables).
+- **Function `prototype` metadata**: arrow functions have no own `prototype`, but class and
+  object methods and async non-generator functions still report an own `prototype` through
+  `in`/`hasOwnProperty`/`getOwnPropertyDescriptor`/get/set/delete because `FunctionProto`
+  lacks method metadata.
 - **Heap accounting is approximate**: `max_heap_bytes` omits Map/Set payloads and other
   inline storage not listed above; use `max_heap_objects`, process isolation, or OS-level
   memory limits for hard guarantees.
@@ -124,7 +138,7 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (98 collected cases from 105 `.js` files
+  ES6+ compatibility and a curated Test262 suite (106 collected cases from 114 `.js` files
   at this revision); treat conformance gaps as correctness issues, not as sandbox
   guarantees. Official `tc39/test262` runs are informational only
   (`.github/workflows/test262-external.yml`, non-blocking); the runner's harness support

@@ -96,6 +96,57 @@ All notable changes to this project are documented in this file. The format is b
   chain; Unicode whitespace/line terminators in the lexer; async generator own
   `prototype` object and function name. Covered by `stage22_test262_fixes.rs`
   (8 tests).
+- **Leading-dot decimals (issue #1)**: numeric literals may start with `.` (`.5`,
+  `.5624`, `.01`, `.5e2`, `.5E-2`) and end with `.` (`1.`, `1.e2`); `1..toString()`
+  works while `a.5`, `a?.5`, and `1.toString()` remain `SyntaxError`s. ASI after
+  leading-dot literals is preserved. Covered by `stage23_issues_syntax.rs` and
+  `language/expressions/leading-dot-decimals.js`.
+- **Switch lexical hoisting (issue #2)**: `let`/`const` declarations in `switch`
+  case clauses are hoisted to the switch block. This was already fixed in `fa5eb2e`;
+  this batch adds regression coverage in `stage23_issues_syntax.rs`,
+  `stage23_issues_vm.rs`, and `language/statements/switch-lexical-declarations.js`.
+- **Unicode escapes in identifiers (issue #3)**: `\uXXXX` and `\u{...}` escapes are
+  accepted in identifiers, property names, labels, and private names, with code-point
+  and identifier-character validation; escaped reserved words are rejected in
+  identifier positions (including bindings, labels, and shorthand properties) and
+  accepted in property-name/alias positions. Identifier predicates are approximate
+  (`char::is_alphabetic`/`is_alphanumeric` plus combining-mark ranges and ZWNJ/ZWJ; no
+  full Unicode tables). Covered by `stage23_issues_syntax.rs` and curated
+  `identifier-unicode-escapes.js`, `negative-escaped-keyword.js`, and
+  `negative-invalid-unicode-escape.js`.
+- **Lone UTF-16 surrogate escapes (issue #4)**: string and template literals preserve
+  exact lone UTF-16 code units from `\uXXXX`/`\u{...}` escapes via an `AtomTable`
+  UTF-16 side table and heap `Utf16` strings. Exact units are preserved through
+  `length`/`charCodeAt`/`codePointAt`/`charAt`/`slice`/`substring`/`substr`/`at`/
+  `concat`, the `String` constructor/`fromCharCode`/`fromCodePoint`, `+`, ToString,
+  templates/tagged templates, `JSON.parse`/`stringify`, and computed property keys.
+  `Runtime::format_value`/`read_string_value` and other String methods (`split`/
+  `replace`/`indexOf`/`includes`/`startsWith`/`endsWith`, trim/case/pad/repeat, string
+  iterator, `String.raw`) remain lossy (may substitute U+FFFD); module specifiers with
+  lone surrogates use the lossy atom view. Covered by `stage23_issues_syntax.rs` and
+  `string-lone-surrogates.js`.
+- **`in` on functions and static setter receivers (issue #5)**: `in` and
+  `Reflect.has` now work on `Function`/`NativeFn` values (backing object, function own
+  properties, and the `Function.prototype` chain), and arrow functions no longer
+  report an own `prototype` in `in`/`hasOwnProperty`/`getOwnPropertyDescriptor`/get/
+  set/delete; primitives still throw `TypeError`. Class static setters now receive the
+  constructor function as `this` through `SetProp`/`SetElem`/`Reflect.set`/
+  `Object.defineProperty`/`super` (fixing Babel private static field helpers). Class/
+  object methods and async non-generator functions still report an own `prototype`
+  because `FunctionProto` lacks `is_method` metadata. Covered by
+  `stage23_issues_vm.rs`.
+- **Module export/import names and `for..in` destructuring (issue #6)**: module
+  export/import names accept reserved words, escaped keywords, and string literals
+  (including `export { x as default }`, `export { default as foo } from`,
+  `export { x as "foo-bar" }`, string imports/re-exports, and `export * as "..."`)
+  with live bindings, dynamic import, and namespace access. `for..in` supports
+  destructuring binding/assignment patterns with per-iteration lexical scopes and
+  `var` hoisting. Issue sub-items #6.1/#6.2 already passed before this batch; #6.3/
+  #6.4 were fixed here. Covered by `stage23_issues_syntax.rs` and curated
+  `export-string-names.js` and `for-in-destructuring.js`.
+- **Issue-fix regression coverage**: added `stage23_issues_vm.rs` (6 tests),
+  `stage23_issues_syntax.rs` (7 tests), and 8 new curated Test262 cases (plus 1
+  fixture), bringing the curated suite to 106 collected cases from 114 `.js` files.
 
 ### Changed
 
@@ -128,9 +179,22 @@ All notable changes to this project are documented in this file. The format is b
 - **Test262 conformance gaps**: async generator parameter timing/default TDZ/`length`,
   loop-body abrupt iterator close for `for-of`/`for await`, some async-from-sync
   tick ordering, sloppy arguments/eval bindings, strict/redeclaration parse
-  validation, escaped identifiers, per-iteration for-let freshness, and Promise
-  capability/subclass constructors remain. External official Test262 subsets are
-  informational only; see `docs/architecture.md` §9.
+  validation, approximate Unicode identifier predicates, per-iteration for-let
+  freshness, and Promise capability/subclass constructors remain. External official
+  Test262 subsets are informational only; see `docs/architecture.md` §9.
+- **Strings / lone surrogates**: lone UTF-16 surrogate escapes are preserved through
+  the core APIs listed under Fixed (issue #4), but `Runtime::format_value`/
+  `read_string_value` and the remaining String methods (`split`/`replace`/`indexOf`/
+  `includes`/`startsWith`/`endsWith`, trim/case/pad/repeat, string iterator,
+  `String.raw`) may replace them with U+FFFD; module specifiers with lone surrogates
+  use the lossy atom view. The `AtomTable` UTF-16 side table is non-GC metadata.
+- **Escaped identifier predicates**: Unicode escape validation uses approximate
+  `char::is_alphabetic`/`char::is_alphanumeric` plus combining ranges and ZWNJ/ZWJ
+  rather than full `ID_Start`/`ID_Continue` tables.
+- **Function `prototype` metadata**: arrow functions have no own `prototype`, but
+  class/object methods and async non-generator functions still report one through
+  `in`/`hasOwnProperty`/`getOwnPropertyDescriptor`/get/set/delete because
+  `FunctionProto` lacks method metadata.
 
 ## [0.1.0] - 2027-01-02
 

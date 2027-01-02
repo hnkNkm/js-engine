@@ -50,8 +50,8 @@ cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_
 
 `include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
 threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
-The workspace currently has 239 `#[test]` tests, and the curated Test262 suite collects
-98 cases from 105 `.js` files (7 `_FIXTURE.js` helpers are excluded).
+The workspace currently has 260 `#[test]` tests, and the curated Test262 suite collects
+106 cases from 114 `.js` files (8 `_FIXTURE.js` helpers are excluded).
 
 Quality helpers:
 
@@ -87,8 +87,9 @@ or `.direnv/`.
 - Add regression tests for bug fixes and edge cases. Place VM integration tests in
   `crates/js_vm/tests/` using the `stageN_*.rs` naming convention (for example
   `stage20_limits.rs` covers fuel, heap, depth, and RegExp step limits,
-  `stage21_async_generators.rs` covers async generators and `for await`, and
-  `stage22_test262_fixes.rs` covers Test262-driven fixes). Keep tests
+  `stage21_async_generators.rs` covers async generators and `for await`,
+  `stage22_test262_fixes.rs` covers Test262-driven fixes, and
+  `stage23_issues_syntax.rs`/`stage23_issues_vm.rs` cover issue-fix regressions). Keep tests
   deterministic, fast, and isolated; do not rely on wall-clock timing or shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
   If you extend its token pools or curated cases, keep it deterministic and fast (it runs
