@@ -10,7 +10,7 @@ Core constraints:
 - **Embedder-oriented**: engine core performs no OS I/O/timers; `HostHooks` / `HostObject` inject host behavior. `Runtime` (per thread) and `Realm` (per tab/iframe) are separated.
 - **Single-threaded runtime**: `Rc`/`RefCell` state; no Rust async runtime; JS async uses an explicit microtask queue driven by the embedder.
 
-Capabilities: ES6+ syntax (classes, private fields/methods, destructuring, templates, optional chaining, etc.), strict mode (`"use strict"` directive prologues, module/class strictness, parser context validation and early errors, strict `this`/assignment/`delete` runtime semantics), ES modules, generators, async/await + Promises, BigInt, RegExp (linear-time PikeVM for ordinary patterns plus step-limited backtracking for backreferences and lookbehind), Map/Set/WeakMap/WeakSet/WeakRef, Proxy/Reflect (trap invariants and revocation), ArrayBuffer/TypedArray/DataView, structuredClone (transfer/detach), and a broad built-in library. `README.md` (Japanese) has the feature matrix; `docs/architecture.md` (Japanese) is the design spec and milestone/wave history.
+Capabilities: ES6+ syntax (classes, private fields/methods, destructuring, templates, optional chaining, etc.), strict mode (`"use strict"` directive prologues, module/class strictness, parser context validation and early errors, strict `this`/assignment/`delete` runtime semantics), ES modules, generators, async/await + Promises (thenable resolution, `finally`, combinators), BigInt, RegExp (PikeVM with step caps for ordinary patterns plus step-limited backtracking for backreferences and lookbehind; limited `\p{...}` subset; `v` set ops/nested classes/`\q` rejected; no `RegExp.prototype[Symbol.match/replace/search/split]`), Map/Set/WeakMap/WeakSet/WeakRef, Proxy/Reflect (trap invariants and revocation; `for...in`/object spread do not consult Proxy traps), ArrayBuffer/TypedArray/DataView, structuredClone (ArrayBuffer-only transfer/detach; rejects functions/symbols/WeakMap/WeakSet/WeakRef/Promise/Generator/Proxy/HtmlDda/host objects), explicit resource limits (fuel/work checkpoints, approximate heap bytes, single-allocation cap, depth caps), and a broad built-in library. `README.md` (Japanese) has the feature matrix and known limitations; `docs/architecture.md` (Japanese) is the design spec and milestone/wave history.
 
 ## Architecture & Data Flow
 
@@ -57,19 +57,21 @@ UTF-8 source
 - **Two-word instructions**: `GetProp`, `SetProp`, `NewRegExp` read a following `Instruction::prop_extra(const_idx, ic_slot)` word and advance `pc` by 2. Compiler emission, VM dispatch, and disassembler must stay in sync.
 - `FunctionProto::nested_protos` are chunk-relative IDs; `Runtime::execute_chunk` patches them by the chunk's base proto ID.
 - Exception handling uses `ExceptionHandler` tables + `try_vm!` in `run_loop`; `VmError::{Interrupted, OutOfMemory}` are uncatchable.
-- Fuel: `DEFAULT_MAX_FUEL = 10_000_000`; decremented on calls/backward jumps via `tick_fuel`. `InterruptHandle` wraps `Arc<AtomicBool>` for cross-thread interruption. Fuel resets only at top-level `execute_chunk` when the frame stack is empty; nested module execution does not reset it.
+- Fuel/work limits: `DEFAULT_MAX_FUEL = 10_000_000`; `tick_fuel` is charged on function calls/constructs and backward jumps, while `tick_work` runs directly or through `work_step`/`alloc_work_step` (every `WORK_TICK_INTERVAL = 1024` iterations in built-in loops; allocation steps also run `gc_safepoint`). RegExp engines poll every 4096 steps (`MAX_PIKE_STEPS = 50_000_000`, `MAX_BACKTRACK_STEPS = 500_000`, exceeding either is a catchable `RangeError`). With `max_fuel == 0` fuel is unlimited, but the `InterruptHandle` flag and `HostHooks::check_interrupt` are still polled (`check_interrupt` is throttled every 1024 `tick_fuel` calls and called directly by `tick_work`). Fuel resets at top-level `execute_chunk`/`execute_module_chunk` when the frame stack is empty and once per top-level `drain_microtasks` drain. Exhaustion/interruption surfaces as the uncatchable `VmError::Interrupted`.
+- Depth/allocation limits: `DEFAULT_MAX_CALL_STACK_DEPTH = 1024` and `max_call_stack_depth` is enforced on calls, `execute_chunk`, module entry, and generator/async resume (`RangeError` when exceeded). Parser depth is 128, compiler depth 70, JSON parse/stringify depth 128, and `structuredClone` depth 128. `MAX_BIGINT_BITS = 1_000_000` with additional string/parse/pow caps in `bigint.rs`. `MAX_SINGLE_ALLOC_BYTES = 512 * 1024 * 1024` caps single allocations (arrays, strings, buffers, JSON, clone, typed arrays, promise combinators); `ensure_heap_bytes(extra)` retries after a collection before returning uncatchable `OutOfMemory`. `gc_safepoint` enforces `max_heap_objects` (live allocation count across arenas) and `max_heap_bytes` (approximate estimate from fixed per-slot constants plus buffers, arrays, strings, BigInt limbs, property-slot values, protos, and shapes; Map/Set payloads are not separately counted).
 - Script vs module compilation: script compilation emits `DeclareGlobalLexical` (TDZ prelude) / `InitGlobalLexical` for top-level lexical bindings and `DeclareGlobalVar` / `SetGlobal` for global object properties. Module top-level declarations (including `var`, function, class, default and imported bindings) are cell-backed locals: `NewCell` creates a hidden `CELL_VALUE` property object, `GetCell` performs TDZ checks, `SetCell`/`InitCell` write it and mirror its value into namespace data properties, and nested closures capture the cell object as an upvalue. The module prologue registers local exports (`ExportBinding`), named re-exports (`RegisterReExport`) and `export *` sources (`RegisterStarExport`), partially finalizes local namespace properties before imports (`FinalizeModule` with partial flag), links imports (`ImportModule` + `ImportBinding`), waits on pending async dependencies, then fully finalizes the namespace. Module namespaces are non-extensible, have a null prototype and `Symbol.toStringTag = "Module"`, expose enumerable non-writable/non-configurable data properties mirrored live from cells, and exclude `default`/ambiguous bindings from `export *`. Module entry protos are async-capable: top-level `await` suspends on the existing `SuspendedAsyncFrame`/`MicrotaskQueue` machinery and resolves the module evaluation promise with the namespace (which importers await and dynamic `import()` chains). `eval_module` inserts the namespace into `module_cache`/`module_records` before execution for cycles; circular importers do not await modules currently on the module stack.
 
 ### GC and async
-- Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping(SweepState) → Idle` via `Runtime::gc_step(work_budget)`; both marking and sweeping consume the work budget (marking pops gray nodes; sweeping advances per-arena slot cursors). `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces `max_heap_objects` (`VmError::OutOfMemory`). Roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, non-destroyed realm prototypes/global object/global lexical bindings/rejection tracker, microtasks, async/generator frames, `HostObject::trace`, well-known symbols, `Symbol.for` registry entries, and symbol keys in live object shapes. `NativeFn` and `Symbol` are traced via `GcNode`/`TraceSink`; unreachable native entries and ordinary symbols are swept.
+- Incremental tri-color mark-and-sweep: `Idle → Marking(Tracer) → Sweeping(SweepState) → Idle` via `Runtime::gc_step(work_budget)`; both marking and sweeping consume the work budget (marking pops gray nodes; sweeping advances per-arena slot cursors). `gc_safepoint` triggers on `stress_gc` or allocation threshold and enforces both `max_heap_objects` and `max_heap_bytes` (see the depth/allocation limits bullet above); roots include frames, upvalues, manual `Runtime::roots`, module stack/cache, non-destroyed realm prototypes/global object/global lexical bindings/rejection tracker, microtasks, async/generator frames, `HostObject::trace`, well-known symbols, `Symbol.for` registry entries, and symbol keys in live object shapes. `NativeFn` and `Symbol` are traced via `GcNode`/`TraceSink`; unreachable native entries and ordinary symbols are swept.
 - `Heap::write_barrier` buffers mutations during incremental marking (including native fn/symbol values and symbol property keys). Promise state/reaction mutations and microtask enqueues apply barriers. Ephemeron handling marks `WeakMap` values when keys are live; sweep prunes dead weak keys and clears `WeakRef`. Allocations made between incremental sweep steps are marked live according to per-arena sweep progress and are never collected in the in-flight cycle.
 - Scheduled host task callbacks (`Runtime::schedule_task`) are stored in `Runtime::scheduled_tasks` and traced as GC roots until `cancel_task` succeeds or the realm is destroyed; host hooks themselves must still trace any callbacks they persist outside the runtime.
 - **No Rust async**: JS async is explicit per-realm `MicrotaskQueue` jobs (`QueuedMicrotask { realm, job }` with `Call`, `PromiseReaction`, `PromiseThenable`, `ResumeAsync`) + `SuspendedAsyncFrame` / `GeneratorState`. Promise jobs use `PromiseRecord.realm`, async resumes use the suspended frame's realm, and `queueMicrotask` uses the caller realm. Embedders and tests call `Runtime::drain_microtasks(realm)` to run only that realm's FIFO queue; `has_pending_microtasks()` reports any pending job and `has_pending_microtasks_for(realm)` scopes the check. Destroyed realms' jobs are dropped rather than executed in another realm.
 - `HostHooks` (`console_log`, `now_millis`, `load_module`, `resolve_module`, `check_interrupt`, `as_any_mut`, `on_unhandled_rejection`, `schedule_task`, `cancel_task`) is injected via `Runtime::new(Box<dyn HostHooks>)`; all new hooks have defaults. `on_unhandled_rejection` fires alongside the optional JS rejection tracker, and `schedule_task`/`cancel_task` back `Runtime::schedule_task`/`cancel_task` plus host-driven `setTimeout`/`clearTimeout` globals (the delay argument is advisory; no internal event loop exists). Built-in implementations: `StdoutHostHooks` (default), `BufferHostHooks` (deterministic tests), `CliHostHooks`, `Test262Hooks`.
-- `HostObject` (`crates/js_vm/src/embedder.rs`) supports legacy `get_prop`/`set_prop` plus key-aware `get_prop_key`/`set_prop_key` (symbols), `own_keys`, `get_own_property_descriptor`/`define_own_property` with public `HostPropertyDescriptor` (data/accessor, flags; `HostPropertyDescriptor::data`/`accessor` default enumerable/configurable true), `delete_own_property`, `has_property`, `is_extensible`/`prevent_extensions`, and callable/constructable behavior (`is_callable`, `call`, `is_constructor`, `construct`). Host objects are held as `Rc<RefCell<dyn HostObject>>`; use `alloc_host_object`, `alloc_shared_host_object`, `with_host_object`, `with_host_object_mut`. `HostFunction` (also re-exported from `js_vm`) is a convenience callable `HostObject` wrapping a `FnMut` callback plus optional trace/constructor hooks for stateful callbacks; host-side `trace` must still mark every stored JS reference. Callable host objects get `typeof === "function"`, `Function.prototype` inheritance (unless `prototype()` overrides it), `call`/`apply`/`bind`, construction when `is_constructor`, and `instanceof` support.
+- `HostObject` (`crates/js_vm/src/embedder.rs`) supports legacy `get_prop`/`set_prop` plus key-aware `get_prop_key`/`set_prop_key` (symbols), `own_keys`, `get_own_property_descriptor`/`define_own_property` with public `HostPropertyDescriptor` (data/accessor, flags; `HostPropertyDescriptor::data`/`accessor` default enumerable/configurable true), `delete_own_property`, `has_property`, `is_extensible`/`prevent_extensions`, and callable/constructable behavior (`is_callable`, `call`, `is_constructor`, `construct`). Host objects are held as `Rc<RefCell<dyn HostObject>>`; use `alloc_host_object`, `alloc_shared_host_object`, `with_host_object`, `with_host_object_mut`. `HostFunction` (also re-exported from `js_vm`) is a convenience callable `HostObject` wrapping a `FnMut` callback plus optional trace/constructor hooks for stateful callbacks; host-side `trace(&self, &mut dyn TraceSink)` must still mark every stored JS reference. Callable host objects get `typeof === "function"`, `Function.prototype` inheritance (unless `prototype()` overrides it), `call`/`apply`/`bind`, construction when `is_constructor`, and `instanceof` support.
+- Host API limits: `HostObject` has no `Object.freeze`/`Object.seal` hooks (only `is_extensible`/`prevent_extensions`), host objects cannot be `Proxy` targets (`alloc_proxy` accepts only objects, arrays, and functions), and `structuredClone` rejects host objects. GC tracing uses `HostObject::trace`/`HostFunction::with_trace` with `TraceSink`.
 
 ### C ABI (`js_ffi`)
-`include/js_engine.h` is the public C header (opaque `js_runtime_t`/`JsRuntimeHandle`, version/ABI macros, `JS_ERR_*` status codes, ownership/threading docs). `crates/js_ffi/src/lib.rs` implements the `extern "C"` surface: `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`. All entry points validate null pointers, store formatted errors via `Runtime::format_error`, and contain panics with `catch_unwind` (returning `JS_ERR_PANIC = -5`). Module evaluation uses inline source override with the default `StdoutHostHooks` (no loader). `crates/js_ffi/tests/c_smoke.c` is syntax-checked in CI against the header. Pointer validation and `unsafe` are confined here.
+`include/js_engine.h` is the public C header (opaque `js_runtime_t`/`JsRuntimeHandle`, version/ABI macros, `JS_ERR_*` status codes, ownership/threading docs). `crates/js_ffi/src/lib.rs` implements the `extern "C"` surface (17 exported functions): `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`. All entry points validate null pointers, store formatted errors via `Runtime::format_error`, and contain panics with `catch_unwind` (returning `JS_ERR_PANIC = -5`). `js_ffi` builds `rlib`/`staticlib`/`cdylib`. Module evaluation uses inline source override with the default `StdoutHostHooks` (no loader); `js_runtime_eval_module_utf8` drains microtasks after evaluation before formatting the namespace (top-level await progresses as far as that drain allows; remaining jobs can be drained with `js_runtime_drain_microtasks`). `crates/js_ffi/tests/c_smoke.c` is syntax-checked in CI with `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c`. Pointer validation and `unsafe` are confined here.
 
 ## Key Directories
 
@@ -80,17 +82,19 @@ UTF-8 source
 | `crates/js_bytecode/src/` | `isa.rs` (opcodes, 32-bit instruction), `chunk.rs` (constants/protos/exception handlers), `compiler.rs` (scope/TDZ/upvalue/class/module compiler), `disasm.rs`. |
 | `crates/js_vm/src/` | Core VM: `vm.rs` (`Runtime`, dispatch loop, exceptions, GC, async/generators, property access), `heap.rs`, `shape.rs`, `arena.rs`, `value.rs`, `gc.rs`, `embedder.rs`, `string.rs`, `bigint.rs`, `regexp.rs`, `lib.rs`. |
 | `crates/js_vm/src/builtins/` | One file per built-in family (`object.rs`, `array.rs`, `string.rs`, `number_math.rs`, `promise.rs`, `collections.rs`, `typed_array.rs`, `proxy_reflect.rs`, `weak.rs`, `clone.rs`, etc.); `mod.rs` defines `install_default_builtins` and `define_method` helpers. |
-| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage18_*.rs` (`stage12_global_environment.rs` covers globalThis unification, ReferenceError/typeof, script lexical TDZ/const, redeclaration, GC roots, and module isolation; `stage13_strict_mode.rs` covers strict directives, early errors, strict `this`/assignment/`delete`, class/module strictness, eval strictness, and parser context validation; `stage14_builtins.rs` covers extended Math, generic array-like Array methods, TypedArray methods, Error `cause`, valueOf, and Date UTC helpers; `stage14_gc_retention.rs` covers native fn/symbol soak reclamation, realm teardown/reuse, incremental-sweep allocation safety, and promise reaction barriers; `stage15_regexp_advanced.rs` covers lookbehind, backreferences, named groups, `d` indices, `u`/`v` behavior, flag properties, String regex integration, ReDoS step limits, and stress GC; `stage17_modules_advanced.rs` covers live bindings, re-exports/`export *`, immutable namespaces, cycles/TDZ, top-level await, dynamic imports, source overrides, and stress GC; `stage18_proxy_clone.rs` covers Proxy invariants and structuredClone) |
+| `crates/js_vm/tests/` | Integration tests: `integration.rs` + `stage1.rs` … `stage20_*.rs` (146 tests; `stage12_global_environment.rs` covers globalThis unification, ReferenceError/typeof, script lexical TDZ/const, redeclaration, GC roots, and module isolation; `stage13_strict_mode.rs` covers strict directives, early errors, strict `this`/assignment/`delete`, class/module strictness, eval strictness, and parser context validation; `stage14_builtins.rs` covers extended Math, generic array-like Array methods, TypedArray methods, Error `cause`, valueOf, and Date UTC helpers; `stage14_gc_retention.rs` covers native fn/symbol soak reclamation, realm teardown/reuse, incremental-sweep allocation safety, and promise reaction barriers; `stage15_regexp_advanced.rs` covers lookbehind, backreferences, named groups, `d` indices, `u`/`v` behavior, flag properties, String regex integration, ReDoS step limits, and stress GC; `stage15_promise_semantics.rs` covers thenable resolution, `finally`, combinators, rejection tracking, and stress GC; `stage16_fuzz_smoke.rs` is the deterministic xorshift fuzz smoke test; `stage17_modules_advanced.rs` covers live bindings, re-exports/`export *`, immutable namespaces, cycles/TDZ, top-level await, dynamic imports, source overrides, and stress GC; `stage18_proxy_clone.rs` covers Proxy invariants and structuredClone) |
 | `crates/js_vm/tests/stage19_host_api.rs` | Host API coverage: indexed/numeric/symbol host properties, ownKeys/descriptors/enumeration (Object.*, JSON, for-in, spread, assign), define/delete/has/extensibility, accessors, callable/constructable host objects (`typeof`, call/new, `instanceof`, `Function.prototype.{call,apply,bind,toString}`), stateful `HostFunction` GC tracing, per-realm microtask isolation and realm teardown, unhandled-rejection/task-scheduler hooks, and stress GC. |
+| `crates/js_vm/tests/stage20_limits.rs` | Resource-limit coverage: fuel interrupts in long built-ins, checkpoint survival under stress GC, unlimited fuel still polling interrupt hooks, RegExp fuel/step limits, microtask drain fuel reset, generator/async resume call-depth limits, heap byte/object prechecks with GC recovery, 512 MiB single-allocation guards, and parser/JSON/clone depth errors. |
+| `crates/js_vm/examples/bench.rs` | In-process benchmark example (`quick` and full modes). |
 | `crates/js_vm/examples/browser_dom.rs` | Reference embedder: DOM-like `HostObject`s with `own_keys`/descriptors, prototypes, `instanceof`, events, promises, a stateful traced `HostFunction`, and GC tracing. |
 | `crates/js_cli/src/main.rs` | Standalone CLI/REPL, `CliHostHooks` file module loader, execution flags. |
 | `crates/js_ffi/src/lib.rs` | C ABI (`rlib`/`staticlib`/`cdylib`) + inline ABI tests; sole `unsafe` site. |
 | `include/js_engine.h` | Public C header (`js_runtime_t`, ABI/version macros, `JS_ERR_*` codes, threading/ownership docs). |
 | `crates/js_ffi/tests/c_smoke.c` | C header syntax-check consumer compiled with `cc -fsyntax-only` in CI. |
 | `crates/js_test262/src/` | Test262-compatible runner library (`lib.rs`: frontmatter parser, built-in assertion prelude, `$262`/`$DONE`, harness resolution) and CLI (`main.rs`). |
-| `crates/js_test262/tests/` | `compliance_suite.rs` + `cases/` curated suite (90 `.js` files under `built-ins/` and `language/`). |
-| `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, milestone/wave progress. |
-| `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates, Nix devshell/package, direnv (`use flake`). |
+| `crates/js_test262/tests/` | `compliance_suite.rs`, `cli_exit_codes.rs`, + `cases/` curated suite (97 `.js` files total; 7 `_FIXTURE.js` helpers are excluded, leaving 90 collected cases under `built-ins/` and `language/`). |
+| `docs/architecture.md` | Japanese design specification: `JsValue` layout, heap/GC, VM, embedder/C ABI, resource limits, milestone/wave progress. |
+| `.github/workflows/ci.yml`, `flake.nix`, `.envrc` | CI gates (multi-OS test matrix + release-check + Nix), Nix devshell/package, direnv (`use flake`). |
 
 ## Development Commands
 
@@ -102,12 +106,21 @@ nix develop
 # Full CI-parity checks
 cargo test --workspace --all-targets
 cargo run -p js_vm --example browser_dom
+cargo run -p js_test262 -- crates/js_test262/tests/cases
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check   # enforced in CI
+
+# Release parity / benchmarks
+cargo test --release --workspace --all-targets
+cargo run --release -p js_vm --example bench quick
+cargo build --release -p js_cli
 
 # Targeted tests
 cargo test -p js_vm --test integration
 cargo test -p js_vm --test stage10_weakref_clone
+cargo test -p js_vm --test stage16_fuzz_smoke
+cargo test -p js_vm --test stage20_limits
 cargo test -p js_test262 --test compliance_suite
 cargo test -p js_ffi
 
@@ -124,13 +137,13 @@ nix build
 nix flake check
 ./result/bin/js_cli -e 'console.log("hi")'
 
-# Test262 runner (exits 1 on failures/crashes/timeouts; 2 on usage errors)
+# Test262 runner (exits 0 on pass/skip/--help; 1 on failures/crashes/timeouts/nonexistent path/JSON write failure; 2 on usage errors)
 cargo run -p js_test262 -- crates/js_test262/tests/cases
 cargo run -p js_test262 -- /path/to/test262/test --limit 500 --skip-feature BigInt --json report.json
 ```
 
 CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`, `--gc-stats` (stderr), `--max-fuel <n>`, `-h/--help`; errors exit 1, bad args exit 2.
-`js_test262` flags: `--filter <pattern>`, `--skip-feature <name>` (repeatable), `--limit <n>`, `--max-fuel <n>` (default `2000000`), `--harness-dir <path>`, `--json <path>`, `-h/--help`; exits 1 when failed+crashed+timed_out > 0, 2 on usage errors.
+`js_test262` flags: `--filter <pattern>`, `--skip-feature <name>` (repeatable), `--limit <n>`, `--max-fuel <n>` (default `2000000`), `--harness-dir <path>`, `--json <path>`, `-h/--help`; exits 0 on pass/skip-only/zero/`--help`, 1 when failed+crashed+timed_out > 0 or the target path does not exist or the JSON report cannot be written, 2 on usage errors.
 
 ## Code Conventions & Common Patterns
 
@@ -172,11 +185,16 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 | File | Role |
 |---|---|
 | `Cargo.toml`, `Cargo.lock` | Workspace members, edition 2021, version 0.1.0, license; zero external crates. |
-| `README.md` | Japanese overview, workspace table, embedding example, commands, ECMAScript feature matrix. |
+| `README.md` | Japanese overview, workspace table, embedding example, commands, ECMAScript feature matrix, and known limitations. |
+| `CHANGELOG.md` | Release notes, Unreleased changes, and known limitations. |
+| `SECURITY.md` | Security model, threat boundaries, resource-limit caveats, and vulnerability reporting. |
+| `CONTRIBUTING.md` | Contributor constraints, checks, Test262 case conventions, and benchmark guidance. |
+| `AGENTS.md` | This repository guide for coding agents. |
 | `LICENSE-MIT`, `LICENSE-APACHE` | MIT OR Apache-2.0 dual-license files. |
-| `docs/architecture.md` | Japanese normative design spec (NaN boxing, heap/GC, VM, embedder/C ABI, milestones/waves). |
+| `docs/architecture.md` | Japanese normative design spec (NaN boxing, heap/GC, VM, embedder/C ABI, resource limits, milestones/waves). |
+| `include/js_engine.h` | Public C header: opaque handle, version/ABI macros, `JS_ERR_*` codes, ownership/threading contract. |
 | `flake.nix`, `flake.lock`, `.envrc` | Nix devshell (`rustc`, `cargo`, `rustfmt`, `clippy`, `rust-analyzer`, rust-src), package (`js_cli`), direnv. |
-| `.github/workflows/ci.yml` | CI: `cargo fmt --all -- --check`, workspace tests, `browser_dom` example, clippy `-D warnings`, `nix flake check`, `nix build`. |
+| `.github/workflows/ci.yml` | CI: multi-OS (`ubuntu-latest`, `macos-latest`) fmt, C header syntax check, workspace tests, `browser_dom`, curated Test262 CLI, clippy; release-check job (`cargo test --release --workspace --all-targets`, `bench quick`, release `js_cli`); Nix flake check/build. |
 | `crates/js_common/src/atom.rs` | `AtomId` constants, `WellKnownAtoms`, `AtomTable` interning. |
 | `crates/js_syntax/src/lexer.rs` | Lexer: ASI newline tracking, regex/division state, template brace stack, private-name mangling. |
 | `crates/js_syntax/src/parser.rs` | Recursive-descent parser (ES6+/ESM), script/module contexts, directive prologue/strict early-error validation, ASI helpers, arrow backtracking. |
@@ -191,11 +209,16 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 | `crates/js_vm/src/embedder.rs` | `VmError`, `InterruptHandle`, `HostHooks`, `HostObject`, `HostFunction`, `HostPropertyDescriptor`, `RealmData` (including `destroyed`), `MicrotaskJob`, `QueuedMicrotask`, `MicrotaskQueue` (realm-tagged FIFO). |
 | `crates/js_vm/src/builtins/mod.rs` | `install_default_builtins`, `define_method` helpers, `console.log`. |
 | `crates/js_vm/examples/browser_dom.rs` | Reference browser embedding: DOM `HostObject`s with descriptors/ownKeys, events, promises, stateful traced `HostFunction`, GC tracing. |
+| `crates/js_vm/examples/bench.rs` | In-process benchmark example (`quick` subset and full mode). |
+| `crates/js_vm/tests/stage16_fuzz_smoke.rs` | Deterministic fixed-seed xorshift fuzz-smoke test with bounded fuel. |
+| `crates/js_vm/tests/stage20_limits.rs` | Resource-limit integration tests (fuel, heap bytes/objects, depth, RegExp steps, resume depth). |
 | `crates/js_cli/src/main.rs` | CLI/REPL entry point and `CliHostHooks` module loader. |
-| `crates/js_ffi/src/lib.rs` | C ABI boundary and inline ABI tests (only `unsafe`). |
+| `crates/js_ffi/src/lib.rs` | C ABI boundary (17 exports) and inline ABI tests (only `unsafe`). |
+| `crates/js_ffi/tests/c_smoke.c` | C header consumer syntax-checked in CI with `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude`. |
 | `crates/js_test262/src/lib.rs` | Test262 frontmatter parser, assertion prelude, `$262`/`$DONE`, harness resolution, runner/reporting. |
 | `crates/js_test262/src/main.rs` | Test262 CLI. |
-| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (asserts 0 failed/crashed/timed-out, `passed >= 90`). |
+| `crates/js_test262/tests/compliance_suite.rs` | Curated compliance gate (97 `.js` files, 7 `_FIXTURE.js` excluded → 90 collected; asserts 0 failed/crashed/timed-out, `passed >= 90`). |
+| `crates/js_test262/tests/cli_exit_codes.rs` | Test262 CLI exit-code/JSON/help integration tests (8 tests). |
 
 ## Runtime/Tooling Preferences
 
@@ -209,27 +232,31 @@ CLI flags (`js_cli`): `-e/--eval <code>`, `--module`, `--dump-bc`, `--stress-gc`
 
 - **Framework**: standard Rust `#[test]` only; no external test crates.
 - **Locations**:
-  - `crates/js_common/src/{atom.rs,span.rs,string_util.rs}` — inline unit tests (atoms, spans/diagnostics incl. UTF-8 boundary clamping, string encoding).
+  - `crates/js_common/src/{atom.rs,span.rs,string_util.rs}` — inline unit tests (13 tests: atoms, spans/diagnostics incl. UTF-8 boundary clamping, string encoding).
   - `crates/js_syntax/src/{lexer.rs,parser.rs}` — inline unit tests (16 tests: lexer/ASI/templates/regex/private names; parser precedence/ASI/arrows/destructuring/reexports/modules/classes/errors).
   - `crates/js_bytecode/src/{isa.rs,compiler.rs}` — inline unit tests (10 tests: ISA encoding, compiler/upvalues/modules/errors, script lexical redeclaration checks, module `var` locality, disassembler).
-  - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage19_host_api.rs`; `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations; `stage17_modules_advanced.rs` covers live bindings, re-exports/`export *`, immutable namespaces, cycles/TDZ, top-level await, dynamic imports, source overrides, and stress GC; `stage19_host_api.rs` covers the expanded HostObject/HostFunction/HostHooks/per-realm microtask APIs under stress GC.
-  - `crates/js_cli/tests/cli.rs` — CLI integration tests (eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
-  - `crates/js_ffi/src/lib.rs` — inline C ABI tests (ABI version, errors, limits, interrupts, module eval, null/invalid UTF-8 handling); `crates/js_ffi/tests/c_smoke.c` is header-checked via `cc`.
-  - `crates/js_test262/src/lib.rs` — inline tests (frontmatter, runner, `exit_code`, thrown-error formatting).
-  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (90 curated `.js` files) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 90`.
-  - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests.
+  - `crates/js_vm/tests/` — integration tests across `integration.rs` and `stage1.rs` … `stage20_limits.rs` (146 tests; plus 1 inline test in `crates/js_vm/src/vm.rs`, 147 in `js_vm`); `stage3.rs` includes incremental-GC write-barrier tests for property/accessor/lazy-backing/prototype mutations; `stage15_promise_semantics.rs` covers thenables/finally/combinators; `stage16_fuzz_smoke.rs` is the deterministic fuzz smoke test; `stage17_modules_advanced.rs` covers live bindings, re-exports/`export *`, immutable namespaces, cycles/TDZ, top-level await, dynamic imports, source overrides, and stress GC; `stage19_host_api.rs` covers the expanded HostObject/HostFunction/HostHooks/per-realm microtask APIs under stress GC; `stage20_limits.rs` covers fuel/heap/depth/RegExp-step/resume limits.
+  - `crates/js_cli/tests/cli.rs` — CLI integration tests (14 tests: eval, errors, exit codes, dump-bc, gc-stats, modules, REPL).
+  - `crates/js_ffi/src/lib.rs` — inline C ABI tests (10 tests: ABI version, errors, limits, interrupts, module eval, null/invalid UTF-8 handling); `crates/js_ffi/tests/c_smoke.c` is header-checked via `cc` in CI.
+  - `crates/js_test262/src/lib.rs` — inline tests (5 tests: frontmatter, runner, `exit_code`, thrown-error formatting).
+  - `crates/js_test262/tests/compliance_suite.rs` — runs `tests/cases/` (90 collected cases from 97 `.js` files; 7 `_FIXTURE.js` helpers excluded) and asserts `failed == 0`, `crashed == 0`, `timed_out == 0`, `passed >= 90`.
+  - `crates/js_test262/tests/cli_exit_codes.rs` — CLI exit-code/JSON/help integration tests (8 tests).
   - `crates/js_vm/examples/browser_dom.rs` — executed in CI as an end-to-end embedder smoke test.
+  - Total workspace `#[test]` count: 224 (`js_common` 13, `js_syntax` 16, `js_bytecode` 10, `js_vm` 147, `js_cli` 14, `js_ffi` 10, `js_test262` 14).
 - **Test conventions**:
   - Build a runtime with `Runtime::new(Box::new(BufferHostHooks::default()))`; get `rt.default_realm()`; call `rt.eval_script(realm, src, false)`; drain that realm's microtasks with `rt.drain_microtasks(realm)`; assert on `rt.format_value(val)`. For multi-realm tests, create realms with `rt.create_realm()` and drain each realm explicitly.
   - For GC-sensitive changes, run both normal and stress-GC modes (`rt.set_stress_gc(true)` / `--stress-gc`); many stage tests do this.
   - Test262 cases: frontmatter `/*--- ... ---*/` supports `description`, `flags` (`async`, `module`, `onlyStrict`, `raw`), `features`, `includes`, `negative` (`phase`: `parse`/`resolution`/`runtime`). Files ending `_FIXTURE.js` are excluded from collection. If no `harness/` directory exists, the runner injects `BUILTIN_PRELUDE` (`Test262Error`, `assert`, `assert.sameValue`, `assert.notSameValue`, `assert.throws`); tests declaring `includes` without a harness are skipped. `$262` (`gc`, `createRealm`, `global`) and `$DONE` are provided; default per-test fuel is 2,000,000.
-  - `js_test262` CLI exits 1 when `failed + crashed + timed_out > 0` (0 for pass/skip-only/zero tests), 2 on usage errors; still parse the printed report or `--json` output for details.
+  - `js_test262` CLI exits 0 for pass/skip-only/zero/`--help`, 1 when `failed + crashed + timed_out > 0` or when the target path does not exist or the `--json` report cannot be written, and 2 on usage errors; still parse the printed report or `--json` output for details.
 - **Coverage**: none configured and no thresholds; do not add coverage tooling.
-- **CI / full gate** (`.github/workflows/ci.yml`): `cargo fmt --all -- --check`, `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo clippy --workspace --all-targets -- -D warnings`, `nix flake check`, `nix build`. CI enforces both fmt and clippy.
+- **CI / full gate** (`.github/workflows/ci.yml`): the `cargo-check-and-test` matrix runs on `ubuntu-latest` and `macos-latest` with `cargo fmt --all -- --check`, `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c`, `cargo test --workspace --all-targets`, `cargo run -p js_vm --example browser_dom`, `cargo run -p js_test262 -- crates/js_test262/tests/cases`, and `cargo clippy --workspace --all-targets -- -D warnings`. The `release-check` job runs `cargo test --release --workspace --all-targets`, `cargo run --release -p js_vm --example bench quick`, and `cargo build --release -p js_cli`. `nix-flake-check` runs `nix flake check` and `nix build`. CI enforces both fmt and clippy.
 - **Recommended full check before finishing**:
   ```sh
   cargo fmt --all -- --check && \
+  cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c && \
   cargo test --workspace --all-targets && \
   cargo run -p js_vm --example browser_dom && \
+  cargo run -p js_test262 -- crates/js_test262/tests/cases && \
   cargo clippy --workspace --all-targets -- -D warnings
   ```
+  For release parity: `cargo test --release --workspace --all-targets && cargo run --release -p js_vm --example bench quick && cargo build --release -p js_cli`.

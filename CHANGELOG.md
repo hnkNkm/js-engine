@@ -40,11 +40,29 @@ All notable changes to this project are documented in this file. The format is b
   `Runtime::schedule_task`/`cancel_task` (whose callbacks are GC-traced while
   pending) and host-driven JS `setTimeout`/`clearTimeout` globals (the delay
   argument is advisory; no internal event loop or timer thread is created).
+- **Resource limits and runtime hardening**: `tick_work`/`work_step`/
+  `alloc_work_step` checkpoints in built-in loops (every 1024 iterations;
+  allocation steps also run `gc_safepoint`); RegExp `StepLimiter` polling every
+  4096 steps with `MAX_PIKE_STEPS = 50_000_000` and
+  `MAX_BACKTRACK_STEPS = 500_000` mapped to catchable `RangeError`;
+  `max_fuel == 0` still polls the interrupt flag and
+  `HostHooks::check_interrupt`; `drain_microtasks` resets fuel once per
+  top-level drain; generator/async resume enforces `max_call_stack_depth`;
+  parser/compiler/JSON/`structuredClone` nesting caps of 128/70/128/128;
+  `ensure_heap_bytes` with a GC retry before `OutOfMemory`; fallible buffer
+  allocation, checked length caps, and a 512 MiB single-allocation cap;
+  `approx_heap_bytes` includes BigInt limbs, property-slot values, buffers,
+  arrays, strings, protos, and shapes (Map/Set payloads are not separately
+  counted). `Interrupted` and `OutOfMemory` remain uncatchable. Covered by
+  `stage20_limits.rs`.
 - **Tests and examples**: `stage19_host_api.rs` covers host enumeration,
   descriptors, define/delete/has/extensibility, accessors, callable and
   constructable host objects, `HostFunction` GC tracing, per-realm microtask
-  isolation, unhandled-rejection/task hooks, and stress GC. `browser_dom.rs`
-  demonstrates `own_keys`/descriptors and a stateful traced `HostFunction`.
+  isolation, unhandled-rejection/task hooks, and stress GC.
+  `stage20_limits.rs` covers fuel/work checkpoints, RegExp step limits,
+  microtask drain reset, generator/async resume depth, heap prechecks, huge
+  allocations, and parser/JSON/clone depth caps. `browser_dom.rs` demonstrates
+  `own_keys`/descriptors and a stateful traced `HostFunction`.
 
 ### Changed
 
@@ -55,6 +73,10 @@ All notable changes to this project are documented in this file. The format is b
   remains the job payload inside `QueuedMicrotask`.
 - `js_runtime_has_pending_microtasks` reports pending jobs for the default
   realm to match `js_runtime_drain_microtasks`.
+- Built-in loops and the RegExp engines now poll fuel/interrupts through work
+  checkpoints instead of running unthrottled; allocations enforce the
+  single-allocation cap and approximate byte budget. `max_fuel == 0` disables
+  only fuel accounting, not interrupt polling.
 
 ## [0.1.0] - 2027-01-02
 
@@ -88,9 +110,17 @@ lightweight custom browser. The workspace contains `js_common`, `js_syntax`, `js
   `JSON`, URI helpers, `Error` hierarchy (including `AggregateError` and `cause`),
   `Promise` combinators, `Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `Proxy`/`Reflect`,
   `ArrayBuffer`, all 11 `TypedArray` kinds, `DataView`, and `structuredClone`.
-- **Regular expressions**: scratch Thompson NFA / PikeVM engine with linear worst-case
-  matching (`O(pattern_len * input_len)`), avoiding backtracking ReDoS behavior;
-  `.test`/`.exec` with `.index`/`.input`, `String` match/replace/split integration.
+- **Regular expressions**: scratch Thompson NFA / PikeVM engine for ordinary patterns
+  (`MAX_PIKE_STEPS = 50_000_000`) plus a step-limited backtracker
+  (`MAX_BACKTRACK_STEPS = 500_000`) for backreferences and lookbehind; exceeding
+  either cap throws a catchable `RangeError`. Lookahead/lookbehind, numeric and named
+  backreferences, named groups, `d` indices, `g`/`i`/`m`/`s`/`y`/`d`/`u`/`v` flags,
+  and a limited `\p{...}` subset (General_Category `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`,
+  `ASCII`, `White_Space`, `Script=Latin/Greek/Cyrillic`) are supported. `v` rejects
+  set operations, nested classes, and `\q{...}` with `SyntaxError`.
+  `.test`/`.exec` with `.index`/`.input`/`compile`, and `String`
+  match/matchAll/replace/search/split integration.
+  `RegExp.prototype[Symbol.match/replace/search/split]` is not implemented.
 - **VM and object model**: 32-bit fixed-width bytecode ISA, register-based interpreter,
   12-byte `ObjectRecord`, shared `Shape` transition tree, 4-way polymorphic inline cache,
   exception handler tables, and two-word property instructions.
@@ -116,22 +146,48 @@ lightweight custom browser. The workspace contains `js_common`, `js_syntax`, `js
 
 ### Known limitations
 
-- `ShapeTree` shapes/transitions, compiled bytecode protos, inline-cache feedback, and the
-  interned `AtomTable` are non-GC metadata and grow monotonically. Destroying a realm
-  reclaims objects, native functions, and symbols, but not this metadata; bounding it
-  would require a generation/compaction redesign.
-- Module namespaces are implemented as non-extensible objects with null prototypes and
-  live enumerable non-writable/non-configurable data properties mirrored from binding
-  cells; `export *` names are appended after local exports, so own-key enumeration order
-  is definition order rather than the specification's sorted order. Ambiguous `export *`
-  names are excluded. Assignments to imported bindings are rejected at compile time as
-  `SyntaxError`s. Experimental link-time resolution of cyclic re-exports/stars that are
-  still being instantiated is best-effort.
-- There is no JIT and no `unsafe` in the engine core; hot-path performance relies on the
-  bytecode interpreter, `Shape` caching, and the 4-way PIC.
-- The engine core performs no OS I/O, timers, or thread management. Embedders must inject
-  host behavior through `HostHooks`, drive `drain_microtasks`, and schedule `gc_step`.
-- `Runtime` is single-threaded and not `Send`/`Sync`; only `InterruptHandle` is safe to
-  use from another thread.
-- Passing large or adversarial untrusted input still requires host-side limits and
-  sandboxing as described in [SECURITY.md](SECURITY.md).
+- **RegExp**: ordinary patterns use the PikeVM (`MAX_PIKE_STEPS = 50_000_000`);
+  backreferences/lookbehind use the backtracker (`MAX_BACKTRACK_STEPS = 500_000`);
+  both report a catchable `RangeError` on overflow. `\p{...}` supports only the subset
+  above. `v` supports `u`-equivalent matching and the `unicodeSets` property but rejects
+  set operations (`--`/`&&`), nested character classes, and `\q{...}` with
+  `SyntaxError`. `RegExp.prototype[Symbol.match/replace/search/split]` is not
+  implemented; `String.prototype` methods handle built-in RegExp objects directly.
+- **Proxy**: `for...in` and object spread (`CopyProps`) are VM-opcode paths and do not
+  consult Proxy traps. Host objects cannot be Proxy targets.
+- **structuredClone**: `transfer` moves ArrayBuffers only. Functions, symbols,
+  WeakMap/WeakSet/WeakRef, Promise, Generator, Proxy, HtmlDda, and host objects are
+  rejected with `TypeError`; Map/Set/Date/RegExp/TypedArray/DataView/Error and cyclic
+  graphs are cloned.
+- **Module namespaces**: non-extensible with null prototype and live enumerable
+  non-writable/non-configurable data properties mirrored from binding cells.
+  `export *` names are appended after local exports, so own-key enumeration order is
+  definition order rather than the specification's sorted order; ambiguous names are
+  excluded and the `writable: true` descriptor attribute is not reproduced. Assignments
+  to imported bindings are rejected at compile time as `SyntaxError`s. Link-time
+  resolution of cyclic re-exports/stars still being instantiated is best-effort.
+- **HostObject**: no dedicated `Object.freeze`/`Object.seal` hooks (only
+  `is_extensible`/`prevent_extensions`); host objects cannot be Proxy targets and are
+  rejected by `structuredClone`. `HostObject::trace`/`HostFunction::with_trace` must
+  mark every stored JS reference.
+- **Resource limits**: `max_heap_bytes` is an approximate estimate from fixed per-slot
+  constants plus buffers, arrays, strings, BigInt limbs, property-slot values, protos,
+  and shapes; Map/Set payloads are not separately counted. Built-in work checkpoints
+  run every 1024 iterations and RegExp polls every 4096 steps; host callbacks and
+  source compilation are outside fuel accounting. Single allocations are capped at
+  512 MiB; parser/compiler/JSON/clone nesting caps are 128/70/128/128;
+  `max_call_stack_depth` applies to calls, module entry, and generator/async resume
+  (`RangeError`); fuel exhaustion and heap-limit failures are uncatchable
+  `Interrupted`/`OutOfMemory`.
+- **Non-GC metadata**: `ShapeTree` shapes/transitions, compiled bytecode protos,
+  inline-cache feedback, and the interned `AtomTable` grow monotonically. Destroying a
+  realm reclaims objects, native functions, and symbols, but not this metadata;
+  bounding it would require a generation/compaction redesign.
+- **Runtime model**: there is no JIT and no `unsafe` in the engine core; hot-path
+  performance relies on the bytecode interpreter, `Shape` caching, and the 4-way PIC.
+  `Runtime` is single-threaded and not `Send`/`Sync`; only `InterruptHandle` is safe to
+  use from another thread. The engine core performs no OS I/O, timers, event loop, or
+  thread management; embedders inject host behavior through `HostHooks`, drive
+  per-realm `drain_microtasks`, and schedule `gc_step`.
+- **Untrusted input**: still requires host-side limits and sandboxing as described in
+  [SECURITY.md](SECURITY.md).

@@ -48,6 +48,11 @@ cargo run -p js_test262 -- crates/js_test262/tests/cases
 cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
 ```
 
+`include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
+threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
+The workspace currently has 224 `#[test]` tests, and the curated Test262 suite collects
+90 cases from 97 `.js` files (7 `_FIXTURE.js` helpers are excluded).
+
 Quality helpers:
 
 ```sh
@@ -80,8 +85,9 @@ or `.direnv/`.
   (`rt.set_stress_gc(true)` or CLI `--stress-gc`), and check that native functions,
   symbols, realms, and weak collections behave correctly under incremental steps.
 - Add regression tests for bug fixes and edge cases. Place VM integration tests in
-  `crates/js_vm/tests/` using the `stageN_*.rs` naming convention. Keep tests deterministic,
-  fast, and isolated; do not rely on wall-clock timing or shared state.
+  `crates/js_vm/tests/` using the `stageN_*.rs` naming convention (for example
+  `stage20_limits.rs` covers fuel, heap, depth, and RegExp step limits). Keep tests
+  deterministic, fast, and isolated; do not rely on wall-clock timing or shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
   If you extend its token pools or curated cases, keep it deterministic and fast (it runs
   under `cargo test --workspace --all-targets`), and avoid inputs that can overflow the
@@ -94,6 +100,8 @@ or `.direnv/`.
   `assert.notSameValue`, `assert.throws`) and `$262`/`$DONE`. Use `--filter`,
   `--skip-feature`, and `--limit` for focused runs. Update the `compliance_suite.rs`
   pass-count floor only when adding cases, never to hide a regression.
+  `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
+  and `--help` behaviour.
 
 ## Benchmarks
 
@@ -120,8 +128,9 @@ release mode.
   exploit report.
 - Documentation updates: keep `README.md`, `AGENTS.md`, and `docs/architecture.md`
   consistent when you change syntax, built-ins, limits, the C ABI, or GC behavior. Update
-  `CHANGELOG.md` for user-facing changes; avoid changelog entries for pure internal
-  cleanup.
+  `CHANGELOG.md` for user-facing changes and keep its known-limitations list (and
+  `SECURITY.md`'s embedding guidance) in sync with actual gaps; avoid changelog entries
+  for pure internal cleanup.
 
 ## Licensing
 

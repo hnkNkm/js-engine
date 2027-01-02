@@ -36,8 +36,12 @@
 js-engine/
 ├── Cargo.toml                 # 外部依存ゼロ Workspace root
 ├── flake.nix                  # 再現可能な Nix Flake 開発・ビルド環境
+├── README.md / AGENTS.md      # 概要・機能マトリクス / 開発ガイド
+├── CHANGELOG.md / SECURITY.md / CONTRIBUTING.md
 ├── docs/
 │   └── architecture.md        # 本設計仕様書
+├── include/
+│   └── js_engine.h            # C ABI 公開ヘッダ (17関数)
 └── crates/
     ├── js_common/             # Span, SourceFile, AtomTable, Latin-1/UTF-16変換
     ├── js_syntax/             # Lexer (ASI/RegExp対応), Flat Arena AST, Parser (ES6+/ESM)
@@ -54,8 +58,10 @@ js-engine/
     ├── js_ffi/                # 他言語製ブラウザ向け C ABI (`extern "C"`) ラッパー
     ├── js_cli/                # 最初のホスト (REPL, ファイル実行, --module, --dump-bc,
     │                          #              --stress-gc, --gc-stats, --max-fuel)
-    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (90ケース)
+    └── js_test262/            # Test262互換テストランナー & 同梱準拠テストスイート (97 `.js` / 7 `_FIXTURE.js` 除外で90 collected)
 ```
+
+補足: 現在のワークスペースは7クレート（`js_common` / `js_syntax` / `js_bytecode` / `js_vm` / `js_ffi` / `js_cli` / `js_test262`）。テストは `crates/js_vm/tests/`（`integration.rs` + `stage1`〜`stage20`）、`crates/js_vm/examples/bench.rs`、`crates/js_vm/tests/stage16_fuzz_smoke.rs`、`crates/js_test262/tests/cli_exit_codes.rs` を参照。関連ドキュメントは [README.md](../README.md), [AGENTS.md](../AGENTS.md), [CHANGELOG.md](../CHANGELOG.md), [SECURITY.md](../SECURITY.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [include/js_engine.h](../include/js_engine.h)。
 
 ---
 
@@ -148,9 +154,14 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - Lua方式の **Open / Closed Upvalue** クロージャ、`SuspendedAsyncFrame` による `async / await`。
 - レキシカルに隔離された **ES Modules** (`compile_module` + cell ベース live binding (`NewCell` / `GetCell` / `SetCell` / `InitCell`) + `ImportModule` / `ImportBinding` / `ExportBinding` / `RegisterReExport` / `RegisterStarExport` / `FinalizeModule` + `module_cache` / `module_records` による循環参照対応)。名前付き再エクスポート・`export *` / `export * as`・不変 namespace (`Symbol.toStringTag = "Module"`・非拡張・データプロパティを cell から同期) を実装し、top-level `await` は `SuspendedAsyncFrame` と `MicrotaskQueue` で中断・再開する。module 評価 Promise は namespace で解決され、静的 importer は未完了の非同期依存を待機し、動的 `import()` は評価 Promise に連鎖する。循環参照では実行中スタック上の module を待機せず、未初期化 lexical export の読み出しは TDZ `ReferenceError` を返す。
 - **正規表現エンジン** (`crates/js_vm/src/regexp.rs`): 通常パターンは AST からの前方ワンパスコンパイル + 入力位置ごとの定数世代重複排除 + 非アンカー検索の開始位置同時シードにより `O(pattern_len * input_len)` 最悪計算量を実現し、ReDoS を回避。後方参照 (`\1`…, `\k<name>`) と後読み (`(?<=...)`/`(?<!...)`) を含むパターンはステップ上限付きバックトラッカで実行し、上限超過時は `RangeError` を返す。
+- **RegExp の制限**: `MAX_PIKE_STEPS = 50_000_000`、`MAX_BACKTRACK_STEPS = 500_000` で、いずれも超過時は catch 可能な `RangeError`（"RegExp execution step limit exceeded"）を返す。`\p{...}`/`\P{...}` は限定サブセット（General_Category の `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`、`ASCII`、`White_Space`、`Script=Latin/Greek/Cyrillic`）のみ。`v` は `u` 相当の基本動作と `unicodeSets` プロパティのみで、集合演算 (`--`/`&&`)、ネストクラス、`\q{...}` は `SyntaxError`。`RegExp.prototype[Symbol.match/replace/search/split]` は未実装で、`String.prototype.{match,matchAll,replace,replaceAll,search,split}` が組み込み RegExp を直接処理する。`index`/`indices`/`lastIndex` は UTF-16 コード単位へ変換する。
 
-### 6.3 Fuel ベースの中断制御（ブラウザフリーズ防止）
-後方ジャンプ（ループ先頭）および関数呼び出し時に `fuel: u64` をデクリメントし、`fuel` 枯渇または `InterruptHandle` (`AtomicBool`) 検知で `VmError::Interrupted` を安全に返却。
+### 6.3 リソース制限（Fuel / Work Checkpoint / 深さ / ヒープ）
+- **Fuel**: `DEFAULT_MAX_FUEL = 10_000_000`。`tick_fuel` が関数呼び出し/コンストラクト/後方ジャンプで `fuel: u64` を消費する。`max_fuel == 0` で fuel は無制限だが、`InterruptHandle` (`AtomicBool`) と `HostHooks::check_interrupt` は引き続きポーリングされる（`tick_fuel` 内の `check_interrupt` は 1024 回ごと、`tick_work` は直接呼び出し）。fuel はフレームスタックが空のトップレベル `execute_chunk`/`execute_module_chunk` と、トップレベルの `drain_microtasks` 1 回につき 1 回リセットされる。
+- **Work checkpoint**: `tick_work` は `work_step`/`alloc_work_step` 経由で 1024 反復ごとに呼ばれ、Array/String/TypedArray/Map/Set/Promise/WeakMap/WeakSet/JSON/clone などの組み込みループで中断と fuel を確認する。`alloc_work_step` は同じタイミングで `gc_safepoint` も実行する。RegExp は `StepLimiter` が 4096 ステップごとに `tick_work` をポーリングする。`VmError::Interrupted` は catch 不能。
+- **呼び出し深さ**: `DEFAULT_MAX_CALL_STACK_DEPTH = 1024`。通常呼び出しに加え `execute_chunk`、module エントリ、generator/async 再開でも `max_call_stack_depth` を確認し、超過は catch 可能な `RangeError`。
+- **パーサ/コンパイラ/JSON/clone 深さ**: パーサ 128（超過は `SyntaxError`）、コンパイラ 70（コンパイルエラー）、`JSON.parse` 128（`SyntaxError`）、`JSON.stringify` 128（`RangeError`）、`structuredClone` 128（`RangeError`）。
+- **ヒープ上限と単一割り当て**: `max_heap_objects` は全 Arena の live allocation 数、`max_heap_bytes` は近似値 `approx_heap_bytes` で判定する（`gc_safepoint` と `ensure_heap_bytes` が GC を 1 回試行した後に catch 不能な `OutOfMemory` を返す）。`approx_heap_bytes` は objects×64 / prop_slots×96（+ values の `JsValue` 分）/ accessors×32 / exotics×64 / functions×80 / upvalues×24 / bigints×48+limbs / host_objects×64 / async_frames×256 / native_fns×size / symbols×24、buffers 実長、arrays (`len×8+32`)、strings (`len_utf16×2+24`)、protos×128、shapes×64 を加算する。Map/Set の payload は別途計上しない。単一割り当ては `MAX_SINGLE_ALLOC_BYTES = 512 * 1024 * 1024` で制限し、配列/バッファ/文字列/JSON/clone/typed array/Promise combinator で事前チェックする。BigInt は `MAX_BIGINT_BITS = 1_000_000` と文字列/パース/累乗の追加上限を持つ。
 
 ---
 
@@ -160,7 +171,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - `Runtime::gc_step(work_budget)` により `Idle` → `Marking(Tracer)` → `Sweeping(SweepState)` → `Idle` を分割実行可能。マーキングは gray stack のノード数、スイープはアリーナごとのスロットカーソルで `work_budget` を消費し、スイープもインクリメンタルに進捗する。
 - `incremental_active` 中のヒープ書き込み（`Object` / `PIC` / `Array` / `Map` / `Set` / `Upvalue` / `Promise` の状態・reaction / microtask queue / native fn backing / symbol プロパティキー等）で `Heap::write_barrier` が `barrier_buffer` へ記録し、次ステップおよびルート再走査時に回収漏れを防止。
 - スイープ中に JS 実行や埋め込み側から新規確保されたスロットは、未処理のアリーナではスイープモードにより Black 扱い（現在サイクルで回収しない）となり、処理済みアリーナでは White のまま次サイクルへ送られる。これにより `gc_step` 間の割り当てや変更があっても到達可能オブジェクトを誤って回収しない。
-- 閾値自動起動 (`gc_threshold`)、`max_heap_objects` による `OutOfMemory` ガード、`--stress-gc` モードを完備。
+- 閾値自動起動 (`gc_threshold`)、`max_heap_objects` / 近似 `max_heap_bytes` による `OutOfMemory` ガード、`--stress-gc` モードを完備。バイト上限は safepoint と大きな確保前の `ensure_heap_bytes` で確認し、単一確保は 512 MiB 上限（詳細は §6.3）。
 - 残存制約: `ShapeTree`（形状・遷移）、`Heap::protos` / `Heap::feedback`（コンパイル済み bytecode proto と IC）、`Runtime::atoms` (`AtomTable`) は非 GC メタデータであり単調増加する。これらの ID はバイトコード・関数・shape・値に generation 無しで埋め込まれているため、回収には ID 生成・コンパクションを含む広範な再設計が必要である。Realm 破棄でオブジェクト・native 関数・symbol は回収されるが、これらメタデータは解放されない。
 
 ### 7.2 Native 関数・Symbol・Realm の GC ルート
@@ -173,7 +184,7 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 - マイクロタスクジョブは `QueuedMicrotask { realm, job }` として発生元 `RealmId` を保持し、`Runtime::drain_microtasks(realm)` はその Realm のジョブだけを FIFO で実行して他 Realm のジョブを残す。Promise reaction は `PromiseRecord.realm`、async 再開は `SuspendedAsyncFrame.realm`、`queueMicrotask` は呼び出し元 Realm を使用する。`Runtime::destroy_realm` は破棄 Realm の待機ジョブを削除し、予約済みホストタスクは `HostHooks::cancel_task` でキャンセルして `scheduled_tasks` から除去する。`Runtime::schedule_task` のコールバックは `scheduled_tasks` に保持され GC ルートとしてトレースされる。
 - Host プロパティの getter/setter 呼び出し・`call`/`construct`・`own_keys` 等のホストコールバック実行前には `HostObject::trace` の結果を一時ルートへスナップショットし、`RefMut` ボロー中に再入 GC が発生しても `RefCell` の `try_borrow` 失敗でホスト保持値が回収されないようにする。新たに symbol キーや JS 値をホストへ保存する変更には write barrier を適用する。
 
-### 7.3 ブラウザ DOM 循環参照の回収 (`HostTrace`)
+### 7.3 ブラウザ DOM 循環参照の回収 (`HostObject::trace`)
 `HostObject` トレイトの `fn trace(&self, tracer: &mut dyn TraceSink)` により、`DOM Element -> JS Closure -> Outer Scope -> DOM Element` の言語境界をまたぐ循環参照も確実に回収する。
 
 ---
@@ -183,12 +194,12 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
 ### 8.1 Embedder 境界 (`js_vm::embedder` / `js_ffi`)
 - **`Runtime` / `Realm`**: スレッド単位のランタイムと独立したグローバル/プロトタイプ/モジュールキャッシュ空間。`create_realm()` / `destroy_realm(realm)` / `is_realm_alive(realm)` を提供し、破棄済み Realm のスロットは再利用される（`RealmId` インデックスは詰めない）。破棄後は `get_global` が `undefined`、`eval_script` / `eval_module` / `drain_microtasks` がエラーを返す。
 - **`HostHooks`**: `console_log`, `now_millis`, `load_module`, `resolve_module`, `check_interrupt`, `as_any_mut`, `on_unhandled_rejection(realm, promise, reason, handled)`, `schedule_task(realm, callback) -> Result<u64, VmError>`, `cancel_task(realm, id) -> bool` を注入可能（新規フックはデフォルト実装付き）。`on_unhandled_rejection` は既存の JS 拒否トラッカーと併用して呼ばれる。`Runtime::schedule_task`/`cancel_task` はコールバックを GC トレースし、JS の `setTimeout(callback, delay)`/`clearTimeout(id)` はホストスケジューラへ委譲する（エンジンは delay を解釈せず、内部イベントループ/スレッドを持たない）。
-- **`HostObject` / `HostFunction` / `HostTrace`**: 外部オブジェクト連携と GC トレース。`HostObject` は `get_prop_key`/`set_prop_key` (symbol 対応)、`own_keys`、`HostPropertyDescriptor` を用いた `get_own_property_descriptor`/`define_own_property`、`delete_own_property`、`has_property`、`is_extensible`/`prevent_extensions`、`is_callable`/`call`、`is_constructor`/`construct` をデフォルト実装付きで提供する。ホスト列挙は `Object.keys`/`values`/`entries`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`getOwnPropertyDescriptor(s)`/`assign`/`JSON.stringify`/`for...in`/スプレッドへ反映され、`\0` 内部アトムは隠蔽される。`HostFunction` は `FnMut` コールバックと任意の trace/constructor フックをまとめた呼び出し可能ホストオブジェクトの簡易ラッパー。呼び出し可能ホストは `typeof === "function"`、`Function.prototype` 継承、`call`/`apply`/`bind`、`new`、`Reflect.construct`、`instanceof` に対応する。
+- **`HostObject` / `HostFunction` / `TraceSink`**: 外部オブジェクト連携と GC トレース。`HostObject` は旧 `get_prop`/`set_prop` に加え `get_prop_key`/`set_prop_key` (symbol 対応)、`own_keys`、`HostPropertyDescriptor` を用いた `get_own_property_descriptor`/`define_own_property` (data/accessor・writable/enumerable/configurable)、`delete_own_property`、`has_property`、`is_extensible`/`prevent_extensions`、`prototype`、`is_callable`/`call`、`is_constructor`/`construct`、`trace(&self, &mut dyn TraceSink)` を提供する。`HostFunction` は `FnMut` 状態付きコールバックに `with_trace`/`with_constructor`/`with_constructor_prototype` を組み合わせた呼び出し可能ホストの簡易ラッパー。ホスト列挙は `Object.keys`/`values`/`entries`/`getOwnPropertyNames`/`getOwnPropertySymbols`/`getOwnPropertyDescriptor(s)`/`assign`/`JSON.stringify`/`for...in`/スプレッドへ反映され、`\0` 内部アトムは隠蔽される。呼び出し可能ホストは `typeof === "function"`、`Function.prototype` 継承（`prototype()` 未指定時）、`call`/`apply`/`bind`、`new`、`Reflect.construct`、`instanceof` に対応する。制約: `Object.freeze`/`seal` 用ホストフックはなく、ホストオブジェクトは `Proxy` target にできず、`structuredClone` は拒否する。
 - **`MicrotaskQueue`**: `QueuedMicrotask { realm, job }` として `RealmId` でタグ付けし、`drain_microtasks(realm)` は対象 Realm の FIFO のみを実行する。`has_pending_microtasks()` は全体、`has_pending_microtasks_for(realm)` は Realm 単位。Promise は `PromiseRecord.realm`、async 再開は `SuspendedAsyncFrame.realm`、`queueMicrotask` は呼び出し元 Realm に積む。破棄済み Realm のジョブは別 Realm で実行されず削除される。
-- **`js_ffi` C ABI**: `include/js_engine.h` が公開ヘッダ（opaque `js_runtime_t`/`JsRuntimeHandle`、バージョン/ABI マクロ、`JS_ERR_*` ステータス、所有権・スレッド規約）。エクスポート関数: `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`。全エントリは `catch_unwind` でパニックを `JS_ERR_PANIC` に変換し、`Runtime::format_error` によるエラー詳細を保持する。モジュール評価はインラインソースオーバーライド（デフォルト `StdoutHostHooks`、ローダー未設定）に対応。
+- **`js_ffi` C ABI**: `include/js_engine.h` が公開ヘッダ（opaque `js_runtime_t`/`JsRuntimeHandle`、バージョン/ABI マクロ、`JS_ERR_*` ステータス、所有権・スレッド規約）。エクスポート関数 (17): `js_engine_abi_version`, `js_runtime_new`, `js_runtime_free`, `js_runtime_last_error`, `js_runtime_clear_error`, `js_runtime_eval_int32`, `js_runtime_eval_to_utf8`, `js_runtime_eval_module_utf8`, `js_runtime_drain_microtasks`, `js_runtime_has_pending_microtasks`, `js_runtime_gc_step`, `js_runtime_set_max_heap_objects`, `js_runtime_set_max_heap_bytes`, `js_runtime_set_max_call_stack_depth`, `js_runtime_set_max_fuel`, `js_runtime_interrupt`, `js_runtime_clear_interrupt`。全エントリは `catch_unwind` でパニックを `JS_ERR_PANIC` に変換し、`Runtime::format_error` によるエラー詳細を保持する。モジュール評価はインラインソースオーバーライド（デフォルト `StdoutHostHooks`、ローダー未設定）に対応し、`js_runtime_eval_module_utf8` は評価後にマイクロタスクをドレインしてから namespace をフォーマットする（top-level `await` はそのドレインで進む範囲まで再開され、残りは `js_runtime_drain_microtasks` で消化できる）。`js_ffi` は `rlib`/`staticlib`/`cdylib` をビルドし、`crates/js_ffi/tests/c_smoke.c` を `cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude` で検証する。
 
-### 8.2 全4マイルストーン実装状況
-1. **Milestone 1（完了）**: 6クレート基盤、`JsValue`(NaN-boxing + 6B SSO)、`AstArena`、Lexer/Parser、32bitレジスタBytecode + Disassembler、クロージャ/Upvalue、`Shape` + IC、Tri-color GC + `HostTrace` + `--stress-gc`、`InterruptHandle`、`js_ffi`、`js_cli`。
+### 8.2 マイルストーン・Wave 実装状況
+1. **Milestone 1（完了・当時6クレート基盤）**: `JsValue`(NaN-boxing + 6B SSO)、`AstArena`、Lexer/Parser、32bitレジスタBytecode + Disassembler、クロージャ/Upvalue、`Shape` + IC、Tri-color GC + `HostObject::trace`/`TraceSink` + `--stress-gc`、`InterruptHandle`、`js_ffi`、`js_cli`（現在は7クレート構成）。
 2. **Milestone 2（完了）**: `try/catch/finally`、コンストラクタ、Property Attributes / Accessors、`Object`/`Array`/`String`/`Number`/`Math`/`Error` 組み込み拡充、4-way PIC、閾値自動GCと `OutOfMemory` ガード。
 3. **Milestone 3（完了）**: テンプレートリテラル、`?.`、分割代入、デフォルト/Rest/Spread、`for...of`、`class`/`extends`/`super`/`static`、`Symbol`、スクラッチ `JSON`、`Promise` / `async-await` + `MicrotaskQueue` 実稼働。
 4. **Milestone 4（完了）**: 自前 PikeVM `RegExp` (ReDoS耐性)、レキシカル隔離 ES Modules (`import`/`export`・循環参照・キャッシュ対応)、`Map`/`Set` (SameValueZero)、`ArrayBuffer`/`Uint8Array`/`Int32Array`/`Float64Array`、Write Barrier 付きインクリメンタル GC (`gc_step`)、C ABI 拡張、CLI `--module` / `--gc-stats`。
@@ -236,3 +247,11 @@ AsBx : [ op: 8bit ][ A: 8bit ][ sBx: 16bit (signed) ]
    - namespace は null prototype・非拡張・`Symbol.toStringTag = "Module"` で、export ごとの列挙可能・非書込・非設定データプロパティを cell 更新と同期する (直接 `heap.get_property` からも最新値)。未初期化 lexical export の参照は TDZ `ReferenceError`。ローカル export は依存評価前に部分 finalize して TDZ を維持し、import 解決後に star / re-export を追加して完全 finalize する。
    - module entry proto を async 対応にし、top-level `await` を既存の `SuspendedAsyncFrame` / `MicrotaskQueue` で再開。`eval_module` / `compile_module` の公開シグネチャは維持し、`eval_module` は namespace を同期返却 (再開は `drain_microtasks`)。module 評価 Promise は namespace で resolve され、静的 importer は pending な依存 Promise を待機、循環中スタック上の module は待機せず、動的 `import()` は評価 Promise に連鎖する。async module の reject は cache 参照・importer・dynamic import に伝播する。
    - module 早期エラー (module 常時 strict、script での `import`/`export`/top-level `await`、非 async 関数内 `await`、top-level `new.target`、重複 export 名、import binding への代入、未定義 local export) を検証。`stage17_modules_advanced.rs` と Test262 モジュールケース (live bindings / re-exports / namespace / top-level await / dynamic import / negative) で検証。既知の制約: `export *` を含む namespace の own-key 列挙順は定義順 (local export が先) であり規格のソート順ではない。namespace プロパティは非書込データプロパティとして公開され、descriptor の `writable: true` は再現しない。
+14. **リソース制限とランタイム硬化（完了）**:
+   - builtin ループに 1024 回ごとの work checkpoint (`work_step`/`alloc_work_step`) を追加し、`tick_work` で fuel/中断フラグ/`HostHooks::check_interrupt` を確認。`max_fuel == 0` でも中断ポーリングは継続する。
+   - RegExp に `StepLimiter`（4096 ステップごとのポーリング）と `MAX_PIKE_STEPS`/`MAX_BACKTRACK_STEPS` を導入し、超過を `RangeError` 化。`drain_microtasks` の燃料リセットと generator/async 再開の呼び出し深さチェックを追加。
+   - パーサ 128 / コンパイラ 70 / JSON 128 / clone 128 のネスト上限、`ensure_heap_bytes` と 512 MiB 単一割り当て上限、法外な配列/文字列/BigInt/Promise 結果長のチェックを追加。`approx_heap_bytes` に BigInt limbs・プロパティスロット値・protos/shapes を反映。
+   - `stage20_limits.rs` で検証。ワークスペースのテストは全224件（`#[test]`）、同梱 Test262 は 97 `.js` 中 90 collected（`_FIXTURE.js` 7件除外）、`compliance_suite` は `passed >= 90` を要求する。
+15. **グローバル環境統一とブラウザ埋め込み（完了）**:
+   - グローバルオブジェクトを単一の真実の源とし、`globalThis` を追加。script トップレベル `let`/`const`/`class` は `global_lexicals` に置き、TDZ・const 代入・再宣言を検査。未宣言識別子の読み出しは `ReferenceError`、`typeof` は `GetGlobalOrUndef` で未宣言名を `"undefined"` にする。
+   - `Runtime::new` / `HostObject` / `HostHooks` によるブラウザ埋め込み API（`stage11_browser_embed.rs`）、strict mode（`stage13_strict_mode.rs`）、拡張組み込み（`stage14_builtins.rs`）を検証。

@@ -35,12 +35,27 @@ custom browser. Its security posture is deliberately conservative:
   state. It is not `Send`/`Sync`. Only `InterruptHandle` (and the corresponding
   `js_runtime_interrupt`/`js_runtime_clear_interrupt` C calls) is designed to be touched
   from another thread, and only while the runtime is executing and not being freed.
-- **Bounded execution**: embedders can set a fuel limit with `Runtime::set_max_fuel`
-  (default 10,000,000; `0` disables fuel) and interrupt execution with
-  `InterruptHandle`. Fuel is charged on function calls and backward jumps and surfaces as
-  the uncatchable `VmError::Interrupted`. Heap object/byte limits and maximum call stack
-  depth are also configurable; heap limits surface as uncatchable
-  `VmError::OutOfMemory`, and call-depth overflow throws a `RangeError`.
+- **Bounded execution**: embedders can set fuel with `Runtime::set_max_fuel`
+  (default 10,000,000; `0` disables fuel accounting) and interrupt execution with
+  `InterruptHandle` or `HostHooks::check_interrupt`. Fuel is charged on calls,
+  constructs, and backward jumps (`tick_fuel`); built-in loops also poll every 1024
+  iterations (`work_step`/`alloc_work_step`) and RegExp engines every 4096 steps.
+  With `max_fuel == 0`, fuel is unlimited but the interrupt flag and hook are still
+  polled. Fuel exhaustion and interrupts surface as uncatchable
+  `VmError::Interrupted`. RegExp execution is additionally capped at
+  `MAX_PIKE_STEPS = 50_000_000` (ordinary patterns) and
+  `MAX_BACKTRACK_STEPS = 500_000` (backreferences/lookbehind); exceeding either cap
+  throws a catchable `RangeError`.
+- **Heap and depth limits**: `max_heap_objects` bounds live arena allocations;
+  `max_heap_bytes` bounds `approx_heap_bytes` (fixed per-slot estimates plus buffers,
+  arrays, strings, BigInt limbs, property-slot values, protos, and shapes; Map/Set
+  payloads are not separately counted). Limits are checked at `gc_safepoint` and via
+  `ensure_heap_bytes` before large allocations, with a GC retry before raising
+  uncatchable `VmError::OutOfMemory`; any single allocation above 512 MiB is rejected.
+  `max_call_stack_depth` (default 1024) applies to calls, module entry, and
+  generator/async resume, throwing a catchable `RangeError` on overflow. Parser,
+  compiler, JSON, and `structuredClone` nesting are capped at 128, 70, 128, and 128
+  respectively; BigInt size caps apply (`MAX_BIGINT_BITS = 1_000_000`).
 - **No ambient host authority**: the engine core performs no file, network, timer, or
   thread I/O. Module loading, console output, clocks, and host objects are injected by the
   embedder through `HostHooks` and `HostObject`; the host decides what capabilities
@@ -56,30 +71,51 @@ custom browser. Its security posture is deliberately conservative:
   isolation, identity/eligibility checks, CSP, or capability enforcement. Run untrusted
   content in a separate process or otherwise sandboxed host with OS-level resource limits
   in addition to VM limits.
-- **Some costs are outside VM fuel.** Fuel bounds bytecode execution, not source size,
-  compilation, host callbacks, module loading, or host-side I/O. Limit input/source sizes,
-  module graphs, and host hook costs; combine fuel/interrupts with wall-clock limits and
-  process isolation where needed.
+- **Some costs are outside VM fuel.** Fuel and work checkpoints bound bytecode and many
+  built-in loops, but not source parsing/compilation, module loading, host callbacks,
+  allocation throughput, or host-side I/O. Checkpoints are throttled (every 1024
+  iterations; RegExp every 4096 steps), so a single expensive host callback or huge
+  input still needs host-side wall-clock/process limits.
 - **Non-GC metadata grows monotonically.** Shapes/transitions (`ShapeTree`), compiled
   bytecode protos, inline-cache feedback, and interned atoms (`AtomTable`) are not
   reclaimed by GC. Realm teardown reclaims objects, native functions, and symbols, but not
   this metadata. Long-lived runtimes evaluating ever-changing untrusted source should be
   periodically recycled or process-isolated.
-- **RegExp**: the PikeVM avoids backtracking ReDoS blowups in pattern matching, but large
-  patterns or inputs still consume CPU and memory proportional to pattern × input size.
-  Bound pattern/input sizes at the host boundary.
-- **Microtask and host responsibilities.** Embedders must drain microtasks after
-  evaluation and drive incremental GC. Jobs already queued in the shared microtask queue
-  are not tagged with a realm and are not removed by `destroy_realm`; drain before
-  destroying a realm. `HostObject` callbacks run in-process and must not panic or hold
-  `RefCell` borrows across JS calls.
+- **RegExp**: ordinary patterns use the PikeVM (`MAX_PIKE_STEPS = 50_000_000`) and
+  backreferences/lookbehind use the backtracker (`MAX_BACKTRACK_STEPS = 500_000`), with
+  overflow mapped to catchable `RangeError`; large patterns/inputs still consume CPU and
+  memory up to those caps, so bound sizes at the host boundary. `\p{...}` supports only a
+  limited subset (General_Category `L`/`Lu`/`Ll`/`N`/`Nd`/`Z`, `ASCII`, `White_Space`,
+  `Script=Latin/Greek/Cyrillic`), `v` rejects set operations, nested classes, and
+  `\q{...}`, and `RegExp.prototype[Symbol.match/replace/search/split]` is not implemented
+  (String methods handle built-in RegExp directly).
+- **Proxy, structuredClone, and modules**: `for...in` and object spread do not consult
+  Proxy traps; host objects cannot be Proxy targets. `structuredClone` transfers only
+  ArrayBuffers and rejects functions, symbols, WeakMap/WeakSet/WeakRef, Promise,
+  Generator, Proxy, HtmlDda, and host objects with `TypeError`. Module namespaces expose
+  live non-writable/non-configurable data properties in definition order (not the
+  specification's sorted order) and do not reproduce `writable: true`; cyclic
+  re-export/star resolution during instantiation is best-effort.
+- **HostObject**: there are no dedicated `Object.freeze`/`Object.seal` hooks (only
+  `is_extensible`/`prevent_extensions`), and `HostObject::trace`/`HostFunction::with_trace`
+  must mark every stored JS reference.
+- **Heap accounting is approximate**: `max_heap_bytes` omits Map/Set payloads and other
+  inline storage not listed above; use `max_heap_objects`, process isolation, or OS-level
+  memory limits for hard guarantees.
+- **Microtask and host responsibilities.** Embedders must drain microtasks per realm
+  after evaluation (`Runtime::drain_microtasks(realm)`) and drive incremental GC. Queued
+  jobs are tagged with their originating `RealmId`; destroying a realm drops its pending
+  jobs and calls `HostHooks::cancel_task` for its scheduled host tasks. `HostObject`
+  callbacks run in-process and must not panic or hold `RefCell` borrows across JS calls;
+  `HostObject::trace` must mark every stored value.
 - **C ABI callers** must follow the ownership and threading rules in
   `include/js_engine.h`. Do not free a runtime while another thread may call interrupt
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite; treat conformance gaps as correctness
-  issues, not as sandbox guarantees.
+  ES6+ compatibility and a curated Test262 suite (90 collected cases from 97 `.js` files
+  at this revision); treat conformance gaps as correctness issues, not as sandbox
+  guarantees.
 
 ## Supported versions
 
