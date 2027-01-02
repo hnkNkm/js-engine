@@ -4634,6 +4634,7 @@ impl FnCompiler {
                 let mut catch_eh_range = None;
                 if let Some(cb) = catch_body {
                     let catch_pc = self.code.len();
+                    let catch_saved_reg = self.next_reg;
                     let exc_reg = self.alloc_temp(stmt.span)?;
                     self.exception_handlers.push(ExceptionHandler {
                         try_start,
@@ -4667,10 +4668,12 @@ impl FnCompiler {
                     let catch_try_end = self.code.len() as u32;
                     catch_eh_range = Some((catch_try_start, catch_try_end));
                     catch_end_jump = Some(self.emit_jump(OpCode::Jump, 0));
+                    self.next_reg = catch_saved_reg;
                 }
 
                 if let Some(fb) = finally_body {
                     let rethrow_pc = self.code.len();
+                    let rethrow_saved_reg = self.next_reg;
                     let rethrow_reg = self.alloc_temp(stmt.span)?;
                     if let Some((cs, ce)) = catch_eh_range {
                         self.exception_handlers.push(ExceptionHandler {
@@ -4704,6 +4707,7 @@ impl FnCompiler {
                     }
                     self.compile_stmt(*fb, arena, builder, false)?;
                     self.emit(Instruction::abx(OpCode::Throw, rethrow_reg, 0));
+                    self.next_reg = rethrow_saved_reg;
                 }
 
                 let normal_finally_pc = self.code.len();
