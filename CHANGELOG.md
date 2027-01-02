@@ -93,16 +93,57 @@ All notable changes to this project are documented in this file. The format is b
 - **Numeric string coercion**: subtraction/multiplication/arithmetic/bitwise/unary helper
   paths apply JS `ToNumber` to string operands (`"2"*3` etc.), covered by
   `stage30_numeric_strings.rs` and curated `numeric-string-coercion.js`.
-- **Curated Test262 expansion**: curated suite now contains **169 `.js` files / 9
-  `_FIXTURE.js` fixtures / 160 collected cases** under `built-ins/` and `language/`; the
-  compliance gate requires `passed >= 160`. New cases cover issues #1–#9, with, wrappers,
+- **Issue #10 missing standard built-ins**: Date local=UTC `getTimezoneOffset` (returns 0
+  for valid dates), local `setFullYear`/`setMonth`/`setDate`/`setHours`/`setMinutes`/
+  `setSeconds`/`setMilliseconds`, Annex B `setYear`, `toGMTString`, and
+  `toLocaleDateString`/`toLocaleTimeString` aliases; global Annex B `escape`/`unescape`;
+  String `localeCompare` (locale-insensitive UTF-16 code-unit comparison), `normalize`
+  (validates NFC/NFD/NFKC/NFKD; identity without normalization tables),
+  `toLocaleLowerCase`/`toLocaleUpperCase`, `isWellFormed`/`toWellFormed`; all 11
+  TypedArray kinds' static `from`/`of` and prototype `lastIndexOf`/`toReversed`/`toSorted`/
+  `with`; `Array.fromAsync` (async/sync iterables, array-like, mapfn, custom constructors,
+  iterator close); and Object.prototype Annex B `__defineGetter__`/`__defineSetter__`/
+  `__lookupGetter__`/`__lookupSetter__`. Covered by `stage35_builtins_issue10.rs` (6 tests)
+  and curated cases.
+- **Resizable ArrayBuffer, SharedArrayBuffer, and FinalizationRegistry**: `ArrayBuffer`
+  gains `maxByteLength`/`resizable`/`detached`, `resize`, `transfer`, and
+  `transferToFixedLength` (zero-filled growth, old-buffer detach, fixed vs resizable
+  transfer); TypedArray/DataView support resizable, out-of-bounds, and detached bounds;
+  `SharedArrayBuffer` supports fixed/growable buffers, `grow`, `slice`, views, separate
+  prototypes, and structuredClone copy (no Atomics/cross-thread); `FinalizationRegistry`
+  supports `register`/`unregister` with CanBeHeldWeakly targets/tokens and GC-driven cleanup
+  queued as microtasks. `structuredClone` preserves resizable/shared buffers and rejects
+  detached/SAB transfers. Covered by `stage36_buffer_finalization.rs` (7 tests) and curated
+  cases.
+- **Issue #11 arrow lexical captures and derived-constructor TDZ**: arrows now capture
+  lexical `this`/`new.target`/`super`/`[[HomeObject]]` across nested/escaped/class-field/
+  static-block/method/getter/setter/async/generator frames. Derived constructors start
+  `this` in TDZ with a shared placeholder cell for super construction, throw
+  `ReferenceError` for `this`/`super.prop`/pre-super arrow reads before `super()`, enforce
+  single `super()` initialization, and implement derived return semantics (object allowed,
+  primitive `TypeError`, uninitialized `undefined` `ReferenceError`); class fields/static
+  blocks accept `new.target` (undefined). Covered by `stage34_arrow_lexical.rs` (8 tests)
+  and curated arrow/derived cases.
+- **Issue #12 generalized weak keys and ephemeron GC**: `WeakMap`/`WeakSet`/`WeakRef` (and
+  `FinalizationRegistry` targets/tokens) accept all CanBeHeldWeakly keys—Object/Array/
+  Function/NativeFn/HostObject and non-registered Symbol (including well-known symbols)—
+  while registered `Symbol.for` symbols and primitives throw `TypeError`; `get`/`has`/
+  `delete` on non-keys return `undefined`/`false`/`false`. Ephemeron fixpoint marking,
+  dead-key pruning, and WeakRef clearing cover all weak-key arenas; WeakMap/WeakSet
+  constructors follow the iterator protocol and close iterators on errors. Covered by
+  `stage34_weak_keys.rs` (5 tests) and curated cases.
+- **Curated Test262 expansion**: curated suite now contains **200 `.js` files / 9
+  `_FIXTURE.js` fixtures / 191 collected cases** under `built-ins/` and `language/`; the
+  compliance gate requires `passed >= 191`. New cases cover issues #1–#12, with, wrappers,
   UTF-16 paths, Promise subclass/capability, RegExp protocol/v-mode, function metadata,
-  Proxy enumeration, HostObject freeze/seal, module namespace descriptors, and heap
-  accounting.
-- **Tests and examples**: `stage24`–`stage33` regression suites cover async semantics,
-  string surrogates, Promise capability, RegExp protocol, issues #7–#9, function/Proxy/
+  Proxy enumeration, HostObject freeze/seal, module namespace descriptors, heap accounting,
+  arrow lexical/derived TDZ, weak keys, Issue #10 built-ins, resizable/shared buffers, and
+  FinalizationRegistry.
+- **Tests and examples**: `stage24`–`stage36` regression suites cover async semantics,
+  string surrogates, Promise capability, RegExp protocol, issues #7–#12, function/Proxy/
   HostObject/module/heap fixes, UTF-16 VM/module/RegExp paths, numeric coercion,
-  conformance, JSON/String edges, `with`, Array.join/RegExp source, and wrappers.
+  conformance, JSON/String edges, `with`, Array.join/RegExp source, wrappers, arrow lexical
+  captures/derived TDZ, weak keys, Issue #10 built-ins, and buffers/FinalizationRegistry.
   `browser_dom.rs` continues to demonstrate `own_keys`/descriptors, callable host objects,
   and a stateful traced `HostFunction`.
 
@@ -160,6 +201,30 @@ All notable changes to this project are documented in this file. The format is b
   division after grouping/calls/statements, nested headers, and header contents. Covered
   by `stage28_issue9_regex_header.rs` (6 tests) and curated
   `regexp-after-control-headers.js`.
+- **Issue #10 Date/String/escape/TypedArray/Object/Array.fromAsync gaps**: implemented the
+  missing built-ins and Annex B helpers listed above, including Date local=UTC semantics,
+  escape/unescape UTF-16 code-unit behavior, String well-formed helpers and locale aliases,
+  TypedArray static/prototype additions, Array.fromAsync iterator close and custom
+  constructors, and Object.prototype Annex B accessor validation/prototype lookup. Covered
+  by `stage35_builtins_issue10.rs` and curated cases.
+- **Issue #11 arrow lexical `this` and derived constructor `super()`/return semantics**:
+  arrows capture lexical bindings instead of reading the caller frame, shared derived
+  `this` cells update after `super()`, pre-super `this`/`super.prop` reads throw
+  `ReferenceError`, duplicate `super()` throws `ReferenceError` after invoking the super
+  constructor, and derived returns follow object/primitive/undefined rules. Class
+  field/static-block `new.target` is valid and undefined. Covered by
+  `stage34_arrow_lexical.rs` and curated cases.
+- **Issue #12 weak collection keys and iterator protocol**: WeakMap/WeakSet/WeakRef now
+  accept all object-like values and non-registered symbols as weak keys, reject
+  registered symbols/primitives, generalize ephemeron/WeakRef pruning across arenas, and
+  make WeakMap/WeakSet constructors use the iterator protocol with iterator close on
+  errors. Covered by `stage34_weak_keys.rs` and curated cases.
+- **Resizable/shared buffers and FinalizationRegistry fixes**: ArrayBuffer resize/transfer
+  detaches old buffers and preserves resizable metadata where required; TypedArray/DataView
+  enforce resizable/detached bounds; SharedArrayBuffer grow/slice/views and structuredClone
+  copies work with separate prototypes; FinalizationRegistry validates targets/tokens/held
+  values and queues cleanup microtasks for dead targets. Covered by
+  `stage36_buffer_finalization.rs` and curated cases.
 - **Test262-driven fixes**: `for await` destructuring binding/assignment patterns and
   destructuring iterator close; `switch` lexical hoisting and single-statement declaration
   errors; Promise combinator streaming iteration, iterator close on error, element guards,
@@ -198,14 +263,17 @@ All notable changes to this project are documented in this file. The format is b
 - **HostObject and HostHooks**: `HostObject` supports freeze/seal/isFrozen/isSealed hooks;
   `HostHooks` supports UTF-16 module loader/resolver hooks with backward-compatible
   default delegation.
-- **Curated Test262 and external probe**: curated suite is 169 `.js` / 9 fixtures / 160
-  collected with gate `passed >= 160`. Informational local probe on pinned
+- **Curated Test262 and external probe**: curated suite is 200 `.js` / 9 fixtures / 191
+  collected with gate `passed >= 191`. Informational local probe on pinned
   `tc39/test262` `3bdf15a6e251c469fea90cc613486b84272785a7`: targeted subsets before
   `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition` 48/48, `let`
   145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
-  `async-generator` 628/631 (99.52%). The remaining 3 failures are direct eval
-  lexical/parameter-environment semantics in async-generator tests. The official workflow
-  remains informational and non-blocking.
+  `async-generator` 628/631 (99.52%). Additional probes: `arrow-function` 341/348
+  (97.99%; remaining syntax/eval/restricted-property pre-existing), `WeakMap` 107/141
+  (75.89%; remaining upsert/metadata/newTarget/array accessor), `WeakSet` 77/85 (90.59%),
+  `WeakRef` 23/29 (79.31%), and `this` 6/6. The remaining 3 async-generator failures are
+  direct eval lexical/parameter-environment semantics. The official workflow remains
+  informational and non-blocking.
 - **Formatting/docs**: README, AGENTS, architecture, CHANGELOG, SECURITY, and CONTRIBUTING
   synchronized with current counts, test files, capabilities, and remaining limitations.
 
@@ -230,9 +298,24 @@ All notable changes to this project are documented in this file. The format is b
   fixed.
 - **Promise/function edges**: native built-ins are not individually realm-tagged, so
   cross-realm Promise constructor calls tag with the caller realm; `Promise.prototype.then`
-  requires an actual engine Promise exotic rather than arbitrary thenable/object receivers;
-  arrow lexical `this` reads the active caller frame's `this_val` rather than capturing the
-  defining frame (works during synchronous outer-frame execution, not after it returns).
+  requires an actual engine Promise exotic rather than arbitrary thenable/object receivers.
+- **Date/String/Intl edges**: engine local time is fixed to UTC, so
+  `Date.prototype.getTimezoneOffset()` returns 0 for valid dates, local `set*`/`setYear`
+  compute in UTC, and `toLocaleDateString`/`toLocaleTimeString` alias `toDateString`/
+  `toTimeString` without Intl/timezone support. `String.prototype.normalize` validates
+  NFC/NFD/NFKC/NFKD but is identity because no Unicode normalization tables are bundled;
+  `localeCompare` ignores locales/options and compares UTF-16 code units;
+  `toLocaleLowerCase`/`toLocaleUpperCase` ignore locale and alias case conversion.
+- **SharedArrayBuffer/weak collections/FinalizationRegistry edges**: SharedArrayBuffer is
+  single-runtime only (fixed/growable buffers, views, slice/grow; no Atomics or
+  cross-thread sharing); structuredClone copies it and rejects transfer. WeakMap/WeakSet
+  lack proposal upsert methods (`getOrInsert`/`getOrInsertComputed`) and have metadata/
+  newTarget/array-accessor conformance gaps. FinalizationRegistry cleanup is a GC-driven
+  microtask approximation queued during weak pruning; timing is not guaranteed and held
+  values are retained until cleanup runs.
+- **Detached view contract**: after ArrayBuffer transfer/detach, TypedArray
+  length/byteLength/byteOffset are 0 and DataView `byteLength`/`byteOffset` getters return
+  0 (existing contract), while TypedArray/DataView methods throw `TypeError`.
 - **Proxy/HostObject**: HostObjects cannot be Proxy targets and are rejected by
   `structuredClone`; `HostObject::trace`/`HostFunction::with_trace` must mark every stored
   JS reference.
@@ -244,11 +327,13 @@ All notable changes to this project are documented in this file. The format is b
   `ShapeTree`, compiled bytecode `protos`, IC `feedback`, and interned `AtomTable` (including
   its UTF-16 side table) grow monotonically and are not GC-reclaimed. There is no JIT;
   `Runtime` is single-threaded and the core performs no OS I/O, timers, or event loop.
-- **Test262 scope**: the curated suite is the required gate (160 collected); official
-  `tc39/test262` remains informational/non-blocking with incomplete harness support (limited
-  `$262`, no dual strict/sloppy execution, simplified frontmatter, no per-test wall-clock
-  timeout, and known harness-file incompatibilities). Full official Test262 conformance is
-  not claimed.
+- **Test262 scope**: the curated suite is the required gate (191 collected from 200 `.js`
+  files; 9 fixtures, gate `passed >= 191`); official `tc39/test262` remains informational/
+  non-blocking with incomplete harness support (limited `$262`, no dual strict/sloppy
+  execution, simplified frontmatter, no per-test wall-clock timeout, and known harness-file
+  incompatibilities). Additional probe gaps include arrow-function syntax/eval/
+  restricted-property, WeakMap upsert/metadata/newTarget/array-accessor, and remaining
+  WeakSet/WeakRef cases. Full official Test262 conformance is not claimed.
 
 ## [0.1.0] - 2027-01-02
 

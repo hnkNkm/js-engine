@@ -54,9 +54,9 @@ wrapper adds unrelated `-L` flags, invoke `/usr/bin/cc` for the syntax-only chec
 
 `include/js_engine.h` is the public C ABI header; keep its declarations, ownership, and
 threading documentation in sync with `crates/js_ffi/src/lib.rs` and the C smoke check.
-The workspace currently has **392 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
-`js_bytecode` 10, `js_vm` 288, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
-Test262 suite collects **160 cases from 169 `.js` files** (9 `_FIXTURE.js` helpers are
+The workspace currently has **418 `#[test]` tests** (`js_common` 14, `js_syntax` 42,
+`js_bytecode` 10, `js_vm` 314, `js_cli` 14, `js_ffi` 10, `js_test262` 14), and the curated
+Test262 suite collects **191 cases from 200 `.js` files** (9 `_FIXTURE.js` helpers are
 excluded).
 
 Quality helpers:
@@ -118,6 +118,19 @@ or `.direnv/`.
     `stage30_well_known_symbols.rs` (numeric coercion, UTF-16 module hooks, GC roots)
   - `stage32_with.rs` (sloppy `with`, `Symbol.unscopables`, closures, control flow)
   - `stage33_wrappers.rs` (Number/Boolean/Symbol wrapper objects and Symbol ToString)
+  - `stage34_arrow_lexical.rs` (arrow lexical this/new.target/super/[[HomeObject]] capture,
+    derived-constructor `this` TDZ before `super()`, `super()` single initialization,
+    derived return semantics, class field/static block `new.target`, async/generator frames)
+  - `stage34_weak_keys.rs` (WeakMap/WeakSet/WeakRef `CanBeHeldWeakly` keys for
+    Object/Array/Function/NativeFn/HostObject/non-registered Symbol, registered
+    Symbol/primitive rejection, constructor iterator protocol/close, generalized
+    ephemeron/WeakRef GC, host tracing, cross-realm, stress GC)
+  - `stage35_builtins_issue10.rs` (Issue #10 Date local=UTC methods, escape/unescape,
+    String localeCompare/normalize/toLocale*/isWellFormed/toWellFormed, TypedArray
+    from/of/lastIndexOf/toReversed/toSorted/with, Array.fromAsync, Object Annex B accessors)
+  - `stage36_buffer_finalization.rs` (resizable/transferable ArrayBuffer, TypedArray/DataView
+    detached/resizable bounds, SharedArrayBuffer grow/slice/views, structuredClone
+    resizable/shared buffers, FinalizationRegistry validation/unregister/GC cleanup)
   Keep tests deterministic, fast, and isolated; do not rely on wall-clock timing or
   shared state.
 - The deterministic fuzz-smoke test uses a fixed-seed xorshift generator and bounded fuel.
@@ -132,7 +145,7 @@ or `.direnv/`.
   `assert.notSameValue`, `assert.throws`) and `$262`/`$DONE`. Use `--filter`,
   `--skip-feature`, and `--limit` for focused runs. Update the `compliance_suite.rs`
   pass-count floor only when adding cases, never to hide a regression. The current floor
-  is `passed >= 160` for 160 collected cases (169 `.js` / 9 fixtures).
+  is `passed >= 191` for 191 collected cases (200 `.js` / 9 fixtures).
   `crates/js_test262/tests/cli_exit_codes.rs` covers exit codes, JSON report writing,
   and `--help` behaviour.
 - The official `tc39/test262` suite is run only as informational, non-blocking CI via
@@ -143,8 +156,11 @@ or `.direnv/`.
   pinned commit (informational): targeted subsets before `with` were 2441/2448 (99.71%);
   after `with`, `with` 181/181, `addition` 48/48, `let` 145/145,
   `Promise/{all,allSettled,any,race}` each 100%, `for-await-of` 1234/1234, and
-  `async-generator` 628/631 (99.52%). The remaining 3 failures are direct eval
-  lexical/parameter-environment semantics. To run a subset locally:
+  `async-generator` 628/631 (99.52%). Additional probes: `arrow-function` 341/348
+  (97.99%; remaining syntax/eval/restricted-property pre-existing), `WeakMap` 107/141
+  (75.89%; remaining upsert/metadata/newTarget/array accessor), `WeakSet` 77/85 (90.59%),
+  `WeakRef` 23/29 (79.31%), and `this` 6/6. The remaining 3 async-generator failures are
+  direct eval lexical/parameter-environment semantics. To run a subset locally:
   ```sh
   git clone --no-checkout --filter=blob:none --depth 1 https://github.com/tc39/test262.git /tmp/test262
   git -C /tmp/test262 fetch --depth 1 origin 3bdf15a6e251c469fea90cc613486b84272785a7

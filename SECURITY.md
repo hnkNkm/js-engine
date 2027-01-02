@@ -64,7 +64,9 @@ custom browser. Its security posture is deliberately conservative:
 - **GC safety surface**: `HostObject::trace` must mark every stored `JsValue`/`ObjectId`.
   Incorrect tracing can leave stale handles and trigger panics when freed arena IDs are
   accessed; this is an embedder bug, not a memory-safety unsoundness, because the core is
-  safe Rust.
+  safe Rust. WeakMap/WeakSet/WeakRef/FinalizationRegistry keys and targets may be host
+  objects; host objects stored as weak values must still trace their children, and live
+  weak values are marked through ephemeron fixpoint handling.
 
 ## Known limitations and embedding guidance
 
@@ -96,13 +98,15 @@ custom browser. Its security posture is deliberately conservative:
 - **Proxy, structuredClone, and modules**: `for...in` and object spread/rest now route
   through Proxy traps. Host objects still cannot be Proxy targets. `structuredClone`
   transfers only ArrayBuffers and rejects functions, symbols, WeakMap/WeakSet/WeakRef,
-  Promise, Generator, Proxy, HtmlDda, and host objects with `TypeError`; it clones
-  Map/Set/Date/RegExp/TypedArray/DataView/Error/cyclic graphs and Number/Boolean/String/
-  BigInt/Symbol wrapper objects. Module namespaces expose live enumerable, writable:true,
-  configurable:false data properties with UTF-16-sorted keys and reject `Object.freeze`
-  and mutation per the Module Namespace exotic; cyclic re-export/star resolution beyond
-  tested cases remains best-effort. `load_module_utf16`/`resolve_module_utf16` default to
-  lossy delegation to legacy `&str` hooks unless overridden.
+  FinalizationRegistry, Promise, Generator, Proxy, HtmlDda, and host objects with
+  `TypeError`; it clones resizable ArrayBuffers, copies SharedArrayBuffers, rejects
+  detached buffers/SAB transfer, and clones Map/Set/Date/RegExp/TypedArray/DataView/Error/
+  cyclic graphs and Number/Boolean/String/BigInt/Symbol wrapper objects. Module namespaces
+  expose live enumerable, writable:true, configurable:false data properties with
+  UTF-16-sorted keys and reject `Object.freeze` and mutation per the Module Namespace
+  exotic; cyclic re-export/star resolution beyond tested cases remains best-effort.
+  `load_module_utf16`/`resolve_module_utf16` default to lossy delegation to legacy `&str`
+  hooks unless overridden.
 - **HostObject**: `freeze`/`seal`/`is_frozen`/`is_sealed` hooks are supported with
   backward-compatible defaults, and `HostObject::trace`/`HostFunction::with_trace` must
   mark every stored JS reference. Host objects cannot be Proxy targets and are rejected by
@@ -112,17 +116,35 @@ custom browser. Its security posture is deliberately conservative:
   lexical/parameter environment; this accounts for the remaining 3 official
   `async-generator` probe failures. Native built-ins are not individually realm-tagged, so
   cross-realm Promise constructor calls tag with the caller realm; `Promise.prototype.then`
-  requires an actual engine Promise exotic rather than arbitrary thenable/object receivers;
-  arrow lexical `this` reads the active caller frame's `this_val` instead of capturing the
-  defining frame.
+  requires an actual engine Promise exotic rather than arbitrary thenable/object receivers.
+  Arrow lexical `this`/`new.target`/`super` capture and derived-constructor `this` TDZ
+  before `super()` are implemented; class fields/static blocks accept `new.target`.
+- **Date/String/Intl edges**: engine local time is fixed to UTC, so
+  `Date.prototype.getTimezoneOffset()` returns 0 for valid dates, local `set*`/`setYear`
+  compute in UTC, and `toLocaleDateString`/`toLocaleTimeString` alias `toDateString`/
+  `toTimeString` without timezone/Intl support. `String.prototype.normalize` validates
+  NFC/NFD/NFKC/NFKD but is identity (no Unicode normalization tables);
+  `localeCompare` ignores locale/options and compares UTF-16 code units;
+  `toLocaleLowerCase`/`toLocaleUpperCase` ignore locale and alias normal case conversion.
+- **SharedArrayBuffer, weak collections, and FinalizationRegistry**: `SharedArrayBuffer`
+  supports fixed/growable buffers, views, `slice`/`grow`, and structuredClone copies in a
+  single `Runtime`, but there is no `Atomics` or cross-thread shared memory. WeakMap/WeakSet
+  lack proposal upsert methods (`getOrInsert`/`getOrInsertComputed`) and have metadata/
+  newTarget/array-accessor conformance gaps. `FinalizationRegistry` cleanup is a GC-driven
+  microtask approximation queued during weak pruning; timing is not guaranteed and held
+  values remain retained until cleanup executes. After detach, DataView
+  `byteLength`/`byteOffset` getters return 0 by existing contract while view methods throw
+  `TypeError`.
 - **Strings and identifiers**: Unicode identifier validation uses the complete Unicode
   18.0.0 `ID_Start`/`ID_Continue` tables in `unicode_id.rs`. Lone UTF-16 surrogates are
   preserved through string/template literals, all String methods, VM paths, JSON
   parse/stringify, `Array.prototype.join`, RegExp input/captures/`source`, computed
-  property keys, and UTF-16 module hooks. `Runtime::format_value`/`read_string_value` are
-  display-lossy by design (use `js_string_utf16`/`Runtime::read_string_units` for exact
-  units), and default `Array.prototype.sort` string comparison goes through that display
-  view.
+  property keys, and UTF-16 module hooks; `isWellFormed`/`toWellFormed` handle lone
+  surrogates explicitly. `Runtime::format_value`/`read_string_value` are display-lossy by
+  design (use `js_string_utf16`/`Runtime::read_string_units` for exact units), and default
+  `Array.prototype.sort` string comparison goes through that display view.
+  `String.prototype.normalize` is identity without normalization tables; `localeCompare`
+  and `toLocale*` ignore locale/options.
 - **Array attribute/hole model**: arrays use a compact element vector plus a single
   `frozen` flag rather than independent per-index attributes; defining one index as
   non-writable/non-configurable can freeze the whole array, and `new Array(n).fill(undefined)`
@@ -141,8 +163,8 @@ custom browser. Its security posture is deliberately conservative:
   functions on its handle, and do not use borrowed error strings after the next call or
   free.
 - **Not a formally verified ECMAScript implementation.** The engine targets practical
-  ES6+ compatibility and a curated Test262 suite (169 `.js` files, 9 `_FIXTURE.js`
-  fixtures, 160 collected cases, gate `passed >= 160` at this revision); treat conformance
+  ES6+ compatibility and a curated Test262 suite (200 `.js` files, 9 `_FIXTURE.js`
+  fixtures, 191 collected cases, gate `passed >= 191` at this revision); treat conformance
   gaps as correctness issues, not as sandbox guarantees. Official `tc39/test262` runs are
   informational only (`.github/workflows/test262-external.yml`, non-blocking); the
   runner's harness support is incomplete (limited `$262`, no dual strict/sloppy execution,
@@ -152,8 +174,12 @@ custom browser. Its security posture is deliberately conservative:
   subsets before `with` were 2441/2448 (99.71%); after `with`, `with` 181/181, `addition`
   48/48, `let` 145/145, `Promise/{all,allSettled,any,race}` each 100%, `for-await-of`
   1234/1234, and `async-generator` 628/631 (99.52%), with the remaining 3 failures caused
-  by direct eval lexical/parameter-environment semantics. Remaining gaps are tracked in
-  `docs/architecture.md` §9 and the Unreleased known limitations in `CHANGELOG.md`.
+  by direct eval lexical/parameter-environment semantics. Additional probes:
+  `arrow-function` 341/348 (97.99%; remaining syntax/eval/restricted-property),
+  `WeakMap` 107/141 (75.89%; remaining upsert/metadata/newTarget/array accessor),
+  `WeakSet` 77/85 (90.59%), `WeakRef` 23/29 (79.31%), `this` 6/6. Remaining gaps are
+  tracked in `docs/architecture.md` §9 and the Unreleased known limitations in
+  `CHANGELOG.md`.
 
 ## Supported versions
 
