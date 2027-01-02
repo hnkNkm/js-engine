@@ -121,6 +121,7 @@ pub enum OpCode {
     YieldStar = 109,
     SuspendGeneratorStart = 110,
     ThrowTypeError = 111,
+    LoadCallee = 112,
 }
 
 impl OpCode {
@@ -239,6 +240,7 @@ impl OpCode {
             109 => Self::YieldStar,
             110 => Self::SuspendGeneratorStart,
             111 => Self::ThrowTypeError,
+            112 => Self::LoadCallee,
             _ => return None,
         })
     }
@@ -358,6 +360,7 @@ impl OpCode {
             Self::YieldStar => "YIELD_STAR",
             Self::SuspendGeneratorStart => "SUSPEND_GEN_START",
             Self::ThrowTypeError => "THROW_TYPE_ERROR",
+            Self::LoadCallee => "LOAD_CALLEE",
         }
     }
 }
@@ -515,10 +518,11 @@ mod tests {
         assert_eq!(OpCode::from_u8(109), Some(OpCode::YieldStar));
         assert_eq!(OpCode::from_u8(110), Some(OpCode::SuspendGeneratorStart));
         assert_eq!(OpCode::from_u8(111), Some(OpCode::ThrowTypeError));
-        assert_eq!(OpCode::from_u8(112), None);
+        assert_eq!(OpCode::from_u8(112), Some(OpCode::LoadCallee));
+        assert_eq!(OpCode::from_u8(113), None);
         assert_eq!(OpCode::from_u8(255), None);
 
-        for v in 0..=111u8 {
+        for v in 0..=112u8 {
             let op = OpCode::from_u8(v).expect("opcode byte should decode");
             assert_eq!(op as u8, v);
             assert!(!op.name().is_empty());

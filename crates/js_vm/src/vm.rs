@@ -119,6 +119,7 @@ pub struct Runtime {
     native_call_is_construct: bool,
     pending_generator_return: Option<JsValue>,
     pub(crate) string_object_atom: AtomId,
+    primitive_object_atom: AtomId,
 }
 
 impl Default for Runtime {
@@ -131,6 +132,7 @@ impl Runtime {
     pub fn new(hooks: Box<dyn HostHooks>) -> Self {
         let mut atoms = AtomTable::new();
         let string_object_atom = atoms.intern("\0string");
+        let primitive_object_atom = atoms.intern("\0primitive");
         let mut rt = Self {
             atoms,
             heap: Heap::new(),
@@ -155,6 +157,7 @@ impl Runtime {
             native_call_is_construct: false,
             pending_generator_return: None,
             string_object_atom,
+            primitive_object_atom,
         };
         let _default_realm = rt.create_realm();
         rt
@@ -845,18 +848,14 @@ impl Runtime {
         is_reject: bool,
         guard: ObjectId,
     ) -> JsValue {
-        let name = if is_reject {
-            AtomId::REJECT
-        } else {
-            AtomId::RESOLVE
-        };
-        let id = self.heap.register_native_kind(
-            name,
+        let id = self.heap.register_native_kind_with_length(
+            AtomId::EMPTY,
             NativeKind::PromiseSettler {
                 promise,
                 is_reject,
                 guard,
             },
+            1,
         );
         JsValue::from_native_fn(id)
     }
@@ -877,59 +876,71 @@ impl Runtime {
 
     pub fn alloc_promise_all_step(
         &mut self,
+        realm: RealmId,
         results: ArrayId,
         remaining: ObjectId,
         resolve: JsValue,
         index: usize,
     ) -> JsValue {
-        let id = self.heap.register_native_kind(
-            AtomId::THEN,
+        let guard = self.alloc_promise_guard(realm);
+        let id = self.heap.register_native_kind_with_length(
+            AtomId::EMPTY,
             NativeKind::PromiseAllStep {
                 results,
                 remaining,
                 resolve,
                 index,
+                guard,
             },
+            1,
         );
         JsValue::from_native_fn(id)
     }
 
     pub fn alloc_promise_all_settled_step(
         &mut self,
+        realm: RealmId,
         results: ArrayId,
         remaining: ObjectId,
         resolve: JsValue,
         index: usize,
         is_reject: bool,
     ) -> JsValue {
-        let id = self.heap.register_native_kind(
-            AtomId::THEN,
+        let guard = self.alloc_promise_guard(realm);
+        let id = self.heap.register_native_kind_with_length(
+            AtomId::EMPTY,
             NativeKind::PromiseAllSettledStep {
                 results,
                 remaining,
                 resolve,
                 index,
                 is_reject,
+                guard,
             },
+            1,
         );
         JsValue::from_native_fn(id)
     }
 
     pub fn alloc_promise_any_reject_step(
         &mut self,
+        realm: RealmId,
         errors: ArrayId,
         remaining: ObjectId,
         index: usize,
         reject: JsValue,
     ) -> JsValue {
-        let id = self.heap.register_native_kind(
-            AtomId::CATCH,
+        let guard = self.alloc_promise_guard(realm);
+        let id = self.heap.register_native_kind_with_length(
+            AtomId::EMPTY,
             NativeKind::PromiseAnyRejectStep {
                 errors,
                 remaining,
                 index,
                 reject,
+                guard,
             },
+            1,
         );
         JsValue::from_native_fn(id)
     }
@@ -3475,7 +3486,7 @@ impl Runtime {
         result
     }
 
-    fn construct_string_wrapper(
+    pub(crate) fn construct_string_wrapper(
         &mut self,
         realm: RealmId,
         args: &[JsValue],
@@ -3571,7 +3582,18 @@ impl Runtime {
                 remaining,
                 resolve,
                 index,
+                guard,
             } => {
+                if self
+                    .heap
+                    .get_property(guard, AtomId::VALUE)
+                    .as_bool()
+                    .unwrap_or(false)
+                {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                self.heap
+                    .set_own_property(guard, AtomId::VALUE, JsValue::TRUE);
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 self.heap.write_barrier(val);
                 let elements = &mut self.heap.arrays.get_mut(results.0).elements;
@@ -3602,7 +3624,18 @@ impl Runtime {
                 resolve,
                 index,
                 is_reject,
+                guard,
             } => {
+                if self
+                    .heap
+                    .get_property(guard, AtomId::VALUE)
+                    .as_bool()
+                    .unwrap_or(false)
+                {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                self.heap
+                    .set_own_property(guard, AtomId::VALUE, JsValue::TRUE);
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 let root = self.push_root(val);
                 let obj_proto = self.realms[realm.0 as usize].object_proto;
@@ -3652,7 +3685,18 @@ impl Runtime {
                 remaining,
                 index,
                 reject,
+                guard,
             } => {
+                if self
+                    .heap
+                    .get_property(guard, AtomId::VALUE)
+                    .as_bool()
+                    .unwrap_or(false)
+                {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                self.heap
+                    .set_own_property(guard, AtomId::VALUE, JsValue::TRUE);
                 let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
                 self.heap.write_barrier(val);
                 let elements = &mut self.heap.arrays.get_mut(errors.0).elements;
@@ -4365,27 +4409,32 @@ impl Runtime {
                         results,
                         remaining,
                         resolve,
+                        guard,
                         ..
                     }
                     | NativeKind::PromiseAllSettledStep {
                         results,
                         remaining,
                         resolve,
+                        guard,
                         ..
                     } => {
                         tracer.mark_array(*results);
                         tracer.mark_object(*remaining);
                         tracer.mark_value(*resolve);
+                        tracer.mark_object(*guard);
                     }
                     NativeKind::PromiseAnyRejectStep {
                         errors,
                         remaining,
                         reject,
+                        guard,
                         ..
                     } => {
                         tracer.mark_array(*errors);
                         tracer.mark_object(*remaining);
                         tracer.mark_value(*reject);
+                        tracer.mark_object(*guard);
                     }
                     NativeKind::PromiseFinallyClosure { callback, ctor, .. } => {
                         tracer.mark_value(*callback);
@@ -4584,16 +4633,18 @@ impl Runtime {
         val: JsValue,
         hint: &str,
     ) -> Result<JsValue, VmError> {
-        let Some(obj_id) = val.as_object() else {
+        if !Self::is_object_like(val) {
             return Ok(val);
-        };
+        }
         let root = self.push_root(val);
         let to_prim_key = PropKey::Symbol(SymbolId::TO_PRIMITIVE);
-        let method = self.get_object_prop_with_getter(realm, obj_id, to_prim_key)?;
+        let method = self.get_value_prop_with_getter_key(realm, val, to_prim_key)?;
         if method.is_nullish() {
-            if let Some(s) = self.string_wrapper_value(obj_id) {
-                self.pop_roots(root);
-                return Ok(s);
+            if let Some(obj_id) = val.as_object() {
+                if let Some(s) = self.string_wrapper_value(obj_id) {
+                    self.pop_roots(root);
+                    return Ok(s);
+                }
             }
         }
         if !method.is_nullish() {
@@ -4604,28 +4655,28 @@ impl Runtime {
             let hint_val = self.alloc_string_value(hint);
             let res = self.call_value(realm, method, val, &[hint_val])?;
             self.pop_roots(root);
-            if res.is_object() || res.is_array() || res.is_function() {
+            if Self::is_object_like(res) {
                 return Err(VmError::TypeError(
                     "Cannot convert object to primitive value".into(),
                 ));
             }
             return Ok(res);
         }
-        let is_date = {
+        let is_date = val.as_object().is_some_and(|obj_id| {
             let ex = self.heap.objects.get(obj_id.0).exotic;
             ex != ObjectRecord::NO_EXOTIC
                 && matches!(self.heap.exotics.get(ex), ExoticData::Date(_))
-        };
+        });
         let order = if hint == "string" || (hint == "default" && is_date) {
             [AtomId::TO_STRING, AtomId::VALUE_OF]
         } else {
             [AtomId::VALUE_OF, AtomId::TO_STRING]
         };
         for m_atom in order {
-            let m = self.get_object_prop_with_getter(realm, obj_id, m_atom.into())?;
+            let m = self.get_value_prop_with_getter_key(realm, val, m_atom.into())?;
             if m.is_function() {
                 let res = self.call_value(realm, m, val, &[])?;
-                if !res.is_object() && !res.is_array() && !res.is_function() {
+                if !Self::is_object_like(res) {
                     self.pop_roots(root);
                     return Ok(res);
                 }
@@ -5016,7 +5067,7 @@ impl Runtime {
                 .filter(|eh| {
                     cur_pc >= eh.try_start
                         && cur_pc < eh.try_end
-                        && (return_completion.is_none() || eh.is_finally)
+                        && (return_completion.is_none() || eh.is_finally || eh.runs_on_return)
                 })
                 .min_by_key(|eh| {
                     (
@@ -5350,6 +5401,9 @@ impl Runtime {
                 }
                 OpCode::LoadThis => {
                     self.regs[reg_base + a] = self.frames[frame_idx].this_val;
+                }
+                OpCode::LoadCallee => {
+                    self.regs[reg_base + a] = self.frames[frame_idx].func_val;
                 }
                 OpCode::LoadNewTarget => {
                     self.regs[reg_base + a] = self.frames[frame_idx].new_target;
@@ -5696,31 +5750,21 @@ impl Runtime {
                 OpCode::Add => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "default"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "default"));
                     }
-                    if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
-                        let sum = self.heap.bigints.get(x.0).add(self.heap.bigints.get(y.0));
-                        self.regs[reg_base + a] = self.alloc_bigint_value(sum);
-                    } else if lhs.is_bigint() || rhs.is_bigint() {
-                        try_vm!(
-                            realm,
-                            Err(VmError::TypeError(
-                                "Cannot mix BigInt and other types, use explicit conversions"
-                                    .into(),
-                            ))
-                        );
-                    } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
-                        let sum = (x as i64) + (y as i64);
-                        if let Ok(i) = i32::try_from(sum) {
-                            self.regs[reg_base + a] = JsValue::from_int32(i);
-                        } else {
-                            self.regs[reg_base + a] = JsValue::from_f64(sum as f64);
+                    if lhs.is_string() || rhs.is_string() {
+                        if lhs.is_symbol() || rhs.is_symbol() {
+                            try_vm!(
+                                realm,
+                                Err(VmError::TypeError(
+                                    "Cannot convert a Symbol value to a string".into(),
+                                ))
+                            );
                         }
-                    } else if lhs.is_string() || rhs.is_string() {
                         let ls: Vec<u16> = match crate::string::js_string_utf16(self, lhs) {
                             Some(units) => units,
                             None => self.format_value(lhs).encode_utf16().collect(),
@@ -5734,6 +5778,31 @@ impl Runtime {
                         combined.extend_from_slice(&rs);
                         let val = crate::string::alloc_js_string_utf16(self, &combined);
                         self.regs[reg_base + a] = val;
+                    } else if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
+                        let sum = self.heap.bigints.get(x.0).add(self.heap.bigints.get(y.0));
+                        self.regs[reg_base + a] = self.alloc_bigint_value(sum);
+                    } else if lhs.is_bigint() || rhs.is_bigint() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot mix BigInt and other types, use explicit conversions"
+                                    .into(),
+                            ))
+                        );
+                    } else if lhs.is_symbol() || rhs.is_symbol() {
+                        try_vm!(
+                            realm,
+                            Err(VmError::TypeError(
+                                "Cannot convert a Symbol value to a number".into(),
+                            ))
+                        );
+                    } else if let (Some(x), Some(y)) = (lhs.as_int32(), rhs.as_int32()) {
+                        let sum = (x as i64) + (y as i64);
+                        if let Ok(i) = i32::try_from(sum) {
+                            self.regs[reg_base + a] = JsValue::from_int32(i);
+                        } else {
+                            self.regs[reg_base + a] = JsValue::from_f64(sum as f64);
+                        }
                     } else {
                         let res = to_number_strict(self, lhs) + to_number_strict(self, rhs);
                         self.regs[reg_base + a] = JsValue::from_number(res);
@@ -5742,10 +5811,10 @@ impl Runtime {
                 OpCode::Sub => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
@@ -5765,10 +5834,10 @@ impl Runtime {
                 OpCode::Mul => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
@@ -5788,10 +5857,10 @@ impl Runtime {
                 OpCode::Div => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
@@ -5819,10 +5888,10 @@ impl Runtime {
                 OpCode::Mod => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     if let (Some(x), Some(y)) = (lhs.as_bigint(), rhs.as_bigint()) {
@@ -5856,10 +5925,10 @@ impl Runtime {
                 OpCode::Pow => {
                     let mut lv = self.regs[reg_base + inst.b() as usize];
                     let mut rv = self.regs[reg_base + inst.c() as usize];
-                    if lv.is_object() {
+                    if Self::is_object_like(lv) {
                         lv = try_vm!(realm, self.to_primitive(realm, lv, "number"));
                     }
-                    if rv.is_object() {
+                    if Self::is_object_like(rv) {
                         rv = try_vm!(realm, self.to_primitive(realm, rv, "number"));
                     }
                     if let (Some(x), Some(y)) = (lv.as_bigint(), rv.as_bigint()) {
@@ -5887,7 +5956,7 @@ impl Runtime {
                 }
                 OpCode::Neg => {
                     let mut v = self.regs[reg_base + inst.b() as usize];
-                    if v.is_object() {
+                    if Self::is_object_like(v) {
                         v = try_vm!(realm, self.to_primitive(realm, v, "number"));
                     }
                     if let Some(bi) = v.as_bigint() {
@@ -5905,7 +5974,7 @@ impl Runtime {
                 }
                 OpCode::ToNumber => {
                     let v = self.regs[reg_base + inst.b() as usize];
-                    let prim = if v.is_object() {
+                    let prim = if Self::is_object_like(v) {
                         try_vm!(realm, self.to_primitive(realm, v, "number"))
                     } else {
                         v
@@ -5922,7 +5991,7 @@ impl Runtime {
                 }
                 OpCode::ToString => {
                     let v = self.regs[reg_base + inst.b() as usize];
-                    let prim = if v.is_object() {
+                    let prim = if Self::is_object_like(v) {
                         try_vm!(realm, self.to_primitive(realm, v, "string"))
                     } else {
                         v
@@ -6121,10 +6190,10 @@ impl Runtime {
                 OpCode::Lt => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(lhs, rhs));
@@ -6132,10 +6201,10 @@ impl Runtime {
                 OpCode::Le => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(lhs, rhs));
@@ -6143,10 +6212,10 @@ impl Runtime {
                 OpCode::Gt => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_lt(rhs, lhs));
@@ -6154,10 +6223,10 @@ impl Runtime {
                 OpCode::Ge => {
                     let mut lhs = self.regs[reg_base + inst.b() as usize];
                     let mut rhs = self.regs[reg_base + inst.c() as usize];
-                    if lhs.is_object() {
+                    if Self::is_object_like(lhs) {
                         lhs = try_vm!(realm, self.to_primitive(realm, lhs, "number"));
                     }
-                    if rhs.is_object() {
+                    if Self::is_object_like(rhs) {
                         rhs = try_vm!(realm, self.to_primitive(realm, rhs, "number"));
                     }
                     self.regs[reg_base + a] = JsValue::from_bool(self.compare_le(rhs, lhs));
@@ -6361,6 +6430,8 @@ impl Runtime {
                         }
                     } else if let Some(fn_id) = obj_val.as_function() {
                         self.delete_function_property(fn_id, key.into())
+                    } else if let Some(nf_id) = obj_val.as_native_fn() {
+                        self.delete_native_function_property(nf_id, key.into())
                     } else if let Some(host_id) = obj_val.as_host_object() {
                         try_vm!(realm, self.host_delete_property(realm, host_id, key.into()))
                     } else {
@@ -6431,6 +6502,9 @@ impl Runtime {
                     } else if let Some(fn_id) = obj_val.as_function() {
                         let key = self.value_to_prop_key(key_val);
                         self.delete_function_property(fn_id, key)
+                    } else if let Some(nf_id) = obj_val.as_native_fn() {
+                        let key = self.value_to_prop_key(key_val);
+                        self.delete_native_function_property(nf_id, key)
                     } else if let Some(host_id) = obj_val.as_host_object() {
                         let key = self.value_to_prop_key(key_val);
                         try_vm!(realm, self.host_delete_property(realm, host_id, key))
@@ -6608,10 +6682,18 @@ impl Runtime {
                 }
                 OpCode::IteratorClose => {
                     let iter = self.regs[reg_base + inst.b() as usize];
-                    let abrupt = inst.c() != 0;
+                    let mode = inst.c();
+                    let suppress_errors = match mode {
+                        0 => false,
+                        1 => true,
+                        _ => {
+                            let completion = self.regs[reg_base + a];
+                            self.return_completion_value(completion).is_none()
+                        }
+                    };
                     match self.close_iterator(realm, iter) {
                         Ok(()) => {}
-                        Err(err) if abrupt && !matches!(err, VmError::Interrupted) => {}
+                        Err(err) if suppress_errors && !matches!(err, VmError::Interrupted) => {}
                         Err(err) => try_vm!(realm, Err(err)),
                     }
                 }
@@ -7557,7 +7639,11 @@ impl Runtime {
     }
 
     pub(crate) fn is_object_like(value: JsValue) -> bool {
-        value.is_object() || value.is_array() || value.is_function() || value.is_host_object()
+        value.is_object()
+            || value.is_array()
+            || value.is_function()
+            || value.is_native_fn()
+            || value.is_host_object()
     }
 
     pub(crate) fn set_function_property(
@@ -7635,6 +7721,121 @@ impl Runtime {
             _ => {}
         }
         true
+    }
+
+    pub(crate) fn set_native_function_property(
+        &mut self,
+        realm: RealmId,
+        nf_id: NativeFnId,
+        key: PropKey,
+        val: JsValue,
+        strict: bool,
+    ) -> Result<(), VmError> {
+        let obj_proto = self.realms[realm.0 as usize].object_proto;
+        let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
+        if matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH))
+            && self.heap.lookup_own_property_entry(backing, key).is_none()
+        {
+            let entry = self
+                .heap
+                .native_fn(nf_id)
+                .expect("native function entry disappeared");
+            let deleted = if key == PropKey::Atom(AtomId::NAME) {
+                entry.name_deleted
+            } else {
+                entry.length_deleted
+            };
+            if !deleted {
+                if strict {
+                    return Err(VmError::TypeError(
+                        "Cannot assign to read only property".into(),
+                    ));
+                }
+                return Ok(());
+            }
+        }
+        let _ = self.ordinary_set_property(
+            realm,
+            backing,
+            JsValue::from_native_fn(nf_id),
+            key,
+            val,
+            strict,
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn delete_native_function_property(
+        &mut self,
+        nf_id: NativeFnId,
+        key: PropKey,
+    ) -> bool {
+        if let Some(backing) = self.heap.native_fn(nf_id).and_then(|e| e.backing_object) {
+            if self.heap.lookup_own_property_entry(backing, key).is_some()
+                && !self.heap.delete_own_property(backing, key)
+            {
+                return false;
+            }
+        }
+        match key {
+            PropKey::Atom(AtomId::NAME) => {
+                if let Some(entry) = self.heap.native_fn_mut(nf_id) {
+                    entry.name_deleted = true;
+                }
+            }
+            PropKey::Atom(AtomId::LENGTH) => {
+                if let Some(entry) = self.heap.native_fn_mut(nf_id) {
+                    entry.length_deleted = true;
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn materialize_native_fn_property(
+        &mut self,
+        realm: RealmId,
+        nf_id: NativeFnId,
+        key: PropKey,
+    ) {
+        if !matches!(key, PropKey::Atom(AtomId::NAME | AtomId::LENGTH)) {
+            return;
+        }
+        let obj_proto = self.realms[realm.0 as usize].object_proto;
+        let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
+        if self.heap.lookup_own_property_entry(backing, key).is_some() {
+            return;
+        }
+        let (name_atom, length) = {
+            let Some(entry) = self.heap.native_fn(nf_id) else {
+                return;
+            };
+            if key == PropKey::Atom(AtomId::NAME) {
+                if entry.name_deleted {
+                    return;
+                }
+                (Some(entry.name), 0)
+            } else {
+                if entry.length_deleted {
+                    return;
+                }
+                (None, entry.length as i32)
+            }
+        };
+        let value = match name_atom {
+            Some(atom) => {
+                let name = self.atoms.get(atom).to_string();
+                self.alloc_string_value(&name)
+            }
+            None => JsValue::from_int32(length),
+        };
+        self.heap.set_own_property_with_flags(
+            backing,
+            key,
+            value,
+            PropertyFlags(PropertyFlags::CONFIGURABLE),
+        );
     }
 
     pub(crate) fn is_constructor_value(&self, val: JsValue) -> bool {
@@ -8111,11 +8312,11 @@ impl Runtime {
                     return self.get_object_prop_with_receiver(realm, backing, obj_val, pk);
                 }
             }
-            if pk == PropKey::Atom(AtomId::NAME) {
+            if pk == PropKey::Atom(AtomId::NAME) && !entry.name_deleted {
                 let name = self.atoms.get(entry.name).to_string();
                 return Ok(self.alloc_string_value(&name));
             }
-            if pk == PropKey::Atom(AtomId::LENGTH) {
+            if pk == PropKey::Atom(AtomId::LENGTH) && !entry.length_deleted {
                 return Ok(JsValue::from_int32(entry.length as i32));
             }
             let fn_proto = self.realms[realm.0 as usize].function_proto;
@@ -8256,10 +8457,7 @@ impl Runtime {
         } else if let Some(fn_id) = obj_val.as_function() {
             self.set_function_property(realm, fn_id, pk, val, strict)
         } else if let Some(nf_id) = obj_val.as_native_fn() {
-            let obj_proto = self.realms[realm.0 as usize].object_proto;
-            let backing = self.heap.ensure_native_backing_object(nf_id, obj_proto);
-            let _ = self.ordinary_set_property(realm, backing, obj_val, pk, val, strict)?;
-            Ok(())
+            self.set_native_function_property(realm, nf_id, pk, val, strict)
         } else if let Some(host_id) = obj_val.as_host_object() {
             self.host_set_prop(realm, host_id, pk, val, strict)
         } else if obj_val.is_nullish() {
@@ -8426,13 +8624,9 @@ impl Runtime {
             let key = self.value_to_prop_key(key_val);
             return self.set_function_property(realm, fn_id, key, val, strict);
         }
-        if obj_val.is_native_fn() {
+        if let Some(nf_id) = obj_val.as_native_fn() {
             let key = self.value_to_prop_key(key_val);
-            if let Some(backing) = self.ensure_define_target(realm, obj_val) {
-                return self.set_object_prop_with_receiver_checked(
-                    realm, backing, obj_val, key, val, strict,
-                );
-            }
+            return self.set_native_function_property(realm, nf_id, key, val, strict);
         }
         if obj_val.is_nullish() {
             return Err(VmError::TypeError(
@@ -9152,6 +9346,31 @@ impl Runtime {
         self.heap
             .lookup_own_property_entry(obj_id, self.string_object_atom.into())
             .map(|(value, _)| value)
+    }
+
+    pub(crate) fn primitive_wrapper_value(&self, obj_id: ObjectId) -> Option<JsValue> {
+        self.heap
+            .lookup_own_property_entry(obj_id, self.primitive_object_atom.into())
+            .map(|(value, _)| value)
+    }
+
+    pub(crate) fn alloc_primitive_wrapper(
+        &mut self,
+        _realm: RealmId,
+        proto: ObjectId,
+        value: JsValue,
+    ) -> JsValue {
+        let _ = self.gc_safepoint();
+        let obj = self.heap.alloc_object(Some(proto));
+        let obj_val = JsValue::from_object(obj);
+        self.heap.write_barrier(value);
+        self.heap.set_own_property_with_flags(
+            obj,
+            self.primitive_object_atom.into(),
+            value,
+            PropertyFlags(0),
+        );
+        obj_val
     }
 
     pub(crate) fn string_own_key_exists(&self, string_val: JsValue, key: PropKey) -> bool {

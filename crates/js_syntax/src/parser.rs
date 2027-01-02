@@ -68,6 +68,9 @@ pub struct Parser<'a> {
     in_async: bool,
     in_generator: bool,
     in_class_initializer: bool,
+    in_formals: bool,
+    allow_super: bool,
+    allow_super_call: bool,
     new_target_allowed: bool,
     top_level: bool,
     legacy_octal: Vec<Span>,
@@ -98,6 +101,9 @@ impl<'a> Parser<'a> {
             in_async: false,
             in_generator: false,
             in_class_initializer: false,
+            in_formals: false,
+            allow_super: false,
+            allow_super_call: false,
             new_target_allowed: false,
             top_level: false,
             legacy_octal: Vec::new(),
@@ -548,7 +554,7 @@ impl<'a> Parser<'a> {
                 let atom = self.atoms.intern("yield");
                 Ok(BindingPattern::Ident(atom))
             }
-            TokenKind::Await if !self.in_async && !self.is_module => {
+            TokenKind::Await if !self.in_async && !self.is_module && !self.in_class_initializer => {
                 self.advance();
                 let atom = self.atoms.intern("await");
                 Ok(BindingPattern::Ident(atom))
@@ -729,7 +735,12 @@ impl<'a> Parser<'a> {
                         default: None,
                         is_rest: true,
                     });
-                    self.eat(TokenKind::Comma);
+                    if self.eat(TokenKind::Comma) {
+                        return Err(ParseError {
+                            message: "rest parameter may not have a trailing comma".into(),
+                            span: self.prev().span,
+                        });
+                    }
                     break;
                 }
                 let pattern = self.parse_binding_pattern()?;
@@ -765,14 +776,23 @@ impl<'a> Parser<'a> {
         let saved_in_function = self.in_function;
         let saved_in_async = self.in_async;
         let saved_in_generator = self.in_generator;
+        let saved_in_class_initializer = self.in_class_initializer;
+        let saved_in_formals = self.in_formals;
+        let saved_allow_super = self.allow_super;
+        let saved_allow_super_call = self.allow_super_call;
         let saved_new_target = self.new_target_allowed;
         let saved_legacy = std::mem::take(&mut self.legacy_octal);
         self.in_function = true;
         self.in_async = is_async;
         self.in_generator = is_generator;
+        self.in_class_initializer = false;
+        self.in_formals = true;
+        self.allow_super = is_method || is_class_constructor;
+        self.allow_super_call = is_class_constructor;
         self.new_target_allowed = true;
         let result = (|| -> Result<FunctionData, ParseError> {
             let params = self.parse_param_list()?;
+            self.in_formals = false;
             let (body, use_strict_directive) = self.parse_function_body_block()?;
             let end = self.arena.stmt(body).span;
             let strict = self.strict;
@@ -806,6 +826,10 @@ impl<'a> Parser<'a> {
         self.in_function = saved_in_function;
         self.in_async = saved_in_async;
         self.in_generator = saved_in_generator;
+        self.in_class_initializer = saved_in_class_initializer;
+        self.in_formals = saved_in_formals;
+        self.allow_super = saved_allow_super;
+        self.allow_super_call = saved_allow_super_call;
         self.new_target_allowed = saved_new_target;
         self.legacy_octal = saved_legacy;
         result
@@ -1207,17 +1231,23 @@ impl<'a> Parser<'a> {
                 let saved_in_async = self.in_async;
                 let saved_in_generator = self.in_generator;
                 let saved_class_init = self.in_class_initializer;
+                let saved_allow_super = self.allow_super;
+                let saved_allow_super_call = self.allow_super_call;
                 let saved_new_target = self.new_target_allowed;
                 self.in_function = false;
                 self.in_async = false;
                 self.in_generator = false;
                 self.in_class_initializer = true;
+                self.allow_super = true;
+                self.allow_super_call = false;
                 self.new_target_allowed = false;
                 let block = self.parse_block();
                 self.in_function = saved_in_function;
                 self.in_async = saved_in_async;
                 self.in_generator = saved_in_generator;
                 self.in_class_initializer = saved_class_init;
+                self.allow_super = saved_allow_super;
+                self.allow_super_call = saved_allow_super_call;
                 self.new_target_allowed = saved_new_target;
                 static_items.push(ClassStaticItem::Block(block?));
                 continue;
@@ -1295,17 +1325,23 @@ impl<'a> Parser<'a> {
                     let saved_in_async = self.in_async;
                     let saved_in_generator = self.in_generator;
                     let saved_class_init = self.in_class_initializer;
+                    let saved_allow_super = self.allow_super;
+                    let saved_allow_super_call = self.allow_super_call;
                     let saved_new_target = self.new_target_allowed;
                     self.in_function = false;
                     self.in_async = false;
                     self.in_generator = false;
                     self.in_class_initializer = true;
+                    self.allow_super = true;
+                    self.allow_super_call = false;
                     self.new_target_allowed = false;
                     let init = self.parse_assignment();
                     self.in_function = saved_in_function;
                     self.in_async = saved_in_async;
                     self.in_generator = saved_in_generator;
                     self.in_class_initializer = saved_class_init;
+                    self.allow_super = saved_allow_super;
+                    self.allow_super_call = saved_allow_super_call;
                     self.new_target_allowed = saved_new_target;
                     Some(init?)
                 } else {
@@ -1780,6 +1816,8 @@ impl<'a> Parser<'a> {
         let saved_in_function = self.in_function;
         let saved_in_async = self.in_async;
         let saved_in_generator = self.in_generator;
+        let saved_in_class_initializer = self.in_class_initializer;
+        let saved_in_formals = self.in_formals;
         let saved_new_target = self.new_target_allowed;
         let saved_legacy = std::mem::take(&mut self.legacy_octal);
         let mut is_async = false;
@@ -1796,6 +1834,8 @@ impl<'a> Parser<'a> {
         self.in_function = true;
         self.in_async = is_async;
         self.in_generator = false;
+        self.in_class_initializer = false;
+        self.in_formals = true;
 
         let parsed = (|| -> Result<Option<FunctionData>, ParseError> {
             let params: Vec<ParamSpec> = match self.cur().kind {
@@ -1829,6 +1869,7 @@ impl<'a> Parser<'a> {
             };
 
             self.expect(TokenKind::Arrow, "expected '=>'")?;
+            self.in_formals = false;
             let mut use_strict_directive = false;
             let data = if self.check(TokenKind::LBrace) {
                 let (body, saw_strict) = self.parse_function_body_block()?;
@@ -1884,6 +1925,8 @@ impl<'a> Parser<'a> {
         self.in_function = saved_in_function;
         self.in_async = saved_in_async;
         self.in_generator = saved_in_generator;
+        self.in_class_initializer = saved_in_class_initializer;
+        self.in_formals = saved_in_formals;
         self.new_target_allowed = saved_new_target;
         self.legacy_octal = saved_legacy;
         match parsed {
@@ -1908,8 +1951,14 @@ impl<'a> Parser<'a> {
 
     fn parse_assignment_inner(&mut self) -> Result<ExprId, ParseError> {
         if self.check(TokenKind::Yield) && self.in_generator {
+            if self.in_formals {
+                return Err(ParseError {
+                    message: "yield expression is not allowed in formal parameters".into(),
+                    span: self.cur().span,
+                });
+            }
             let start = self.advance().span;
-            let delegate = self.eat(TokenKind::Star);
+            let delegate = !self.cur().had_newline_before && self.eat(TokenKind::Star);
             let arg = if !delegate
                 && (self.check(TokenKind::Semicolon)
                     || self.check(TokenKind::RBrace)
@@ -2062,6 +2111,12 @@ impl<'a> Parser<'a> {
         if self.check(TokenKind::Await) {
             let top_level_await = self.is_module && !self.in_function && !self.in_class_initializer;
             if self.in_async || top_level_await {
+                if self.in_formals {
+                    return Err(ParseError {
+                        message: "await expression is not allowed in formal parameters".into(),
+                        span: start,
+                    });
+                }
                 self.advance();
                 let expr = self.parse_unary_nested()?;
                 let span = start.merge(self.arena.expr(expr).span);
@@ -2418,6 +2473,13 @@ impl<'a> Parser<'a> {
                 Ok(self.arena.alloc_expr(ExprKind::String(s), tok.span))
             }
             TokenKind::Yield => {
+                if self.in_generator {
+                    return Err(ParseError {
+                        message: "yield is not allowed as an identifier reference in generators"
+                            .into(),
+                        span: tok.span,
+                    });
+                }
                 // Outside generators `yield` is a contextual identifier in
                 // sloppy mode; the validator rejects it in strict mode.
                 self.advance();
@@ -2464,6 +2526,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Super => {
                 self.advance();
+                let is_call = self.check(TokenKind::LParen);
+                if (is_call && !self.allow_super_call) || (!is_call && !self.allow_super) {
+                    return Err(ParseError {
+                        message: "'super' keyword unexpected here".into(),
+                        span: tok.span,
+                    });
+                }
                 Ok(self.arena.alloc_expr(ExprKind::Super, tok.span))
             }
             TokenKind::Ident(atom) => {
@@ -2635,6 +2704,8 @@ impl<'a> Parser<'a> {
 
     fn parse_array_literal(&mut self) -> Result<ExprId, ParseError> {
         let start = self.advance().span;
+        let saved_allow_in = self.allow_in;
+        self.allow_in = true;
         let mut elements = Vec::new();
         while !self.check(TokenKind::RBracket) && !self.check(TokenKind::Eof) {
             if self.eat(TokenKind::Comma) {
@@ -2650,6 +2721,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.allow_in = saved_allow_in;
         let end = self.expect(TokenKind::RBracket, "expected ']'")?.span;
         Ok(self
             .arena
@@ -2658,6 +2730,8 @@ impl<'a> Parser<'a> {
 
     fn parse_object_literal(&mut self) -> Result<ExprId, ParseError> {
         let start = self.advance().span;
+        let saved_allow_in = self.allow_in;
+        self.allow_in = true;
         let mut props = Vec::new();
         while !self.check(TokenKind::RBrace) && !self.check(TokenKind::Eof) {
             let prop_start = self.cur().span;
@@ -2784,6 +2858,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.allow_in = saved_allow_in;
         let end = self.expect(TokenKind::RBrace, "expected '}'")?.span;
         Ok(self
             .arena

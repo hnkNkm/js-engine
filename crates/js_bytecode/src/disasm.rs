@@ -56,6 +56,7 @@ fn disassemble_proto(proto: &FunctionProto, atoms: &AtomTable, out: &mut String)
             | OpCode::Throw
             | OpCode::Return
             | OpCode::LoadArguments
+            | OpCode::LoadCallee
             | OpCode::LoadNewTarget
             | OpCode::LoadImportMeta
             | OpCode::RequireObject

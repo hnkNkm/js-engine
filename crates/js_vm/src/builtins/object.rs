@@ -93,7 +93,25 @@ fn ctor_object(
 ) -> Result<JsValue, VmError> {
     if let Some(&v) = args.first() {
         if !v.is_nullish() {
-            return Ok(v);
+            if Runtime::is_object_like(v) {
+                return Ok(v);
+            }
+            if v.is_string() {
+                return rt.construct_string_wrapper(realm, &[v]);
+            }
+            let realm_data = &rt.realms[realm.0 as usize];
+            let proto = if v.is_number() {
+                realm_data.number_proto
+            } else if v.is_bool() {
+                realm_data.boolean_proto
+            } else if v.is_symbol() {
+                realm_data.symbol_proto
+            } else if v.is_bigint() {
+                realm_data.bigint_proto
+            } else {
+                realm_data.object_proto
+            };
+            return Ok(rt.alloc_primitive_wrapper(realm, proto, v));
         }
     }
     rt.gc_safepoint()?;
@@ -142,6 +160,20 @@ fn proto_to_string(
         }
         if rt.string_wrapper_value(obj_id).is_some() {
             return Ok(rt.alloc_string_value("[object String]"));
+        }
+        if let Some(prim) = rt.primitive_wrapper_value(obj_id) {
+            let label = if prim.is_number() {
+                "[object Number]"
+            } else if prim.is_bool() {
+                "[object Boolean]"
+            } else if prim.is_symbol() {
+                "[object Symbol]"
+            } else if prim.is_bigint() {
+                "[object BigInt]"
+            } else {
+                "[object Object]"
+            };
+            return Ok(rt.alloc_string_value(label));
         }
         let ex = rt.heap.objects.get(obj_id.0).exotic;
         if ex != crate::heap::ObjectRecord::NO_EXOTIC {
@@ -1194,6 +1226,18 @@ fn object_is_extensible(
     }
     if let Some(arr) = val.as_array() {
         return Ok(JsValue::from_bool(!rt.heap.arrays.get(arr.0).frozen));
+    }
+    if let Some(fid) = val.as_function() {
+        if let Some(backing) = rt.heap.functions.get(fid.0).backing_object {
+            return Ok(JsValue::from_bool(rt.heap.is_extensible(backing)));
+        }
+        return Ok(JsValue::TRUE);
+    }
+    if let Some(nid) = val.as_native_fn() {
+        if let Some(backing) = rt.heap.native_fn(nid).and_then(|e| e.backing_object) {
+            return Ok(JsValue::from_bool(rt.heap.is_extensible(backing)));
+        }
+        return Ok(JsValue::TRUE);
     }
     if let Some(host_id) = val.as_host_object() {
         return Ok(JsValue::from_bool(rt.host_is_extensible(host_id)));

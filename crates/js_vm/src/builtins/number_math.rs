@@ -248,13 +248,22 @@ fn bool_to_string(
 }
 
 fn bool_value_of(
-    _rt: &mut Runtime,
+    rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     if this.as_bool().is_some() {
         Ok(this)
+    } else if let Some(obj_id) = this.as_object() {
+        if let Some(v) = rt.primitive_wrapper_value(obj_id) {
+            if v.as_bool().is_some() {
+                return Ok(v);
+            }
+        }
+        Err(VmError::TypeError(
+            "Boolean.prototype.valueOf called on non-boolean".into(),
+        ))
     } else {
         Err(VmError::TypeError(
             "Boolean.prototype.valueOf called on non-boolean".into(),
@@ -263,13 +272,22 @@ fn bool_value_of(
 }
 
 fn num_value_of(
-    _rt: &mut Runtime,
+    rt: &mut Runtime,
     _r: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     if this.is_number() {
         Ok(this)
+    } else if let Some(obj_id) = this.as_object() {
+        if let Some(v) = rt.primitive_wrapper_value(obj_id) {
+            if v.is_number() {
+                return Ok(v);
+            }
+        }
+        Err(VmError::TypeError(
+            "Number.prototype.valueOf called on non-number".into(),
+        ))
     } else {
         Err(VmError::TypeError(
             "Number.prototype.valueOf called on non-number".into(),

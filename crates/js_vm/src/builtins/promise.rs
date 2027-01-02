@@ -1,7 +1,7 @@
 use js_common::AtomId;
 
 use crate::arena::{AsyncFrameId, ObjectId, RealmId, SymbolId};
-use crate::builtins::{define_method, define_method_atom};
+use crate::builtins::define_method_with_length;
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, NativeKind, ObjectRecord};
 use crate::shape::{PropKey, PropertyFlags};
@@ -54,11 +54,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         (r.object_proto, r.promise_proto)
     };
 
-    define_method_atom(rt, prom_proto, AtomId::THEN, proto_then);
-    define_method_atom(rt, prom_proto, AtomId::CATCH, proto_catch);
-    define_method_atom(rt, prom_proto, AtomId::FINALLY, proto_finally);
+    define_method_with_length(rt, prom_proto, "then", proto_then, 2);
+    define_method_with_length(rt, prom_proto, "catch", proto_catch, 1);
+    define_method_with_length(rt, prom_proto, "finally", proto_finally, 1);
 
     let ctor_id = rt.heap.register_native_ctor(AtomId::PROMISE, ctor_promise);
+    rt.heap.set_native_fn_length(ctor_id, 1);
     let ctor_val = JsValue::from_native_fn(ctor_id);
     let backing = rt.heap.ensure_native_backing_object(ctor_id, obj_proto);
     rt.heap.set_own_property_with_flags(
@@ -73,14 +74,14 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         ctor_val,
         PropertyFlags::BUILTIN_METHOD,
     );
-    define_method(rt, backing, "resolve", static_resolve);
-    define_method(rt, backing, "reject", static_reject);
-    define_method(rt, backing, "all", static_all);
-    define_method(rt, backing, "allSettled", static_all_settled);
-    define_method(rt, backing, "any", static_any);
-    define_method(rt, backing, "race", static_race);
-    define_method(rt, backing, "withResolvers", static_with_resolvers);
-    define_method(rt, backing, "try", static_try);
+    define_method_with_length(rt, backing, "resolve", static_resolve, 1);
+    define_method_with_length(rt, backing, "reject", static_reject, 1);
+    define_method_with_length(rt, backing, "all", static_all, 1);
+    define_method_with_length(rt, backing, "allSettled", static_all_settled, 1);
+    define_method_with_length(rt, backing, "any", static_any, 1);
+    define_method_with_length(rt, backing, "race", static_race, 1);
+    define_method_with_length(rt, backing, "withResolvers", static_with_resolvers, 0);
+    define_method_with_length(rt, backing, "try", static_try, 1);
     let species_getter = rt.heap.register_native_fn(AtomId::SPECIES, species_getter);
     rt.heap.define_accessor_with_flags(
         backing,
@@ -208,7 +209,10 @@ pub(crate) fn promise_resolve_value(
     value: JsValue,
 ) -> Result<ObjectId, VmError> {
     if let Some(pid) = is_promise(rt, value) {
-        if promise_realm(rt, pid) == realm {
+        let constructor =
+            rt.get_value_prop_with_getter_key(realm, value, AtomId::CONSTRUCTOR.into())?;
+        let intrinsic = rt.realms[realm.0 as usize].promise_ctor;
+        if constructor == intrinsic {
             return Ok(pid);
         }
     }
@@ -752,8 +756,13 @@ fn static_all(
                     AtomId::VALUE,
                     JsValue::from_int32(left + 1),
                 );
-                let step =
-                    rt.alloc_promise_all_step(results, remaining_obj, capability.resolve, index);
+                let step = rt.alloc_promise_all_step(
+                    realm,
+                    results,
+                    remaining_obj,
+                    capability.resolve,
+                    index,
+                );
                 (step, capability.reject)
             })?;
         if completed {
@@ -766,7 +775,11 @@ fn static_all(
             rt.heap
                 .set_own_property(remaining_obj, AtomId::VALUE, JsValue::from_int32(left));
             if left == 0 {
-                call_capability_function(rt, realm, capability.resolve, results_val)?;
+                if let Err(err) =
+                    call_capability_function(rt, realm, capability.resolve, results_val)
+                {
+                    reject_capability(rt, realm, capability, err)?;
+                }
             }
         }
         Ok(capability.promise)
@@ -813,6 +826,7 @@ fn static_all_settled(
                     JsValue::from_int32(left + 1),
                 );
                 let on_fulfill = rt.alloc_promise_all_settled_step(
+                    realm,
                     results,
                     remaining_obj,
                     capability.resolve,
@@ -821,6 +835,7 @@ fn static_all_settled(
                 );
                 let root = rt.push_root(on_fulfill);
                 let on_reject = rt.alloc_promise_all_settled_step(
+                    realm,
                     results,
                     remaining_obj,
                     capability.resolve,
@@ -840,7 +855,11 @@ fn static_all_settled(
             rt.heap
                 .set_own_property(remaining_obj, AtomId::VALUE, JsValue::from_int32(left));
             if left == 0 {
-                call_capability_function(rt, realm, capability.resolve, results_val)?;
+                if let Err(err) =
+                    call_capability_function(rt, realm, capability.resolve, results_val)
+                {
+                    reject_capability(rt, realm, capability, err)?;
+                }
             }
         }
         Ok(capability.promise)
@@ -887,6 +906,7 @@ fn static_any(
                     JsValue::from_int32(left + 1),
                 );
                 let on_reject = rt.alloc_promise_any_reject_step(
+                    realm,
                     errors,
                     remaining_obj,
                     index,

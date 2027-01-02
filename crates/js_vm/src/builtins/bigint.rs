@@ -165,13 +165,22 @@ fn proto_to_string(
 }
 
 fn proto_value_of(
-    _rt: &mut Runtime,
+    rt: &mut Runtime,
     _realm: RealmId,
     this: JsValue,
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     if this.is_bigint() {
         Ok(this)
+    } else if let Some(obj_id) = this.as_object() {
+        if let Some(v) = rt.primitive_wrapper_value(obj_id) {
+            if v.is_bigint() {
+                return Ok(v);
+            }
+        }
+        Err(VmError::TypeError(
+            "BigInt.prototype.valueOf requires a BigInt".into(),
+        ))
     } else {
         Err(VmError::TypeError(
             "BigInt.prototype.valueOf requires a BigInt".into(),

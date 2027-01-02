@@ -26,6 +26,9 @@ pub struct ExceptionHandler {
     /// True for handlers that run a `finally` block and propagate both
     /// throws and internal return completions.
     pub is_finally: bool,
+    /// True for implicit cleanup handlers that must also run when a
+    /// generator return completion unwinds the frame.
+    pub runs_on_return: bool,
 }
 
 #[derive(Clone, Debug)]

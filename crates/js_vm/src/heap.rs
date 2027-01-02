@@ -163,6 +163,7 @@ pub enum NativeKind {
         remaining: ObjectId,
         resolve: JsValue,
         index: usize,
+        guard: ObjectId,
     },
     PromiseAllSettledStep {
         results: ArrayId,
@@ -170,12 +171,14 @@ pub enum NativeKind {
         resolve: JsValue,
         index: usize,
         is_reject: bool,
+        guard: ObjectId,
     },
     PromiseAnyRejectStep {
         errors: ArrayId,
         remaining: ObjectId,
         index: usize,
         reject: JsValue,
+        guard: ObjectId,
     },
     PromiseFinallyClosure {
         callback: JsValue,
@@ -386,6 +389,8 @@ pub struct NativeFunctionEntry {
     pub backing_object: Option<ObjectId>,
     pub is_constructor: bool,
     pub length: u8,
+    pub name_deleted: bool,
+    pub length_deleted: bool,
     pub live: bool,
     pub color: MarkColor,
 }
@@ -516,6 +521,8 @@ static DEAD_NATIVE_FN_ENTRY: NativeFunctionEntry = NativeFunctionEntry {
     backing_object: None,
     is_constructor: false,
     length: 0,
+    name_deleted: false,
+    length_deleted: false,
     live: false,
     color: MarkColor::White,
 };
@@ -772,6 +779,8 @@ impl Heap {
             backing_object: None,
             is_constructor: false,
             length: 0,
+            name_deleted: false,
+            length_deleted: false,
             live: false,
             color: MarkColor::White,
         })
@@ -784,6 +793,8 @@ impl Heap {
             backing_object: None,
             is_constructor: true,
             length: 0,
+            name_deleted: false,
+            length_deleted: false,
             live: false,
             color: MarkColor::White,
         })
@@ -791,6 +802,17 @@ impl Heap {
 
     pub fn register_native_kind(&mut self, name: AtomId, kind: NativeKind) -> NativeFnId {
         self.register_native_kind_with_ctor(name, kind, false)
+    }
+
+    pub fn register_native_kind_with_length(
+        &mut self,
+        name: AtomId,
+        kind: NativeKind,
+        length: u8,
+    ) -> NativeFnId {
+        let id = self.register_native_kind(name, kind);
+        self.set_native_fn_length(id, length);
+        id
     }
 
     pub fn register_native_kind_with_ctor(
@@ -805,9 +827,17 @@ impl Heap {
             backing_object: None,
             is_constructor,
             length: 0,
+            name_deleted: false,
+            length_deleted: false,
             live: false,
             color: MarkColor::White,
         })
+    }
+
+    pub fn set_native_fn_length(&mut self, id: NativeFnId, length: u8) {
+        if let Some(entry) = self.native_fn_mut(id) {
+            entry.length = length;
+        }
     }
 
     #[inline]

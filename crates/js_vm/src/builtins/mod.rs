@@ -28,8 +28,19 @@ use crate::value::JsValue;
 use crate::vm::Runtime;
 
 pub fn define_method(rt: &mut Runtime, obj: ObjectId, name: &str, func: NativeFn) {
+    define_method_with_length(rt, obj, name, func, 0);
+}
+
+pub fn define_method_with_length(
+    rt: &mut Runtime,
+    obj: ObjectId,
+    name: &str,
+    func: NativeFn,
+    length: u8,
+) {
     let atom = rt.atoms.intern(name);
     let nf = rt.heap.register_native_fn(atom, func);
+    rt.heap.set_native_fn_length(nf, length);
     rt.heap.set_own_property_with_flags(
         obj,
         atom.into(),

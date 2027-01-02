@@ -624,11 +624,17 @@ pub(crate) fn target_own_desc(
             }
         }
         if key == PropKey::Atom(AtomId::NAME) {
+            if entry.name_deleted {
+                return Ok(None);
+            }
             let name = rt.atoms.get(entry.name).to_string();
             let value = rt.alloc_string_value(&name);
             return Ok(Some(data_desc(value, false, false, true)));
         }
         if key == PropKey::Atom(AtomId::LENGTH) {
+            if entry.length_deleted {
+                return Ok(None);
+            }
             return Ok(Some(data_desc(
                 JsValue::from_int32(entry.length as i32),
                 false,
@@ -1005,6 +1011,23 @@ fn lookup_set_target(
                 return (true, flags.is_writable(), JsValue::UNDEFINED);
             }
         }
+        let (name_deleted, length_deleted) = if let Some(fid) = target.as_function() {
+            let f = rt.heap.functions.get(fid.0);
+            (f.name_deleted, f.length_deleted)
+        } else if let Some(nid) = target.as_native_fn() {
+            rt.heap
+                .native_fn(nid)
+                .map(|e| (e.name_deleted, e.length_deleted))
+                .unwrap_or((true, true))
+        } else {
+            (true, true)
+        };
+        if key == PropKey::Atom(AtomId::NAME) && !name_deleted {
+            return (true, false, JsValue::UNDEFINED);
+        }
+        if key == PropKey::Atom(AtomId::LENGTH) && !length_deleted {
+            return (true, false, JsValue::UNDEFINED);
+        }
         let proto = rt.realms[realm.0 as usize].function_proto;
         if let Some((stored, flags)) = rt.heap.lookup_property_entry(proto, key) {
             if flags.is_accessor() {
@@ -1103,6 +1126,15 @@ fn receiver_set_value(
         }
         let props = rt.heap.ensure_array_backing_object(arr_id);
         return receiver_set_value(rt, realm, JsValue::from_object(props), key, val);
+    }
+    if let Some(nid) = receiver.as_native_fn() {
+        if let Some(existing) = target_own_desc(rt, realm, receiver, key)? {
+            if existing.is_accessor() || !existing.writable {
+                return Ok(false);
+            }
+        }
+        rt.set_native_function_property(realm, nid, key, val, false)?;
+        return Ok(true);
     }
     if receiver.is_function() {
         let Some(props) = rt.ensure_define_target(realm, receiver) else {
@@ -1232,11 +1264,11 @@ fn forward_get(
                 return rt.get_object_prop_with_receiver(realm, backing, receiver, key);
             }
         }
-        if key == PropKey::Atom(AtomId::NAME) {
+        if key == PropKey::Atom(AtomId::NAME) && !entry.name_deleted {
             let name = rt.atoms.get(entry.name).to_string();
             return Ok(rt.alloc_string_value(&name));
         }
-        if key == PropKey::Atom(AtomId::LENGTH) {
+        if key == PropKey::Atom(AtomId::LENGTH) && !entry.length_deleted {
             return Ok(JsValue::from_int32(entry.length as i32));
         }
         let fn_proto = rt.realms[realm.0 as usize].function_proto;
@@ -1392,10 +1424,10 @@ fn target_delete(
         return Ok(true);
     }
     if let Some(nid) = target.as_native_fn() {
-        if let Some(backing) = rt.heap.native_fn(nid).and_then(|e| e.backing_object) {
-            return Ok(rt.heap.delete_own_property(backing, key));
+        if rt.heap.native_fn(nid).is_none() {
+            return Ok(false);
         }
-        return Ok(true);
+        return Ok(rt.delete_native_function_property(nid, key));
     }
     if let Some(host_id) = target.as_host_object() {
         return rt.host_delete_property(realm, host_id, key);
@@ -1886,42 +1918,47 @@ pub(crate) fn own_property_keys(
             }
         }
     } else if let Some(nid) = target.as_native_fn() {
-        let backing = rt.heap.native_fn(nid).map(|entry| entry.backing_object);
-        if let Some(backing) = backing {
-            let backing_has_length = backing.is_some_and(|p| {
-                rt.heap
-                    .lookup_own_property_entry(p, AtomId::LENGTH.into())
-                    .is_some()
-            });
-            let backing_has_name = backing.is_some_and(|p| {
-                rt.heap
-                    .lookup_own_property_entry(p, AtomId::NAME.into())
-                    .is_some()
-            });
-            if !backing_has_length {
-                let k = rt.alloc_string_value("length");
+        let (backing, name_deleted, length_deleted) = match rt.heap.native_fn(nid) {
+            Some(entry) => (
+                entry.backing_object,
+                entry.name_deleted,
+                entry.length_deleted,
+            ),
+            None => (None, true, true),
+        };
+        let backing_has_length = backing.is_some_and(|p| {
+            rt.heap
+                .lookup_own_property_entry(p, AtomId::LENGTH.into())
+                .is_some()
+        });
+        let backing_has_name = backing.is_some_and(|p| {
+            rt.heap
+                .lookup_own_property_entry(p, AtomId::NAME.into())
+                .is_some()
+        });
+        if !backing_has_length && !length_deleted {
+            let k = rt.alloc_string_value("length");
+            rt.push_root(k);
+            keys.push(k);
+        }
+        if !backing_has_name && !name_deleted {
+            let k = rt.alloc_string_value("name");
+            rt.push_root(k);
+            keys.push(k);
+        }
+        if let Some(p) = backing {
+            let atoms = rt.heap.own_all_atoms(p);
+            for a in atoms {
+                let units = rt.atom_utf16_units(a);
+                if units.first() == Some(&0) {
+                    continue;
+                }
+                let k = crate::string::alloc_js_string_utf16(rt, &units);
                 rt.push_root(k);
                 keys.push(k);
             }
-            if !backing_has_name {
-                let k = rt.alloc_string_value("name");
-                rt.push_root(k);
-                keys.push(k);
-            }
-            if let Some(p) = backing {
-                let atoms = rt.heap.own_all_atoms(p);
-                for a in atoms {
-                    let units = rt.atom_utf16_units(a);
-                    if units.first() == Some(&0) {
-                        continue;
-                    }
-                    let k = crate::string::alloc_js_string_utf16(rt, &units);
-                    rt.push_root(k);
-                    keys.push(k);
-                }
-                for s in rt.heap.own_symbol_keys(p) {
-                    keys.push(JsValue::from_symbol(s));
-                }
+            for s in rt.heap.own_symbol_keys(p) {
+                keys.push(JsValue::from_symbol(s));
             }
         }
     } else if let Some(host_id) = target.as_host_object() {
@@ -2356,6 +2393,15 @@ pub(crate) fn define_property_on_target(
     }
     if let Some(arr_id) = target.as_array() {
         return Ok(apply_define_on_array(rt, realm, arr_id, key, desc));
+    }
+    if let Some(nid) = target.as_native_fn() {
+        if rt.heap.native_fn(nid).is_none() {
+            return Ok(false);
+        }
+        rt.materialize_native_fn_property(realm, nid, key);
+        let obj_proto = rt.realms[realm.0 as usize].object_proto;
+        let backing = rt.heap.ensure_native_backing_object(nid, obj_proto);
+        return Ok(apply_define_on_object(rt, realm, backing, key, desc));
     }
     if let Some(props) = rt.ensure_define_target(realm, target) {
         return Ok(apply_define_on_object(rt, realm, props, key, desc));
