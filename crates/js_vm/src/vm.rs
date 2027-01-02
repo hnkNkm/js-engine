@@ -8328,6 +8328,70 @@ impl Runtime {
         result
     }
 
+    pub(crate) fn host_freeze(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            guard.freeze(self, realm)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_seal(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let mut guard = rc.borrow_mut();
+            guard.seal(self, realm)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_is_frozen(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let guard = rc.borrow();
+            guard.is_frozen(self, realm)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
+    pub(crate) fn host_is_sealed(
+        &mut self,
+        realm: RealmId,
+        host_id: HostObjectId,
+    ) -> Result<bool, VmError> {
+        let mark = self.push_root(JsValue::from_host_object(host_id));
+        let rc = Rc::clone(self.heap.host_objects.get(host_id.0));
+        self.push_host_trace_roots(&rc);
+        let res = {
+            let guard = rc.borrow();
+            guard.is_sealed(self, realm)
+        };
+        self.pop_roots(mark);
+        res
+    }
+
     pub(crate) fn prop_key_to_value(&mut self, key: PropKey) -> JsValue {
         match key {
             PropKey::Atom(atom) => {

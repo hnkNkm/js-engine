@@ -367,6 +367,100 @@ pub trait HostObject: Any {
         false
     }
 
+    /// Freezes own properties and prevents extensions. The default walks
+    /// `own_keys` and `get_own_property_descriptor`, applying non-writable /
+    /// non-configurable updates through `define_own_property` before calling
+    /// `prevent_extensions`. Hosts may override for more efficient behavior.
+    fn freeze(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<bool, VmError> {
+        let keys = self.own_keys(rt, realm)?;
+        for key in keys {
+            let Some(current) = self.get_own_property_descriptor(rt, realm, key)? else {
+                continue;
+            };
+            let already_frozen = current.configurable == Some(false)
+                && (current.is_accessor() || current.writable == Some(false));
+            if already_frozen {
+                continue;
+            }
+            let update = HostPropertyDescriptor {
+                configurable: Some(false),
+                writable: if current.is_accessor() {
+                    None
+                } else {
+                    Some(false)
+                },
+                ..Default::default()
+            };
+            if !self.define_own_property(rt, realm, key, &update)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.prevent_extensions())
+    }
+
+    /// Seals own properties and prevents extensions. The default walks
+    /// `own_keys` and `get_own_property_descriptor`, applying non-configurable
+    /// updates through `define_own_property` before calling
+    /// `prevent_extensions`.
+    fn seal(&mut self, rt: &mut Runtime, realm: RealmId) -> Result<bool, VmError> {
+        let keys = self.own_keys(rt, realm)?;
+        for key in keys {
+            let Some(current) = self.get_own_property_descriptor(rt, realm, key)? else {
+                continue;
+            };
+            if current.configurable == Some(false) {
+                continue;
+            }
+            let update = HostPropertyDescriptor {
+                configurable: Some(false),
+                ..Default::default()
+            };
+            if !self.define_own_property(rt, realm, key, &update)? {
+                return Ok(false);
+            }
+        }
+        Ok(self.prevent_extensions())
+    }
+
+    /// Reports whether the host object is frozen. The default checks
+    /// extensibility and each own property descriptor.
+    fn is_frozen(&self, rt: &mut Runtime, realm: RealmId) -> Result<bool, VmError> {
+        if self.is_extensible() {
+            return Ok(false);
+        }
+        let keys = self.own_keys(rt, realm)?;
+        for key in keys {
+            let Some(desc) = self.get_own_property_descriptor(rt, realm, key)? else {
+                continue;
+            };
+            if desc.configurable != Some(false) {
+                return Ok(false);
+            }
+            if !desc.is_accessor() && desc.writable != Some(false) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Reports whether the host object is sealed. The default checks
+    /// extensibility and each own property descriptor.
+    fn is_sealed(&self, rt: &mut Runtime, realm: RealmId) -> Result<bool, VmError> {
+        if self.is_extensible() {
+            return Ok(false);
+        }
+        let keys = self.own_keys(rt, realm)?;
+        for key in keys {
+            let Some(desc) = self.get_own_property_descriptor(rt, realm, key)? else {
+                continue;
+            };
+            if desc.configurable != Some(false) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn is_callable(&self) -> bool {
         false
     }
@@ -431,6 +525,8 @@ pub struct HostFunction {
     trace: Option<Box<HostTraceFn>>,
     object_proto: Option<ObjectId>,
     constructor_prototype: Option<ObjectId>,
+    prototype_writable: bool,
+    extensible: bool,
 }
 
 impl HostFunction {
@@ -446,6 +542,8 @@ impl HostFunction {
             trace: None,
             object_proto: None,
             constructor_prototype: None,
+            prototype_writable: true,
+            extensible: true,
         }
     }
 
@@ -515,7 +613,7 @@ impl HostObject for HostFunction {
             if let Some(proto) = self.constructor_prototype {
                 return Ok(Some(
                     HostPropertyDescriptor::data(JsValue::from_object(proto))
-                        .writable(true)
+                        .writable(self.prototype_writable)
                         .enumerable(false)
                         .configurable(false),
                 ));
@@ -524,6 +622,67 @@ impl HostObject for HostFunction {
         Ok(self
             .get_prop_key(rt, realm, key)?
             .map(HostPropertyDescriptor::data))
+    }
+
+    fn set_prop_key(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        key: PropKey,
+        value: JsValue,
+    ) -> Result<bool, VmError> {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && self.constructor_prototype.is_some() {
+            if !self.prototype_writable {
+                return Ok(false);
+            }
+            if let Some(obj) = value.as_object() {
+                self.constructor_prototype = Some(obj);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+
+    fn define_own_property(
+        &mut self,
+        _rt: &mut Runtime,
+        _realm: RealmId,
+        key: PropKey,
+        desc: &HostPropertyDescriptor,
+    ) -> Result<bool, VmError> {
+        if key == PropKey::Atom(AtomId::PROTOTYPE) && self.constructor_prototype.is_some() {
+            if desc.is_accessor()
+                || desc.enumerable == Some(true)
+                || desc.configurable == Some(true)
+                || (desc.writable == Some(true) && !self.prototype_writable)
+            {
+                return Ok(false);
+            }
+            if let Some(value) = desc.value {
+                if !self.prototype_writable {
+                    return Ok(false);
+                }
+                let Some(obj) = value.as_object() else {
+                    return Ok(false);
+                };
+                self.constructor_prototype = Some(obj);
+            }
+            if desc.writable == Some(false) {
+                self.prototype_writable = false;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn is_extensible(&self) -> bool {
+        self.extensible
+    }
+
+    fn prevent_extensions(&mut self) -> bool {
+        self.extensible = false;
+        true
     }
 
     fn is_callable(&self) -> bool {

@@ -820,7 +820,7 @@ fn object_set_prototype_of(
 
 fn object_freeze(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -832,13 +832,17 @@ fn object_freeze(
         if let Some(p) = rt.heap.arrays.get(arr.0).props {
             rt.heap.freeze_object(p);
         }
+    } else if let Some(host_id) = val.as_host_object() {
+        if !rt.host_freeze(realm, host_id)? {
+            return Err(VmError::TypeError("Cannot freeze object".into()));
+        }
     }
     Ok(val)
 }
 
 fn object_is_frozen(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -848,6 +852,9 @@ fn object_is_frozen(
     }
     if let Some(arr) = val.as_array() {
         return Ok(JsValue::from_bool(rt.heap.arrays.get(arr.0).frozen));
+    }
+    if let Some(host_id) = val.as_host_object() {
+        return Ok(JsValue::from_bool(rt.host_is_frozen(realm, host_id)?));
     }
     Ok(JsValue::TRUE)
 }
@@ -1089,7 +1096,7 @@ fn object_get_own_property_symbols(
 
 fn object_seal(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -1101,13 +1108,17 @@ fn object_seal(
         if let Some(p) = rt.heap.arrays.get(arr.0).props {
             rt.heap.seal_object(p);
         }
+    } else if let Some(host_id) = val.as_host_object() {
+        if !rt.host_seal(realm, host_id)? {
+            return Err(VmError::TypeError("Cannot seal object".into()));
+        }
     }
     Ok(val)
 }
 
 fn object_is_sealed(
     rt: &mut Runtime,
-    _realm: RealmId,
+    realm: RealmId,
     _this: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, VmError> {
@@ -1117,6 +1128,9 @@ fn object_is_sealed(
     }
     if let Some(arr) = val.as_array() {
         return Ok(JsValue::from_bool(rt.heap.arrays.get(arr.0).frozen));
+    }
+    if let Some(host_id) = val.as_host_object() {
+        return Ok(JsValue::from_bool(rt.host_is_sealed(realm, host_id)?));
     }
     Ok(JsValue::TRUE)
 }
