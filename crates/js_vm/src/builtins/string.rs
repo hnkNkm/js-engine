@@ -358,6 +358,12 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, str_proto, "trimEnd", proto_trim_end);
     define_method(rt, str_proto, "toLowerCase", proto_to_lower);
     define_method(rt, str_proto, "toUpperCase", proto_to_upper);
+    define_method(rt, str_proto, "toLocaleLowerCase", proto_to_lower);
+    define_method(rt, str_proto, "toLocaleUpperCase", proto_to_upper);
+    define_method(rt, str_proto, "localeCompare", proto_locale_compare);
+    define_method(rt, str_proto, "normalize", proto_normalize);
+    define_method(rt, str_proto, "isWellFormed", proto_is_well_formed);
+    define_method(rt, str_proto, "toWellFormed", proto_to_well_formed);
     define_method(rt, str_proto, "repeat", proto_repeat);
     define_method(rt, str_proto, "padStart", proto_pad_start);
     define_method(rt, str_proto, "padEnd", proto_pad_end);
@@ -996,6 +1002,105 @@ fn proto_to_upper(
     let units = require_this_string_units(rt, _r, this)?;
     let mapped = map_case_units(&units, true);
     Ok(alloc_js_string_utf16(rt, &mapped))
+}
+
+fn proto_locale_compare(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let left = require_this_string_units(rt, _r, this)?;
+    let right = arg_string_units(rt, _r, args, 0)?;
+    let result = match left.cmp(&right) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    };
+    Ok(JsValue::from_int32(result))
+}
+
+fn proto_normalize(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let units = require_this_string_units(rt, _r, this)?;
+    let form_units: Vec<u16> = match args.first() {
+        None => "NFC".encode_utf16().collect(),
+        Some(v) if v.is_undefined() => "NFC".encode_utf16().collect(),
+        Some(_) => arg_string_units(rt, _r, args, 0)?,
+    };
+    let valid = ["NFC", "NFD", "NFKC", "NFKD"]
+        .iter()
+        .any(|form| form.encode_utf16().eq(form_units.iter().copied()));
+    if !valid {
+        return Err(VmError::RangeError(
+            "The normalization form should be one of NFC, NFD, NFKC, NFKD.".into(),
+        ));
+    }
+    // No Unicode normalization tables are bundled; normalization is the
+    // identity function while still validating the receiver and form.
+    ensure_string_output(rt, units.len(), "Invalid string length")?;
+    Ok(alloc_js_string_utf16(rt, &units))
+}
+
+fn proto_is_well_formed(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let units = require_this_string_units(rt, _r, this)?;
+    let mut i = 0usize;
+    while i < units.len() {
+        let unit = units[i];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                i += 2;
+            } else {
+                return Ok(JsValue::FALSE);
+            }
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return Ok(JsValue::FALSE);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(JsValue::TRUE)
+}
+
+fn proto_to_well_formed(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let units = require_this_string_units(rt, _r, this)?;
+    let mut out = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let unit = units[i];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                out.push(unit);
+                out.push(units[i + 1]);
+                i += 2;
+            } else {
+                out.push(0xFFFD);
+                i += 1;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            out.push(0xFFFD);
+            i += 1;
+        } else {
+            out.push(unit);
+            i += 1;
+        }
+    }
+    ensure_string_output(rt, out.len(), "Invalid string length")?;
+    Ok(alloc_js_string_utf16(rt, &out))
 }
 
 fn proto_repeat(

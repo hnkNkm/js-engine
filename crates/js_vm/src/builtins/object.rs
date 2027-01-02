@@ -20,6 +20,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, obj_proto, "toString", proto_to_string);
     define_method(rt, obj_proto, "toLocaleString", proto_to_locale_string);
     define_method(rt, obj_proto, "valueOf", proto_value_of);
+    define_method(rt, obj_proto, "__defineGetter__", proto_define_getter);
+    define_method(rt, obj_proto, "__defineSetter__", proto_define_setter);
+    define_method(rt, obj_proto, "__lookupGetter__", proto_lookup_getter);
+    define_method(rt, obj_proto, "__lookupSetter__", proto_lookup_setter);
 
     let ctor_id = rt.heap.register_native_ctor(AtomId::OBJECT, ctor_object);
     let ctor_val = JsValue::from_native_fn(ctor_id);
@@ -295,6 +299,145 @@ fn proto_value_of(
     _args: &[JsValue],
 ) -> Result<JsValue, VmError> {
     Ok(this)
+}
+
+fn legacy_define_accessor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+    is_get: bool,
+) -> Result<JsValue, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    let func = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !rt.is_callable_value(func) {
+        return Err(VmError::TypeError(if is_get {
+            "__defineGetter__ requires a function".into()
+        } else {
+            "__defineSetter__ requires a function".into()
+        }));
+    }
+    let key_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = rt.value_to_prop_key(key_val);
+    // Primitive receivers are boxed into an ephemeral wrapper; the definition
+    // is not observable afterwards.
+    if !Runtime::is_object_like(this) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let desc = crate::builtins::proxy_reflect::PropDescriptor {
+        has_value: false,
+        value: JsValue::UNDEFINED,
+        has_writable: false,
+        writable: false,
+        has_get: is_get,
+        get: if is_get { func } else { JsValue::UNDEFINED },
+        has_set: !is_get,
+        set: if is_get { JsValue::UNDEFINED } else { func },
+        has_enumerable: true,
+        enumerable: true,
+        has_configurable: true,
+        configurable: true,
+    };
+    let ok =
+        crate::builtins::proxy_reflect::define_property_on_target(rt, realm, this, key, &desc)?;
+    if !ok {
+        return Err(VmError::TypeError(
+            "Cannot define property on object".into(),
+        ));
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn proto_define_getter(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    legacy_define_accessor(rt, realm, this, args, true)
+}
+
+fn proto_define_setter(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    legacy_define_accessor(rt, realm, this, args, false)
+}
+
+fn legacy_lookup_accessor(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+    is_get: bool,
+) -> Result<JsValue, VmError> {
+    if this.is_nullish() {
+        return Err(VmError::TypeError(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    let key_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = rt.value_to_prop_key(key_val);
+    let realm_data = &rt.realms[realm.0 as usize];
+    let mut current = if this.is_number() {
+        JsValue::from_object(realm_data.number_proto)
+    } else if this.is_bool() {
+        JsValue::from_object(realm_data.boolean_proto)
+    } else if this.is_symbol() {
+        JsValue::from_object(realm_data.symbol_proto)
+    } else if this.is_bigint() {
+        JsValue::from_object(realm_data.bigint_proto)
+    } else {
+        this
+    };
+    let mut hops = 0usize;
+    while !current.is_nullish() {
+        if let Some(desc) =
+            crate::builtins::proxy_reflect::target_own_desc(rt, realm, current, key)?
+        {
+            return Ok(if is_get {
+                if desc.has_get {
+                    desc.get
+                } else {
+                    JsValue::UNDEFINED
+                }
+            } else if desc.has_set {
+                desc.set
+            } else {
+                JsValue::UNDEFINED
+            });
+        }
+        if hops > 1024 {
+            break;
+        }
+        current = object_get_prototype_of(rt, realm, JsValue::UNDEFINED, &[current])?;
+        hops += 1;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn proto_lookup_getter(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    legacy_lookup_accessor(rt, realm, this, args, true)
+}
+
+fn proto_lookup_setter(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    legacy_lookup_accessor(rt, realm, this, args, false)
 }
 
 fn proto_to_locale_string(

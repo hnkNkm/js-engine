@@ -179,7 +179,7 @@ fn parse_radix_uint(s: &str, radix: u32) -> f64 {
     acc
 }
 
-fn parse_js_numeric_string(t: &str) -> f64 {
+pub(crate) fn parse_js_numeric_string(t: &str) -> f64 {
     if t.is_empty() {
         return 0.0;
     }
@@ -209,6 +209,56 @@ fn parse_js_numeric_string(t: &str) -> f64 {
         return f64::NAN;
     }
     t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// ECMAScript ToNumber (7.1.4), including user-defined `valueOf`/`toString`
+/// conversion, string numeric parsing, and the BigInt/Symbol TypeErrors.
+pub(crate) fn to_number_spec(rt: &mut Runtime, realm: RealmId, v: JsValue) -> Result<f64, VmError> {
+    let prim = if Runtime::is_object_like(v) {
+        rt.to_primitive(realm, v, "number")?
+    } else {
+        v
+    };
+    if prim.is_symbol() {
+        return Err(VmError::TypeError(
+            "Cannot convert a Symbol value to a number".into(),
+        ));
+    }
+    if prim.is_bigint() {
+        return Err(VmError::TypeError(
+            "Cannot convert a BigInt value to a number".into(),
+        ));
+    }
+    if let Some(n) = prim.as_number() {
+        return Ok(n);
+    }
+    if prim.is_string() {
+        let s = rt.format_value(prim);
+        return Ok(parse_js_numeric_string(s.trim()));
+    }
+    if let Some(b) = prim.as_bool() {
+        return Ok(if b { 1.0 } else { 0.0 });
+    }
+    if prim.is_null() {
+        return Ok(0.0);
+    }
+    Ok(f64::NAN)
+}
+
+/// ECMAScript ToIntegerOrInfinity (7.1.5).
+pub(crate) fn to_integer_or_infinity(
+    rt: &mut Runtime,
+    realm: RealmId,
+    v: JsValue,
+) -> Result<f64, VmError> {
+    let n = to_number_spec(rt, realm, v)?;
+    if n.is_nan() || n == 0.0 {
+        return Ok(0.0);
+    }
+    if n.is_infinite() {
+        return Ok(n);
+    }
+    Ok(n.trunc())
 }
 
 pub fn to_number_strict(rt: &Runtime, v: JsValue) -> f64 {

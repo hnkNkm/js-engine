@@ -24,8 +24,17 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, date_proto, "toJSON", proto_to_json);
     define_method(rt, date_proto, "toString", proto_to_string);
     define_method(rt, date_proto, "toUTCString", proto_to_utc_string);
+    define_method(rt, date_proto, "toGMTString", proto_to_utc_string);
     define_method(rt, date_proto, "toDateString", proto_to_date_string);
     define_method(rt, date_proto, "toTimeString", proto_to_time_string);
+    define_method(rt, date_proto, "toLocaleDateString", proto_to_date_string);
+    define_method(rt, date_proto, "toLocaleTimeString", proto_to_time_string);
+    define_method(
+        rt,
+        date_proto,
+        "getTimezoneOffset",
+        proto_get_timezone_offset,
+    );
     define_method(rt, date_proto, "getUTCFullYear", proto_get_year);
     define_method(rt, date_proto, "getFullYear", proto_get_year);
     define_method(rt, date_proto, "getUTCMonth", proto_get_month);
@@ -49,6 +58,16 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, date_proto, "setUTCMinutes", proto_set_minutes);
     define_method(rt, date_proto, "setUTCSeconds", proto_set_seconds);
     define_method(rt, date_proto, "setUTCMilliseconds", proto_set_ms);
+    // Local time is UTC in this engine, so the local setters share the UTC
+    // implementations (and getTimezoneOffset is always 0 for valid dates).
+    define_method(rt, date_proto, "setFullYear", proto_set_full_year);
+    define_method(rt, date_proto, "setMonth", proto_set_month);
+    define_method(rt, date_proto, "setDate", proto_set_date);
+    define_method(rt, date_proto, "setHours", proto_set_hours);
+    define_method(rt, date_proto, "setMinutes", proto_set_minutes);
+    define_method(rt, date_proto, "setSeconds", proto_set_seconds);
+    define_method(rt, date_proto, "setMilliseconds", proto_set_ms);
+    define_method(rt, date_proto, "setYear", proto_set_year);
 
     let ctor_id = rt.heap.register_native_ctor(AtomId::DATE, ctor_date);
     let ctor_val = JsValue::from_native_fn(ctor_id);
@@ -484,6 +503,20 @@ fn static_parse(
     Ok(JsValue::from_number(parse_iso_date(&s)))
 }
 
+fn proto_get_timezone_offset(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (_, ms) = get_date_ms(rt, this)?;
+    if ms.is_finite() {
+        Ok(JsValue::from_int32(0))
+    } else {
+        Ok(JsValue::NAN)
+    }
+}
+
 fn proto_get_time(
     rt: &mut Runtime,
     _r: RealmId,
@@ -824,6 +857,41 @@ fn proto_set_ms(
         base.minute as f64,
         base.second as f64,
         millis,
+    );
+    Ok(set_date_ms(rt, ex, new_ms))
+}
+
+fn proto_set_year(
+    rt: &mut Runtime,
+    _r: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let (ex, ms) = get_date_ms(rt, this)?;
+    let base = decompose_ms(ms)
+        .or_else(|| decompose_ms(0.0))
+        .ok_or_else(|| VmError::TypeError("Date method called on non-Date".into()))?;
+    let raw = args
+        .first()
+        .map(|v| v.to_number_lossy())
+        .unwrap_or(f64::NAN);
+    if raw.is_nan() {
+        return Ok(set_date_ms(rt, ex, f64::NAN));
+    }
+    let truncated = raw.trunc();
+    let year = if (0.0..=99.0).contains(&truncated) {
+        truncated + 1900.0
+    } else {
+        raw
+    };
+    let new_ms = compose_utc_parts(
+        year,
+        base.month as f64,
+        base.day as f64,
+        base.hour as f64,
+        base.minute as f64,
+        base.second as f64,
+        base.ms as f64,
     );
     Ok(set_date_ms(rt, ex, new_ms))
 }

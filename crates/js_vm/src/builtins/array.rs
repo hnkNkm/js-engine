@@ -3,9 +3,10 @@ use std::cmp::Ordering;
 
 use js_common::AtomId;
 
-use crate::arena::RealmId;
-use crate::builtins::define_method;
+use crate::arena::{RealmId, SymbolId};
+use crate::builtins::{define_method, define_method_with_length};
 use crate::embedder::VmError;
+use crate::heap::NativeKind;
 use crate::shape::{PropKey, PropertyFlags};
 use crate::string::alloc_js_string_utf16;
 use crate::value::JsValue;
@@ -83,6 +84,7 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, backing, "isArray", static_is_array);
     define_method(rt, backing, "of", static_of);
     define_method(rt, backing, "from", static_from);
+    define_method_with_length(rt, backing, "fromAsync", static_from_async, 1);
 
     rt.set_global(realm, AtomId::ARRAY, ctor_val);
 }
@@ -357,6 +359,556 @@ fn static_from(
     let out_arr = JsValue::from_array(rt.heap.alloc_array(items));
     rt.pop_roots(root_start);
     Ok(out_arr)
+}
+
+const FA_CTOR: usize = 0;
+const FA_MAPFN: usize = 1;
+const FA_THISARG: usize = 2;
+const FA_ITEMS: usize = 3;
+const FA_MODE: usize = 4;
+const FA_ITER: usize = 5;
+const FA_SOURCE: usize = 6;
+const FA_LEN: usize = 7;
+const FA_INDEX: usize = 8;
+const FA_STAGE: usize = 9;
+const FA_ON_VALUE: usize = 10;
+const FA_ON_REJECT: usize = 11;
+const FA_RESOLVE: usize = 12;
+const FA_REJECT: usize = 13;
+const FA_SLOTS: usize = 14;
+
+const FA_MODE_ASYNC: i32 = 0;
+const FA_MODE_SYNC: i32 = 1;
+const FA_MODE_ARRAY_LIKE: i32 = 2;
+const FA_STAGE_NEXT: i32 = 0;
+const FA_STAGE_VALUE: i32 = 1;
+const FA_STAGE_MAPPED: i32 = 2;
+
+fn fa_get(rt: &Runtime, state: JsValue, slot: usize) -> JsValue {
+    state
+        .as_array()
+        .map(|id| rt.heap.arrays.get(id.0).elements[slot])
+        .unwrap_or(JsValue::UNDEFINED)
+}
+
+fn fa_set(rt: &mut Runtime, state: JsValue, slot: usize, val: JsValue) {
+    if let Some(id) = state.as_array() {
+        rt.heap.write_barrier(val);
+        let els = &mut rt.heap.arrays.get_mut(id.0).elements;
+        if slot < els.len() {
+            els[slot] = val;
+        }
+    }
+}
+
+fn fa_get_i32(rt: &Runtime, state: JsValue, slot: usize) -> i32 {
+    fa_get(rt, state, slot).as_int32().unwrap_or(0)
+}
+
+fn fa_get_f64(rt: &Runtime, state: JsValue, slot: usize) -> f64 {
+    fa_get(rt, state, slot).as_number().unwrap_or(0.0)
+}
+
+fn fa_close_iterator(rt: &mut Runtime, realm: RealmId, state: JsValue) -> Result<(), VmError> {
+    let iter = fa_get(rt, state, FA_ITER);
+    if iter.is_undefined() || iter.is_nullish() {
+        return Ok(());
+    }
+    let iter_root = rt.push_root(iter);
+    fa_set(rt, state, FA_ITER, JsValue::UNDEFINED);
+    let result = match rt.close_iterator(realm, iter) {
+        Ok(()) => Ok(()),
+        Err(VmError::Interrupted) => Err(VmError::Interrupted),
+        Err(VmError::OutOfMemory) => Err(VmError::OutOfMemory),
+        Err(_) => Ok(()),
+    };
+    rt.pop_roots(iter_root);
+    result
+}
+
+fn fa_reject_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    reason: JsValue,
+) -> Result<(), VmError> {
+    let reject = fa_get(rt, state, FA_REJECT);
+    let root = rt.push_root(reason);
+    let result = rt.call_value(realm, reject, JsValue::UNDEFINED, &[reason]);
+    rt.pop_roots(root);
+    result.map(|_| ())
+}
+
+fn fa_reject_err(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    err: VmError,
+) -> Result<(), VmError> {
+    let reason = rt.vm_error_to_thrown_public(realm, err)?;
+    let reason_root = rt.push_root(reason);
+    let result = match fa_close_iterator(rt, realm, state) {
+        Ok(()) => fa_reject_value(rt, realm, state, reason),
+        Err(uncatchable) => Err(uncatchable),
+    };
+    rt.pop_roots(reason_root);
+    result
+}
+
+fn fa_append(rt: &mut Runtime, state: JsValue, value: JsValue, idx: usize) -> Result<(), VmError> {
+    let items = fa_get(rt, state, FA_ITEMS);
+    let Some(items_id) = items.as_array() else {
+        return Err(VmError::RuntimeError(
+            "invalid Array.fromAsync state".into(),
+        ));
+    };
+    let max_len = crate::vm::MAX_SINGLE_ALLOC_BYTES / std::mem::size_of::<JsValue>();
+    if idx >= max_len {
+        return Err(VmError::RangeError("Invalid array length".into()));
+    }
+    if (idx & 1023) == 0 {
+        rt.ensure_heap_bytes((idx + 1).saturating_mul(std::mem::size_of::<JsValue>()))?;
+    }
+    rt.heap.write_barrier(value);
+    let els = &mut rt.heap.arrays.get_mut(items_id.0).elements;
+    if els.len() == idx {
+        els.push(value);
+    } else if els.len() > idx {
+        els[idx] = value;
+    } else {
+        while els.len() < idx {
+            els.push(JsValue::UNDEFINED);
+        }
+        els.push(value);
+    }
+    Ok(())
+}
+
+fn fa_await(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    value: JsValue,
+) -> Result<(), VmError> {
+    let value_root = rt.push_root(value);
+    let resolved = crate::builtins::promise::promise_resolve_value(rt, realm, value);
+    rt.pop_roots(value_root);
+    let p = resolved?;
+    let p_val = JsValue::from_object(p);
+    let root = rt.push_root(p_val);
+    let on_value = fa_get(rt, state, FA_ON_VALUE);
+    let on_reject = fa_get(rt, state, FA_ON_REJECT);
+    crate::builtins::promise::attach_reaction(
+        rt,
+        p,
+        crate::builtins::promise::PromiseReaction::Callback {
+            on_fulfill: on_value,
+            on_reject,
+            target: None,
+            cap_resolve: JsValue::UNDEFINED,
+            cap_reject: JsValue::UNDEFINED,
+        },
+    );
+    rt.pop_roots(root);
+    Ok(())
+}
+
+fn fa_finish(rt: &mut Runtime, realm: RealmId, state: JsValue) -> Result<(), VmError> {
+    let items = fa_get(rt, state, FA_ITEMS);
+    let Some(items_id) = items.as_array() else {
+        return Err(VmError::RuntimeError(
+            "invalid Array.fromAsync state".into(),
+        ));
+    };
+    let len = rt.heap.arrays.get(items_id.0).elements.len();
+    let ctor = fa_get(rt, state, FA_CTOR);
+    let target_val = if rt.is_constructor_value(ctor) {
+        rt.construct_value(realm, ctor, &[])?
+    } else {
+        JsValue::from_array(rt.heap.alloc_array(Vec::new()))
+    };
+    if !Runtime::is_object_like(target_val) {
+        return Err(VmError::TypeError(
+            "Array.fromAsync constructor did not return an object".into(),
+        ));
+    }
+    let root = rt.push_root(target_val);
+    let result = (|| -> Result<(), VmError> {
+        let mut work = 0usize;
+        for i in 0..len {
+            rt.work_step(&mut work)?;
+            let value = rt.heap.arrays.get(items_id.0).elements[i];
+            let value_root = rt.push_root(value);
+            let key = PropKey::Atom(rt.atoms.intern(&i.to_string()));
+            let desc = crate::builtins::proxy_reflect::PropDescriptor {
+                has_value: true,
+                value,
+                has_writable: true,
+                writable: true,
+                has_get: false,
+                get: JsValue::UNDEFINED,
+                has_set: false,
+                set: JsValue::UNDEFINED,
+                has_enumerable: true,
+                enumerable: true,
+                has_configurable: true,
+                configurable: true,
+            };
+            let defined = crate::builtins::proxy_reflect::define_property_on_target(
+                rt, realm, target_val, key, &desc,
+            )?;
+            rt.pop_roots(value_root);
+            if !defined {
+                return Err(VmError::TypeError("Cannot define array element".into()));
+            }
+        }
+        if target_val.as_array().is_none() {
+            let len_val = JsValue::from_number(len as f64);
+            if let Some(obj_id) = target_val.as_object() {
+                rt.set_object_prop_with_setter(realm, obj_id, AtomId::LENGTH.into(), len_val)?;
+            } else {
+                let desc = crate::builtins::proxy_reflect::PropDescriptor {
+                    has_value: true,
+                    value: len_val,
+                    has_writable: true,
+                    writable: true,
+                    has_get: false,
+                    get: JsValue::UNDEFINED,
+                    has_set: false,
+                    set: JsValue::UNDEFINED,
+                    has_enumerable: true,
+                    enumerable: true,
+                    has_configurable: true,
+                    configurable: true,
+                };
+                let ok = crate::builtins::proxy_reflect::define_property_on_target(
+                    rt,
+                    realm,
+                    target_val,
+                    AtomId::LENGTH.into(),
+                    &desc,
+                )?;
+                if !ok {
+                    return Err(VmError::TypeError("Cannot define array length".into()));
+                }
+            }
+        }
+        let resolve = fa_get(rt, state, FA_RESOLVE);
+        let target_root = rt.push_root(target_val);
+        let res = rt.call_value(realm, resolve, JsValue::UNDEFINED, &[target_val]);
+        rt.pop_roots(target_root);
+        res.map(|_| ())
+    })();
+    rt.pop_roots(root);
+    result
+}
+
+fn fa_advance(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let root = rt.push_root(state);
+    let result = (|| -> Result<(), VmError> {
+        let mode = fa_get_i32(rt, state, FA_MODE);
+        match mode {
+            FA_MODE_ARRAY_LIKE => {
+                let idx = fa_get_f64(rt, state, FA_INDEX);
+                let len = fa_get_f64(rt, state, FA_LEN);
+                if idx >= len {
+                    return fa_finish(rt, realm, state);
+                }
+                let source = fa_get(rt, state, FA_SOURCE);
+                let key = PropKey::Atom(rt.atoms.intern(&(idx as usize).to_string()));
+                let value = rt.get_value_prop_with_getter_key(realm, source, key)?;
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+                fa_await(rt, realm, state, value)
+            }
+            FA_MODE_SYNC => {
+                let iter = fa_get(rt, state, FA_ITER);
+                let (value, done) = rt.iterator_next(realm, iter)?;
+                if done {
+                    fa_set(rt, state, FA_ITER, JsValue::UNDEFINED);
+                    return fa_finish(rt, realm, state);
+                }
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+                fa_await(rt, realm, state, value)
+            }
+            FA_MODE_ASYNC => {
+                let iter = fa_get(rt, state, FA_ITER);
+                let next_fn =
+                    rt.get_value_prop_with_getter_key(realm, iter, AtomId::NEXT.into())?;
+                if !rt.is_callable_value(next_fn) {
+                    return Err(VmError::TypeError("iterator.next is not a function".into()));
+                }
+                let next_root = rt.push_root(next_fn);
+                let res = rt.call_value(realm, next_fn, iter, &[]);
+                rt.pop_roots(next_root);
+                let next_result = res?;
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_NEXT));
+                fa_await(rt, realm, state, next_result)
+            }
+            _ => Err(VmError::RuntimeError(
+                "invalid Array.fromAsync state".into(),
+            )),
+        }
+    })();
+    rt.pop_roots(root);
+    result.map(|()| JsValue::UNDEFINED)
+}
+
+fn from_async_on_value(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let state_root = rt.push_root(state);
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let value_root = rt.push_root(value);
+    let outcome = (|| -> Result<(), VmError> {
+        let stage = fa_get_i32(rt, state, FA_STAGE);
+        match stage {
+            FA_STAGE_NEXT => {
+                if !Runtime::is_object_like(value) {
+                    return Err(VmError::TypeError(
+                        "iterator result is not an object".into(),
+                    ));
+                }
+                let done_val =
+                    rt.get_value_prop_with_getter_key(realm, value, AtomId::DONE.into())?;
+                if rt.is_truthy(done_val) {
+                    fa_set(rt, state, FA_ITER, JsValue::UNDEFINED);
+                    return fa_finish(rt, realm, state);
+                }
+                let next_value =
+                    rt.get_value_prop_with_getter_key(realm, value, AtomId::VALUE.into())?;
+                let nv_root = rt.push_root(next_value);
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+                let res = fa_await(rt, realm, state, next_value);
+                rt.pop_roots(nv_root);
+                res
+            }
+            FA_STAGE_VALUE => {
+                let idx = fa_get_f64(rt, state, FA_INDEX) as usize;
+                let mapfn = fa_get(rt, state, FA_MAPFN);
+                if !mapfn.is_undefined() {
+                    let this_arg = fa_get(rt, state, FA_THISARG);
+                    let mapped = rt.call_value(
+                        realm,
+                        mapfn,
+                        this_arg,
+                        &[value, JsValue::from_int32(idx as i32)],
+                    )?;
+                    let mapped_root = rt.push_root(mapped);
+                    fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_MAPPED));
+                    let res = fa_await(rt, realm, state, mapped);
+                    rt.pop_roots(mapped_root);
+                    return res;
+                }
+                fa_append(rt, state, value, idx)?;
+                fa_set(rt, state, FA_INDEX, JsValue::from_number((idx + 1) as f64));
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+                fa_advance(rt, realm, state, &[]).map(|_| ())
+            }
+            FA_STAGE_MAPPED => {
+                let idx = fa_get_f64(rt, state, FA_INDEX) as usize;
+                fa_append(rt, state, value, idx)?;
+                fa_set(rt, state, FA_INDEX, JsValue::from_number((idx + 1) as f64));
+                fa_set(rt, state, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+                fa_advance(rt, realm, state, &[]).map(|_| ())
+            }
+            _ => Err(VmError::RuntimeError(
+                "invalid Array.fromAsync stage".into(),
+            )),
+        }
+    })();
+    let result = match outcome {
+        Ok(()) => Ok(()),
+        Err(err) => fa_reject_err(rt, realm, state, err),
+    };
+    rt.pop_roots(value_root);
+    rt.pop_roots(state_root);
+    match result {
+        Ok(()) => Ok(JsValue::UNDEFINED),
+        Err(err @ (VmError::Interrupted | VmError::OutOfMemory)) => Err(err),
+        Err(_) => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn from_async_on_reject(
+    rt: &mut Runtime,
+    realm: RealmId,
+    state: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let state_root = rt.push_root(state);
+    let reason = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let reason_root = rt.push_root(reason);
+    let outcome = (|| -> Result<(), VmError> {
+        fa_close_iterator(rt, realm, state)?;
+        fa_reject_value(rt, realm, state, reason)
+    })();
+    rt.pop_roots(reason_root);
+    rt.pop_roots(state_root);
+    match outcome {
+        Ok(()) => Ok(JsValue::UNDEFINED),
+        Err(err @ (VmError::Interrupted | VmError::OutOfMemory)) => Err(err),
+        Err(_) => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn static_from_async(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let promise = crate::builtins::promise::alloc_promise(rt, realm);
+    let promise_val = JsValue::from_object(promise);
+    let root_start = rt.roots.len();
+    rt.push_root(promise_val);
+    let (resolve_fn, reject_fn) = rt.alloc_promise_settler_pair(realm, promise);
+    rt.push_root(resolve_fn);
+    rt.push_root(reject_fn);
+    let items_id = rt.heap.alloc_array(Vec::new());
+    let items_val = JsValue::from_array(items_id);
+    rt.push_root(items_val);
+    let state_id = rt.heap.alloc_array(vec![JsValue::UNDEFINED; FA_SLOTS]);
+    let state_val = JsValue::from_array(state_id);
+    rt.push_root(state_val);
+
+    let base_on_value = rt
+        .heap
+        .register_native_fn(AtomId::EMPTY, from_async_on_value);
+    let base_on_reject = rt
+        .heap
+        .register_native_fn(AtomId::EMPTY, from_async_on_reject);
+    let on_value = JsValue::from_native_fn(rt.heap.register_native_kind(
+        AtomId::EMPTY,
+        NativeKind::Bound {
+            target: JsValue::from_native_fn(base_on_value),
+            bound_this: state_val,
+            bound_args: Vec::new(),
+        },
+    ));
+    let on_reject = JsValue::from_native_fn(rt.heap.register_native_kind(
+        AtomId::EMPTY,
+        NativeKind::Bound {
+            target: JsValue::from_native_fn(base_on_reject),
+            bound_this: state_val,
+            bound_args: Vec::new(),
+        },
+    ));
+
+    let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mapfn = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    fa_set(rt, state_val, FA_CTOR, this_val);
+    fa_set(rt, state_val, FA_MAPFN, mapfn);
+    fa_set(rt, state_val, FA_THISARG, this_arg);
+    fa_set(rt, state_val, FA_ITEMS, items_val);
+    fa_set(rt, state_val, FA_ON_VALUE, on_value);
+    fa_set(rt, state_val, FA_ON_REJECT, on_reject);
+    fa_set(rt, state_val, FA_RESOLVE, resolve_fn);
+    fa_set(rt, state_val, FA_REJECT, reject_fn);
+    fa_set(rt, state_val, FA_INDEX, JsValue::from_number(0.0));
+    fa_set(rt, state_val, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+
+    let setup = (|| -> Result<(), VmError> {
+        if !mapfn.is_undefined() && !rt.is_callable_value(mapfn) {
+            return Err(VmError::TypeError(
+                "Array.fromAsync mapfn must be a function".into(),
+            ));
+        }
+        if source.is_nullish() {
+            return Err(VmError::TypeError(
+                "Array.fromAsync source is null or undefined".into(),
+            ));
+        }
+        let async_method = rt.get_value_prop_with_getter_key(
+            realm,
+            source,
+            PropKey::Symbol(SymbolId::ASYNC_ITERATOR),
+        )?;
+        if !async_method.is_nullish() {
+            if !rt.is_callable_value(async_method) {
+                return Err(VmError::TypeError(
+                    "Symbol.asyncIterator is not a function".into(),
+                ));
+            }
+            let mroot = rt.push_root(async_method);
+            let iter_res = rt.call_value(realm, async_method, source, &[]);
+            rt.pop_roots(mroot);
+            let iter = iter_res?;
+            if !Runtime::is_object_like(iter) {
+                return Err(VmError::TypeError(
+                    "async iterator must be an object".into(),
+                ));
+            }
+            fa_set(rt, state_val, FA_MODE, JsValue::from_int32(FA_MODE_ASYNC));
+            fa_set(rt, state_val, FA_ITER, iter);
+            fa_set(rt, state_val, FA_STAGE, JsValue::from_int32(FA_STAGE_NEXT));
+            return fa_advance(rt, realm, state_val, &[]).map(|_| ());
+        }
+        let sync_method =
+            rt.get_value_prop_with_getter_key(realm, source, PropKey::Symbol(SymbolId::ITERATOR))?;
+        if !sync_method.is_nullish() {
+            if !rt.is_callable_value(sync_method) {
+                return Err(VmError::TypeError(
+                    "Symbol.iterator is not a function".into(),
+                ));
+            }
+            let mroot = rt.push_root(sync_method);
+            let iter_res = rt.call_value(realm, sync_method, source, &[]);
+            rt.pop_roots(mroot);
+            let iter = iter_res?;
+            if !Runtime::is_object_like(iter) {
+                return Err(VmError::TypeError("iterator must be an object".into()));
+            }
+            fa_set(rt, state_val, FA_MODE, JsValue::from_int32(FA_MODE_SYNC));
+            fa_set(rt, state_val, FA_ITER, iter);
+            fa_set(rt, state_val, FA_STAGE, JsValue::from_int32(FA_STAGE_VALUE));
+            return fa_advance(rt, realm, state_val, &[]).map(|_| ());
+        }
+        let len_val = rt.get_value_prop_with_getter_key(realm, source, AtomId::LENGTH.into())?;
+        let len_num = crate::builtins::number_math::to_number_spec(rt, realm, len_val)?;
+        let max_len = crate::vm::MAX_SINGLE_ALLOC_BYTES / std::mem::size_of::<JsValue>();
+        let len_f = if len_num.is_nan() || len_num <= 0.0 {
+            0.0
+        } else if len_num.is_infinite() {
+            9_007_199_254_740_991.0
+        } else {
+            len_num.trunc().min(9_007_199_254_740_991.0)
+        };
+        if len_f > max_len as f64 {
+            return Err(VmError::RangeError("Invalid array length".into()));
+        }
+        fa_set(
+            rt,
+            state_val,
+            FA_MODE,
+            JsValue::from_int32(FA_MODE_ARRAY_LIKE),
+        );
+        fa_set(rt, state_val, FA_SOURCE, source);
+        fa_set(rt, state_val, FA_LEN, JsValue::from_number(len_f));
+        fa_advance(rt, realm, state_val, &[]).map(|_| ())
+    })();
+    match setup {
+        Ok(()) => {
+            rt.pop_roots(root_start);
+            Ok(promise_val)
+        }
+        Err(err) => {
+            let res = fa_reject_err(rt, realm, state_val, err);
+            rt.pop_roots(root_start);
+            match res {
+                Ok(()) => Ok(promise_val),
+                Err(uncatchable) => Err(uncatchable),
+            }
+        }
+    }
 }
 
 fn require_array(this: JsValue) -> Result<crate::arena::ArrayId, VmError> {

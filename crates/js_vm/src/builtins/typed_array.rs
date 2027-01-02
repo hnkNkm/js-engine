@@ -2,7 +2,8 @@ use js_common::AtomId;
 
 use crate::arena::{BufferId, ObjectId, RealmId, SymbolId};
 use crate::bigint::JsBigInt;
-use crate::builtins::define_method;
+use crate::builtins::number_math::{to_integer_or_infinity, to_number_spec};
+use crate::builtins::{define_method, define_method_with_length};
 use crate::embedder::VmError;
 use crate::heap::{ExoticData, NativeFn, ObjectRecord};
 use crate::shape::{PropKey, PropertyFlags};
@@ -138,6 +139,10 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
     define_method(rt, ta_proto, "findLastIndex", ta_find_last_index);
     define_method(rt, ta_proto, "copyWithin", ta_copy_within);
     define_method(rt, ta_proto, "at", ta_at);
+    define_method_with_length(rt, ta_proto, "lastIndexOf", ta_last_index_of, 1);
+    define_method_with_length(rt, ta_proto, "toReversed", ta_to_reversed, 0);
+    define_method_with_length(rt, ta_proto, "toSorted", ta_to_sorted, 1);
+    define_method_with_length(rt, ta_proto, "with", ta_with, 2);
     define_method(rt, ta_proto, "keys", ta_keys);
     define_method(rt, ta_proto, "values", ta_values);
     define_method(rt, ta_proto, "entries", ta_entries);
@@ -202,6 +207,8 @@ pub fn install(rt: &mut Runtime, realm: RealmId) {
         ta_ctor_val,
         PropertyFlags::BUILTIN_METHOD,
     );
+    define_method_with_length(rt, ta_ctor_backing, "from", static_from, 1);
+    define_method_with_length(rt, ta_ctor_backing, "of", static_of, 0);
 
     let specs: [(&str, i32, NativeFn, usize); 11] = [
         ("Int8Array", 1, ctor_int8, 0),
@@ -856,6 +863,302 @@ fn to_ta_index(value: f64, message: &str) -> Result<usize, VmError> {
         return Err(VmError::RangeError(message.into()));
     }
     Ok(n)
+}
+
+const TA_KINDS: [TypedArrayKind; 11] = [
+    TypedArrayKind::Int8,
+    TypedArrayKind::Uint8,
+    TypedArrayKind::Uint8Clamped,
+    TypedArrayKind::Int16,
+    TypedArrayKind::Uint16,
+    TypedArrayKind::Int32,
+    TypedArrayKind::Uint32,
+    TypedArrayKind::Float32,
+    TypedArrayKind::Float64,
+    TypedArrayKind::BigInt64,
+    TypedArrayKind::BigUint64,
+];
+
+fn ta_kind_from_ctor(rt: &Runtime, realm: RealmId, ctor: JsValue) -> Option<TypedArrayKind> {
+    let nf = ctor.as_native_fn()?;
+    let backing = rt.heap.native_fn(nf)?.backing_object?;
+    let proto_val = rt.heap.get_property(backing, AtomId::PROTOTYPE);
+    let proto_id = proto_val.as_object()?;
+    let protos = &rt.realms[realm.0 as usize].typed_array_protos;
+    TA_KINDS
+        .into_iter()
+        .find(|kind| protos[kind.index()] == proto_id)
+}
+
+fn ta_convert_bigint(rt: &mut Runtime, realm: RealmId, val: JsValue) -> Result<JsValue, VmError> {
+    let prim = if Runtime::is_object_like(val) {
+        rt.to_primitive(realm, val, "number")?
+    } else {
+        val
+    };
+    if prim.is_bigint() {
+        return Ok(prim);
+    }
+    if let Some(b) = prim.as_bool() {
+        return Ok(rt.alloc_bigint_value(JsBigInt::from_i64(if b { 1 } else { 0 })));
+    }
+    if prim.is_string() {
+        let s = rt.format_value(prim);
+        let bi = JsBigInt::parse_str(&s).map_err(|msg| {
+            if msg.contains("Maximum BigInt size") {
+                VmError::RangeError(msg)
+            } else {
+                VmError::SyntaxError(msg)
+            }
+        })?;
+        return Ok(rt.alloc_bigint_value(bi));
+    }
+    Err(VmError::TypeError(
+        "Cannot convert value to a BigInt".into(),
+    ))
+}
+
+fn write_ta_converted(
+    rt: &mut Runtime,
+    realm: RealmId,
+    rec: TypedArrayRecord,
+    idx: usize,
+    val: JsValue,
+) -> Result<(), VmError> {
+    match rec.kind {
+        TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64 => {
+            let converted = ta_convert_bigint(rt, realm, val)?;
+            let root = rt.push_root(converted);
+            write_ta_elem(rt, rec, idx, converted);
+            rt.pop_roots(root);
+        }
+        _ => {
+            let n = to_number_spec(rt, realm, val)?;
+            write_ta_elem(rt, rec, idx, JsValue::from_number(n));
+        }
+    }
+    Ok(())
+}
+
+fn ta_target_for_len(
+    rt: &mut Runtime,
+    realm: RealmId,
+    ctor: JsValue,
+    kind: Option<TypedArrayKind>,
+    len: usize,
+) -> Result<(JsValue, TypedArrayRecord), VmError> {
+    if let Some(kind) = kind {
+        let byte_len = len
+            .checked_mul(kind.elem_size())
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        let (buffer_obj, buffer_id) = alloc_buffer_obj(rt, realm, byte_len)?;
+        let rec = TypedArrayRecord {
+            kind,
+            buffer_obj,
+            buffer_id,
+            byte_offset: 0,
+            length: len,
+        };
+        return Ok((JsValue::from_object(wrap_ta(rt, realm, rec)), rec));
+    }
+    if !rt.is_constructor_value(ctor) {
+        return Err(VmError::TypeError(
+            "TypedArray.from/of called on a non-constructor".into(),
+        ));
+    }
+    let obj_val = rt.construct_value(realm, ctor, &[JsValue::from_number(len as f64)])?;
+    let root = rt.push_root(obj_val);
+    let rec = obj_val
+        .as_object()
+        .and_then(|obj_id| get_typed_array(rt, obj_id))
+        .ok_or_else(|| {
+            VmError::TypeError("TypedArray constructor did not return a TypedArray".into())
+        })?;
+    let result = if rec.length < len {
+        Err(VmError::TypeError(
+            "TypedArray constructor returned a typed array that is too short".into(),
+        ))
+    } else {
+        Ok((obj_val, rec))
+    };
+    rt.pop_roots(root);
+    result
+}
+
+fn collect_ta_source(
+    rt: &mut Runtime,
+    realm: RealmId,
+    source: JsValue,
+) -> Result<Vec<JsValue>, VmError> {
+    if source.is_nullish() {
+        return Err(VmError::TypeError(
+            "TypedArray.from source is null or undefined".into(),
+        ));
+    }
+    if let Some(arr_id) = source.as_array() {
+        return Ok(rt.heap.arrays.get(arr_id.0).elements.clone());
+    }
+    if source.is_string() {
+        let units = crate::string::js_string_utf16(rt, source).unwrap_or_default();
+        let mut out = Vec::new();
+        let mut i = 0usize;
+        let mut work = 0usize;
+        while i < units.len() {
+            rt.alloc_work_step(&mut work)?;
+            let width = crate::string::next_utf16_code_point_width(&units, i);
+            let v = crate::string::alloc_js_string_utf16(rt, &units[i..i + width]);
+            rt.push_root(v);
+            out.push(v);
+            i += width;
+        }
+        return Ok(out);
+    }
+    let iter_method =
+        rt.get_value_prop_with_getter_key(realm, source, SymbolId::ITERATOR.into())?;
+    if !iter_method.is_nullish() {
+        if !rt.is_callable_value(iter_method) {
+            return Err(VmError::TypeError("value is not iterable".into()));
+        }
+        let iter = rt.call_value(realm, iter_method, source, &[])?;
+        if !Runtime::is_object_like(iter) {
+            return Err(VmError::TypeError("iterator must be an object".into()));
+        }
+        rt.push_root(iter);
+        let mut out = Vec::new();
+        let mut work = 0usize;
+        loop {
+            rt.alloc_work_step(&mut work)?;
+            if (work & 1023) == 0 {
+                rt.ensure_heap_bytes(out.len().saturating_mul(std::mem::size_of::<JsValue>()))?;
+            }
+            let (value, done) = rt.iterator_next(realm, iter)?;
+            if done {
+                break;
+            }
+            rt.push_root(value);
+            out.push(value);
+        }
+        return Ok(out);
+    }
+    let len_val = rt.get_value_prop_with_getter_key(realm, source, AtomId::LENGTH.into())?;
+    let len_num = to_number_spec(rt, realm, len_val)?;
+    let max_len = crate::vm::MAX_SINGLE_ALLOC_BYTES / std::mem::size_of::<JsValue>();
+    let len_f = if len_num.is_nan() || len_num <= 0.0 {
+        0.0
+    } else if len_num.is_infinite() {
+        9_007_199_254_740_991.0
+    } else {
+        len_num.trunc().min(9_007_199_254_740_991.0)
+    };
+    if len_f > max_len as f64 {
+        return Err(VmError::RangeError("Invalid typed array length".into()));
+    }
+    let len = len_f as usize;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| VmError::OutOfMemory)?;
+    let mut work = 0usize;
+    for i in 0..len {
+        rt.alloc_work_step(&mut work)?;
+        if (work & 1023) == 0 {
+            rt.ensure_heap_bytes(out.len().saturating_mul(std::mem::size_of::<JsValue>()))?;
+        }
+        let key = PropKey::Atom(rt.atoms.intern(&i.to_string()));
+        let v = rt.get_value_prop_with_getter_key(realm, source, key)?;
+        rt.push_root(v);
+        out.push(v);
+    }
+    Ok(out)
+}
+
+fn static_from(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let kind = ta_kind_from_ctor(rt, realm, this_val);
+    if kind.is_none() && !rt.is_constructor_value(this_val) {
+        return Err(VmError::TypeError(
+            "TypedArray.from called on a non-constructor".into(),
+        ));
+    }
+    let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mapfn = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let mapping = !mapfn.is_undefined();
+    if mapping && !rt.is_callable_value(mapfn) {
+        return Err(VmError::TypeError(
+            "TypedArray.from mapfn must be a function".into(),
+        ));
+    }
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let root_start = rt.roots.len();
+    rt.push_root(this_val);
+    rt.push_root(source);
+    rt.push_root(mapfn);
+    rt.push_root(this_arg);
+    let result = (|| -> Result<JsValue, VmError> {
+        let mut items = collect_ta_source(rt, realm, source)?;
+        if mapping {
+            let mut mapped = Vec::with_capacity(items.len());
+            let mut work = 0usize;
+            for (i, item) in items.drain(..).enumerate() {
+                rt.work_step(&mut work)?;
+                let res = rt.call_value(
+                    realm,
+                    mapfn,
+                    this_arg,
+                    &[item, JsValue::from_int32(i as i32)],
+                )?;
+                rt.push_root(res);
+                mapped.push(res);
+            }
+            items = mapped;
+        }
+        let len = items.len();
+        let (target_val, rec) = ta_target_for_len(rt, realm, this_val, kind, len)?;
+        rt.push_root(target_val);
+        let mut work = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            rt.work_step(&mut work)?;
+            write_ta_converted(rt, realm, rec, i, item)?;
+        }
+        Ok(target_val)
+    })();
+    rt.pop_roots(root_start);
+    result
+}
+
+fn static_of(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this_val: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let kind = ta_kind_from_ctor(rt, realm, this_val);
+    if kind.is_none() && !rt.is_constructor_value(this_val) {
+        return Err(VmError::TypeError(
+            "TypedArray.of called on a non-constructor".into(),
+        ));
+    }
+    let root_start = rt.roots.len();
+    rt.push_root(this_val);
+    for &arg in args {
+        rt.push_root(arg);
+    }
+    let result = (|| -> Result<JsValue, VmError> {
+        let len = args.len();
+        let (target_val, rec) = ta_target_for_len(rt, realm, this_val, kind, len)?;
+        rt.push_root(target_val);
+        let mut work = 0usize;
+        for (i, &arg) in args.iter().enumerate() {
+            rt.work_step(&mut work)?;
+            write_ta_converted(rt, realm, rec, i, arg)?;
+        }
+        Ok(target_val)
+    })();
+    rt.pop_roots(root_start);
+    result
 }
 
 fn ctor_int8(rt: &mut Runtime, r: RealmId, _t: JsValue, a: &[JsValue]) -> Result<JsValue, VmError> {
@@ -1527,9 +1830,58 @@ fn compare_ta_values(rt: &Runtime, a: JsValue, b: JsValue) -> std::cmp::Ordering
         std::cmp::Ordering::Less
     } else if x > y {
         std::cmp::Ordering::Greater
+    } else if x == 0.0 && y == 0.0 {
+        match (x.is_sign_negative(), y.is_sign_negative()) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => std::cmp::Ordering::Equal,
+        }
     } else {
         std::cmp::Ordering::Equal
     }
+}
+
+fn sort_ta_values(
+    rt: &mut Runtime,
+    realm: RealmId,
+    vals: &mut [JsValue],
+    cmp: Option<JsValue>,
+    work: &mut usize,
+) -> Result<(), VmError> {
+    if let Some(cb) = cmp {
+        for i in 1..vals.len() {
+            let key = vals[i];
+            let mut j = i;
+            while j > 0 {
+                rt.work_step(work)?;
+                let ord_val = rt.call_value(realm, cb, JsValue::UNDEFINED, &[vals[j - 1], key])?;
+                let ord = to_number_spec(rt, realm, ord_val)?;
+                if ord > 0.0 {
+                    vals[j] = vals[j - 1];
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+            vals[j] = key;
+        }
+        return Ok(());
+    }
+    let mut aborted: Option<VmError> = None;
+    vals.sort_by(|&a, &b| {
+        if aborted.is_some() {
+            return std::cmp::Ordering::Equal;
+        }
+        if let Err(err) = rt.work_step(work) {
+            aborted = Some(err);
+            return std::cmp::Ordering::Equal;
+        }
+        compare_ta_values(rt, a, b)
+    });
+    if let Some(err) = aborted {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn ta_sort(
@@ -1905,6 +2257,213 @@ fn ta_find_last_index(
     }
     rt.pop_roots(root);
     Ok(JsValue::from_int32(-1))
+}
+
+fn ta_last_index_of(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "lastIndexOf")?;
+    let len = rec.length;
+    if len == 0 {
+        return Ok(JsValue::from_int32(-1));
+    }
+    let needle = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let from = match args.get(1) {
+        None => f64::INFINITY,
+        Some(v) if v.is_undefined() => f64::INFINITY,
+        Some(&v) => to_integer_or_infinity(rt, realm, v)?,
+    };
+    if from == f64::NEG_INFINITY {
+        return Ok(JsValue::from_int32(-1));
+    }
+    let mut k: i64 = if from == f64::INFINITY {
+        len as i64 - 1
+    } else if from >= 0.0 {
+        (from as i64).min(len as i64 - 1)
+    } else {
+        let rel = len as f64 + from;
+        if rel < 0.0 {
+            return Ok(JsValue::from_int32(-1));
+        }
+        rel as i64
+    };
+    let root = rt.push_root(this);
+    rt.push_root(needle);
+    let mut work = 0usize;
+    while k >= 0 {
+        if let Err(err) = rt.work_step(&mut work) {
+            rt.pop_roots(root);
+            return Err(err);
+        }
+        let el = read_ta_elem_mut(rt, rec, k as usize);
+        if rt.strict_eq(el, needle) {
+            rt.pop_roots(root);
+            return Ok(JsValue::from_int32(k as i32));
+        }
+        k -= 1;
+    }
+    rt.pop_roots(root);
+    Ok(JsValue::from_int32(-1))
+}
+
+fn ta_to_reversed(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    _args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "toReversed")?;
+    let es = rec.kind.elem_size();
+    let byte_len = rec
+        .length
+        .checked_mul(es)
+        .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+    let root = rt.push_root(this);
+    let result = (|| -> Result<JsValue, VmError> {
+        let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, byte_len)?;
+        let new_rec = TypedArrayRecord {
+            kind: rec.kind,
+            buffer_obj: new_obj,
+            buffer_id: new_buf,
+            byte_offset: 0,
+            length: rec.length,
+        };
+        let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
+        rt.push_root(out_val);
+        let mut work = 0usize;
+        for i in 0..rec.length {
+            rt.work_step(&mut work)?;
+            let v = read_ta_elem_mut(rt, rec, rec.length - 1 - i);
+            let v_root = rt.push_root(v);
+            write_ta_elem(rt, new_rec, i, v);
+            rt.pop_roots(v_root);
+        }
+        Ok(out_val)
+    })();
+    rt.pop_roots(root);
+    result
+}
+
+fn ta_to_sorted(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "toSorted")?;
+    let cmp = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cb) = cmp {
+        if !rt.is_callable_value(cb) {
+            return Err(VmError::TypeError(
+                "TypedArray.toSorted comparator must be a function".into(),
+            ));
+        }
+    }
+    let root = rt.push_root(this);
+    if let Some(cb) = cmp {
+        rt.push_root(cb);
+    }
+    let result = (|| -> Result<JsValue, VmError> {
+        let vals_bytes = rec
+            .length
+            .checked_mul(std::mem::size_of::<JsValue>())
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        if vals_bytes > crate::vm::MAX_SINGLE_ALLOC_BYTES {
+            return Err(VmError::RangeError("Invalid typed array length".into()));
+        }
+        rt.ensure_heap_bytes(vals_bytes)?;
+        let mut vals = Vec::with_capacity(rec.length);
+        let mut work = 0usize;
+        for i in 0..rec.length {
+            rt.work_step(&mut work)?;
+            let v = read_ta_elem_mut(rt, rec, i);
+            rt.push_root(v);
+            vals.push(v);
+        }
+        sort_ta_values(rt, realm, &mut vals, cmp, &mut work)?;
+        let es = rec.kind.elem_size();
+        let byte_len = rec
+            .length
+            .checked_mul(es)
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, byte_len)?;
+        let new_rec = TypedArrayRecord {
+            kind: rec.kind,
+            buffer_obj: new_obj,
+            buffer_id: new_buf,
+            byte_offset: 0,
+            length: rec.length,
+        };
+        let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
+        rt.push_root(out_val);
+        for (i, &v) in vals.iter().enumerate() {
+            rt.work_step(&mut work)?;
+            write_ta_elem(rt, new_rec, i, v);
+        }
+        Ok(out_val)
+    })();
+    rt.pop_roots(root);
+    result
+}
+
+fn ta_with(
+    rt: &mut Runtime,
+    realm: RealmId,
+    this: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, VmError> {
+    let rec = require_ta(rt, this, "with")?;
+    let index = to_integer_or_infinity(
+        rt,
+        realm,
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+    )?;
+    let len = rec.length as f64;
+    let actual = if index >= 0.0 { index } else { len + index };
+    if actual < 0.0 || actual >= len {
+        return Err(VmError::RangeError(
+            "Invalid index for TypedArray.prototype.with".into(),
+        ));
+    }
+    let idx = actual as usize;
+    let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let root = rt.push_root(this);
+    rt.push_root(value);
+    let result = (|| -> Result<JsValue, VmError> {
+        let es = rec.kind.elem_size();
+        let byte_len = rec
+            .length
+            .checked_mul(es)
+            .ok_or_else(|| VmError::RangeError("Invalid typed array length".into()))?;
+        let (new_obj, new_buf) = alloc_buffer_obj(rt, realm, byte_len)?;
+        let new_rec = TypedArrayRecord {
+            kind: rec.kind,
+            buffer_obj: new_obj,
+            buffer_id: new_buf,
+            byte_offset: 0,
+            length: rec.length,
+        };
+        let out_val = JsValue::from_object(wrap_ta(rt, realm, new_rec));
+        rt.push_root(out_val);
+        let mut copied = 0usize;
+        while copied < byte_len {
+            rt.tick_work()?;
+            let chunk = (byte_len - copied).min(1024);
+            let src_start = rec.byte_offset + copied;
+            let chunk_bytes =
+                rt.heap.buffers.get(rec.buffer_id.0)[src_start..src_start + chunk].to_vec();
+            rt.heap.buffers.get_mut(new_buf.0)[copied..copied + chunk]
+                .copy_from_slice(&chunk_bytes);
+            copied += chunk;
+        }
+        write_ta_converted(rt, realm, new_rec, idx, value)?;
+        Ok(out_val)
+    })();
+    rt.pop_roots(root);
+    result
 }
 
 fn ta_copy_within(
