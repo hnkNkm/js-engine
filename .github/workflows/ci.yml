@@ -7,7 +7,11 @@ on:
 
 jobs:
   cargo-check-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,7 +21,17 @@ jobs:
       - run: cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -Iinclude crates/js_ffi/tests/c_smoke.c
       - run: cargo test --workspace --all-targets
       - run: cargo run -p js_vm --example browser_dom
+      - run: cargo run -p js_test262 -- crates/js_test262/tests/cases
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  release-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --workspace --all-targets
+      - run: cargo run --release -p js_vm --example bench quick
+      - run: cargo build --release -p js_cli
 
   nix-flake-check:
     runs-on: ubuntu-latest
